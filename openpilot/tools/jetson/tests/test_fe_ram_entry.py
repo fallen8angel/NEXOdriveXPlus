@@ -187,6 +187,30 @@ def test_legacy_sampler_silence_breaks_memory_and_hud_continuity(interval, capsy
   assert bool(check.history_summary(reply(rows[:2]), .1)['deficit']) == continuous
 
 
+@pytest.mark.parametrize('before', ['legacy', 'pid', 'boot', 'both'])
+@pytest.mark.parametrize('after', ['legacy', 'pid', 'boot', 'both'])
+def test_remote_counter_continuity_matches_sampler_across_boot_identity_gaps(before, after):
+  rows = []
+  for i, identity in enumerate((before, after)):
+    row = dict(jetson_mono_s=30.+5*i, memavailable_kb=(6800-300*i)*1024, hud_trace_age_s=.1,
+               panel_gap_count=3+i, encoder_expired_count=4+i)
+    if identity in ('pid', 'both'):
+      row['renderer_pid'] = 17
+    if identity in ('boot', 'both'):
+      row.update(hud_renderer_pid=17, hud_renderer_ticks=314)
+    rows.append(row)
+  info = check.history_summary(reply(rows), .1)
+  assert info['valid'] == 2 and info['crossing'] == (30., 35., 6800*1024, 6500*1024)
+  assert info['shortfall_mib'] == 156 and info['tail'] == 0
+  expected = before == after
+  assert history._panel_delta(*rows) == (1 if expected else None)
+  assert info['gaps'] == info['expired'] == ((1, 5.) if expected else None)
+  assert len(info['changes']) == (2 if expected else 0)
+  if not expected:
+    for key in ('panel_gap_count', 'encoder_expired_count'):
+      assert info['counter_stops'][key] == (35., '렌더러 식별 정보 누락')
+
+
 @pytest.mark.parametrize('identity', ['legacy', 'same', 'restart', 'reuse', 'conflict', 'invalid'])
 def test_increasing_hud_counters_cannot_hide_renderer_change(identity):
   rows = [dict(jetson_mono_s=30.+5*i, memavailable_kb=6700*1024, hud_trace_age_s=.1,

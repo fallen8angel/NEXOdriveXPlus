@@ -673,7 +673,7 @@ def _bitmap_points(ffi):
   return points
 
 
-def glyph_fixture():
+def glyph_fixture(*, include_index=False):
   """Regenerate hud_glyphs.bin offline from the FE raylib loader, without a GL context."""
   import hashlib
   from pathlib import Path
@@ -701,8 +701,10 @@ def glyph_fixture():
     with pytest.MonkeyPatch.context() as patch:
       patch.setattr(atlas, '_upload_strip', collect)
       patch.setattr(atlas, '_replace', lambda gl, font, rl, height, upload: upload(None))
-      assert atlas._from_packed(None, font[0], rl, checksums=atlas._MaskBlocks(ffi), extra={}) is not None
-    return b''.join(struct.pack('<I', len(c))+c for c in chunks)
+      checks = atlas._MaskBlocks(ffi)
+      assert atlas._from_packed(None, font[0], rl, checksums=checks, extra={}) is not None
+    bitmap = b''.join(struct.pack('<I', len(c))+c for c in chunks)
+    return (bitmap, checks.starts.tobytes()+checks.hashes) if include_index else bitmap
   finally:
     lib.UnloadFontData(font.glyphs, len(points))
     lib.MemFree(font.recs)
@@ -712,9 +714,34 @@ def test_bitmap_records_all_original_metrics_and_pixels():
   rl = _bitmap_raylib()
   bitmap = atlas._bitmap_source(rl.ffi)
   assert bitmap is not None
+  generated, index = glyph_fixture(include_index=True)
+  restored = atlas._MaskBlocks(rl.ffi)
+  assert restored.restore_index()
+  assert restored.starts.tobytes()+restored.hashes == index
+  assert not restored.restore_index()
+  assert restored.starts.tobytes()+restored.hashes == index
   # Different zlib versions need not emit identical compressed streams.
-  for actual, expected in zip(bitmap, atlas._bitmap_rows(memoryview(glyph_fixture())), strict=True):
+  for actual, expected in zip(bitmap, atlas._bitmap_rows(memoryview(generated)), strict=True):
     assert np.array_equal(actual, expected)
+
+
+@pytest.mark.parametrize('fault', ['missing', 'short', 'trailing', 'start', 'digest', 'group'])
+def test_bitmap_index_failure_keeps_original_recording_path(tmp_path, monkeypatch, fault):
+  data = bytearray(atlas._BITMAP.with_suffix('.idx').read_bytes())
+  monkeypatch.setattr(atlas, '_BITMAP', tmp_path/'hud_glyphs.bin')
+  table = atlas._MaskBlocks(None)
+  if fault == 'group':
+    monkeypatch.setattr(atlas._MaskBlocks, 'GROUP', 4)
+  if fault == 'short':
+    data.pop()
+  if fault == 'trailing':
+    data.append(0)
+  if fault in ('start', 'digest'):
+    data[0 if fault == 'start' else -1] ^= 1
+  if fault != 'missing':
+    atlas._BITMAP.with_suffix('.idx').write_bytes(data)
+  assert not table.restore_index()
+  assert not table.starts and not table.hashes
 
 
 @pytest.mark.parametrize('fault', ['ok', 'order', 'rectangles'])

@@ -21,6 +21,7 @@ from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
 class _Loop(StreamTransport):
   """A synchronous, one-message stream. Use the vendor's framing and parser in both directions."""
   request_checkpoint = None
+  reply_checkpoint = None
 
   def send(self, msg_type, seq, parts=(), flags=0, timeout=None):
     # FrameStats has no queue interval. Keep the server's five header
@@ -40,6 +41,7 @@ class _Loop(StreamTransport):
     checkpoint = self.request_checkpoint
     if checkpoint is not None:
       checkpoint('send_copy_offset_ns', 0)
+    reply = self.reply_checkpoint
     dest = rx.view
     offset = 0
     for buf in bufs:
@@ -51,12 +53,16 @@ class _Loop(StreamTransport):
       # fetching the next view can be delayed beyond the slot.
       if checkpoint is not None and offset >= P.HEADER_SIZE + P.INFER_REQ_SIZE:
         checkpoint('send_copy_offset_ns', offset)
+      if reply is not None and offset == P.HEADER_SIZE + P.INFER_RESP_SIZE:
+        reply('reply_copy_offset_ns')
       dest[offset:end] = buf
       offset = end
     if checkpoint is not None:
       # A preempted copy may have expired. Keep the entire request
       # invisible to the receiver until its final byte is in time.
       checkpoint('send_copy_offset_ns', offset)
+    if reply is not None:
+      reply('reply_copied_offset_ns')
     rx.committed(offset)
     return offset
 
@@ -296,8 +302,14 @@ class Replay:
       if reset:
         self._pending_resets.update(self._rings)
       self._steps = 1 if reset else self._steps + 1
-      self.session.handle(request)
+      stream.reply_checkpoint = checkpoint
+      try:
+        self.session.handle(request)
+      finally:
+        stream.reply_checkpoint = None
       wire = self.client.infer_end(seq)
+      if checkpoint is not None:
+        checkpoint('reply_decode_offset_ns')
       self._verify_history(fid)
       timings = self.client.last_timings
       if (stream.rx.available or type(timings) is not tuple or len(timings) != 3 or any(type(t) is not int for t in timings)

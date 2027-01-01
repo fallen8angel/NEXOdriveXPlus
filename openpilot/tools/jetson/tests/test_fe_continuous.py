@@ -1346,7 +1346,9 @@ def test_gather_deadline_frame_498(small_spec, monkeypatch, fault):
   result = play()
   assert result['continuous_checks_passed'] is (fault == 'ok')
   if fault == 'ok':
-    assert calls == 499 and boundaries[-3:] == ['img_gather_offset_ns', 'big_img_gather_offset_ns', 'queue_end_offset_ns']
+    assert calls == 499
+    assert boundaries[-6:] == ['img_gather_offset_ns', 'big_img_gather_offset_ns', 'queue_end_offset_ns',
+                               'reply_copy_offset_ns', 'reply_copied_offset_ns', 'reply_decode_offset_ns']
     return
   assert result['timing_failure_frame'] == 498 and result['late'] == 1
   assert calls == result['io_readbacks'] == result['jetlink_frames'] == 497
@@ -1603,6 +1605,7 @@ def test_full_camera_hash_aborts_within_a_plane(small_spec, monkeypatch, expire)
     assert not any(key in report for key in fe.TIMING_FAILURE_KEYS)
   else:
     assert blocks == expire and not calls and not report['continuous_checks_passed']
+    assert report['hash_peak_thread_ns'] == 120_000
     assert report['hash_thread_ns'] == expire * 120_000 and 'request_thread_ns' not in report
     assert report['timing_failure_frame'] == 1 and report['camera_hashed_bytes'] == expire * 256 * 1024
     assert report['hash_peak_ns'] == fe.PERIOD_NS and report['hash_peak_camera'] == (2 if expire <= 3 else 1)
@@ -2287,3 +2290,73 @@ def test_frame_46_stops_before_copying_an_expired_body(small_spec, monkeypatch, 
   assert result['copy_image_offset_ns'] == (delay if part == 2 else 0)
   assert result.get('copy_state_offset_ns') == (delay if part == 3 else None)
   assert 'copy_end_offset_ns' not in result and 'send_offset_ns' not in result and 'queue_start_offset_ns' not in result
+
+
+@pytest.mark.parametrize('stage', ['copy', 'copied', 'decode'])
+@pytest.mark.parametrize('delay', [48_000_000, -1, 47_999_999])
+def test_reply_clock_cannot_recover_before_return(small_spec, monkeypatch, stage, delay):
+  """A temporary deadline crossing or clock reversal must survive output auditing."""
+  from openpilot.tools.jetson import engine_experiments, fe_jetlink
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 29)
+  saved = bench._capture(small_spec, 29, _zero)
+  now = calls = 0
+  write, receive = fe_jetlink._Loop._write, fe_jetlink.JetlinkClient.infer_end
+
+  def wait(seconds):
+    nonlocal now
+    now += round(seconds*1e9)
+
+  def run(feeds, *, expected, before_launch):
+    nonlocal now, calls
+    simulate_reset(before_launch, feeds)
+    before_launch()
+    simulate_readback(before_launch.readback_checkpoint, feeds)
+    calls += 1
+    now += 2_000_000
+    return _zero(feeds)
+
+  def send(stream, parts):
+    nonlocal now
+    if calls != 29 or stage == 'decode':
+      return write(stream, parts)
+
+    def timed():
+      nonlocal now
+      if stage == 'copy':
+        now += delay
+      yield from parts
+      if stage == 'copied':
+        now += delay
+
+    sent = write(stream, timed())
+    if delay != 47_999_999:
+      now -= delay
+    return sent
+
+  def decode(client, seq):
+    nonlocal now
+    if calls == 29 and stage == 'decode':
+      now += delay
+    return receive(client, seq)
+
+  verify = fe_jetlink.Replay._verify_history
+  def check(link, fid):
+    nonlocal now
+    if calls == 29 and stage == 'decode' and delay != 47_999_999:
+      now -= delay
+    return verify(link, fid)
+
+  run.targeted_reset = True
+  run.io_readbacks = lambda: calls
+  monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  monkeypatch.setattr(fe_jetlink._Loop, '_write', send)
+  monkeypatch.setattr(fe_jetlink.JetlinkClient, 'infer_end', decode)
+  monkeypatch.setattr(fe_jetlink.Replay, '_verify_history', check)
+  result = bench.paced_continuous(small_spec, saved, run, plan_sha256='c'*64, sleep=wait, deadline_ns=960 * 10**9)
+  assert calls == result['outputs']['frames'] == result['io_readbacks'] == 29
+  assert result['outputs']['different_values'] == 0
+  assert result['continuous_checks_passed'] is (delay == 47_999_999)
+  if delay != 47_999_999:
+    assert result['timing_failure_frame'] == 29 and result['late'] == 1
+    assert result['reply_' + stage + '_offset_ns'] == 2_000_000 + delay
+    assert result['max_work_ns'] == 2_000_000 + max(0, delay)

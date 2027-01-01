@@ -773,6 +773,40 @@ def test_bulk_read_keeps_original_deadline_across_dispatch_and_fragments(monkeyp
   assert len(pending) == int(offset >= 0)
 
 
+@pytest.mark.parametrize('stage', ['dispatch', 'write', 'read'])
+@pytest.mark.parametrize('offset', [-1, 0, 1])
+def test_bulk_ffs_syscall_deadline(monkeypatch, stage, offset):
+  stream = bench.bulk_ffs(1, 2)
+  until = stream.frame_until = 50_000_000
+  calls = []
+  now = [1]
+
+  def tick():
+    sample = now[0]
+    if stage == 'dispatch':
+      # The worker resumes between the budget check and its writev timestamp.
+      now[0] = until + offset
+    return sample
+
+  def io(fd, bufs):
+    calls.append(fd)
+    now[0] = until + offset
+    return bufs[0].nbytes
+
+  monkeypatch.setattr(bench, 'time', SimpleNamespace(perf_counter_ns=tick))
+  monkeypatch.setattr(bench, 'os', SimpleNamespace(writev=io, readv=io))
+  buf = memoryview(bytearray(16))
+  with nullcontext() if offset < 0 else pytest.raises(ValueError, match='Bulk deadline'):
+    if stage == 'read':
+      assert stream._read_into(buf, .05) == len(buf)
+    else:
+      assert stream._write([buf]) == len(buf)
+  if stage == 'dispatch' and offset >= 0:
+    assert not calls
+  else:
+    assert calls == [1 if stage == 'read' else 2]
+
+
 @pytest.mark.parametrize('stage', ['zero_copy', 'bulk_read', 'second_read', 'reply'])
 @pytest.mark.parametrize('offset', [-12_500_000, -1, 0, 1])
 def test_host_rechecks_absolute_budget_before_libusb(monkeypatch, agnos_host, stage, offset):

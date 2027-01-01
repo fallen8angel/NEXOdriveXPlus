@@ -574,7 +574,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
   import numpy as np
   from openpilot.tools.jetson.onnx_contract import benchmark_engine, validate_outputs
   from openpilot.tools.jetson.trt_diagnostics import BuildSummary, instrument_builder, MODEL_SHA
-  from openpilot.tools.jetson.trt_observation import _reserve_fe_load, fe_plan_identity, verify_cleanup
+  from openpilot.tools.jetson.trt_observation import _clear_load_frames, _reserve_fe_load, fe_plan_identity, verify_cleanup
 
   from openpilot.tools.jetson import fe_gelu
   from openpilot.tools.jetson.prepare_engine import DIGEST_BLOCK_BYTES, digest
@@ -1027,7 +1027,14 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       except Exception as error:
         row['reference_status'] = 'unavailable'
         row['reference_error'] = f'{type(error).__name__}: {error}'[:600]
-  except Exception as error:
+  except BaseException as error:
+    if summary is not None and engine is not None:
+      # Retained replay exceptions can own the input pair and the binding
+      # guard through completed child frames. Drop those references before
+      # close releases the TensorRT parents, just as on a failed load.
+      _clear_load_frames(error)
+    if not isinstance(error, Exception):
+      raise
     if isinstance(error, fe_gelu.ContinuousBudgetError):
       row['state'] = 'fe_paced_budget'
     row.update(failed_phase=row['state'], state='failed', error=f'{type(error).__name__}: {error}'[:1600])

@@ -7150,6 +7150,8 @@ def bulk_ffs(reader, writer):
       if self.frame_until is not None:
         bulk_remaining(self.frame_until)
       n = os.readv(reader, [dest])
+      if self.frame_until is not None:
+        bulk_remaining(self.frame_until)
       require(n > 0, 'Bulk disconnected')
       return n
 
@@ -7157,8 +7159,15 @@ def bulk_ffs(reader, writer):
       if self.frame_until is not None:
         bulk_remaining(self.frame_until)
       started = time.perf_counter_ns()
+      # The worker can resume late even after the budget check. Test the
+      # measured syscall boundaries before issuing or crediting the write.
+      if self.frame_until is not None:
+        require(started < self.frame_until, 'Bulk deadline exceeded')
       n = os.writev(writer, bufs)
-      self.writev_ns += time.perf_counter_ns()-started
+      ended = time.perf_counter_ns()
+      self.writev_ns += ended-started
+      if self.frame_until is not None:
+        require(started <= ended < self.frame_until, 'Bulk deadline exceeded')
       require(n == sum(b.nbytes for b in bufs), 'Short FunctionFS transfer')
       return n
 

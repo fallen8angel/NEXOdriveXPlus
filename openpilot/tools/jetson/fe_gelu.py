@@ -1165,11 +1165,14 @@ _REQUEST_PARTIAL = {'send_copy_offset_ns': 'send_offset_ns',
 _REQUEST_TIMES = ('send_start_offset_ns', 'client_start_offset_ns', 'send_offset_ns', 'request_header_offset_ns', 'input_checked_offset_ns',
                   'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
                   'img_gather_offset_ns', 'big_img_gather_offset_ns', 'queue_end_offset_ns')
+_REPLY_TIMES = ('reply_copy_offset_ns', 'reply_copied_offset_ns', 'reply_decode_offset_ns')
 TIMING_FAILURE_KEYS = ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
                        'copy_begin_offset_ns', 'copy_image_offset_ns', 'copy_state_offset_ns', 'copy_end_offset_ns',
                        'copy_thread_ns', 'compare_thread_ns', 'terminal_offset_ns',
-                       *_REQUEST_TIMES, 'request_thread_ns', 'hash_thread_ns', 'send_copy_offset_ns', 'img_cast_offset_ns', 'big_img_cast_offset_ns',
-                       'cast_peak_ns', 'cast_peak_thread_ns', 'cast_peak_camera', 'cast_peak_bytes', 'hash_peak_ns', 'hash_peak_camera', 'hash_peak_bytes',
+                       *_REQUEST_TIMES, *_REPLY_TIMES, 'request_thread_ns', 'hash_thread_ns',
+                       'send_copy_offset_ns', 'img_cast_offset_ns', 'big_img_cast_offset_ns',
+                       'cast_peak_ns', 'cast_peak_thread_ns', 'cast_peak_camera', 'cast_peak_bytes',
+                       'hash_peak_ns', 'hash_peak_thread_ns', 'hash_peak_camera', 'hash_peak_bytes',
                        'hash_start_offset_ns', 'big_img_hash_offset_ns', 'img_hash_offset_ns', 'camera_hashed_bytes', 'hash_offset_ns',
                        'reset_offset_ns', 'reset_progress_offset_ns', 'reset_submitted',
                        'launch_offset_ns', 'engine_done_offset_ns', 'readback_start_offset_ns',
@@ -1343,6 +1346,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
   result = dict(physical_hud_verified=False, vehicle_fallback_verified=False, late=0, max_slot_ns=0, max_work_ns=0, max_gap_ns=0)
   previous = wait_offset = copy_interval = cast_peak = hash_peak = None
   copy_marks = {}
+  reply_stamps = []
   wait_until = _slot_waiter(clock, sleep)
   panel = []
   count = 0
@@ -1394,6 +1398,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     nonlocal previous, count, requests, resets, wait_offset, copy_interval, cast_peak, hash_peak
     wait_offset = copy_interval = cast_peak = hash_peak = None
     copy_marks.clear()
+    reply_stamps.clear()
     # One bounded status read per second in the worker, counted against the
     # same budget as queue preparation. The safety supervisor never waits for it.
     observed = None
@@ -1446,6 +1451,14 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     def checkpoint(key, processed=None):
       nonlocal last_request, partials, copy_interval, cast_peak, copy_started, cast_cpu
       stamp = tick()
+      if finished is not None:
+        # CUDA has finished. Preserve every output for the bit audit, but
+        # never accept a late or reversed reply as on-time feedback.
+        index = len(reply_stamps)
+        if processed is not None or index >= len(_REPLY_TIMES) or key != _REPLY_TIMES[index]:
+          raise ValueError('Unexpected FE Jetlink reply timing')
+        reply_stamps.append(stamp)
+        return
       keys = _REQUEST_TIMES
       index = len(request_times)
       # Partial copies and casts never count as a completed step.
@@ -1512,18 +1525,22 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
       # the first camera. Include the work already charged to this slot.
       longest_interval = early + hash_start - slot
 
+      last_hash_cpu = hash_cpu
+
       def check_hash_time(camera=None, nbytes=0):
-        nonlocal hashed, hash_peak, longest_interval
+        nonlocal hashed, hash_peak, longest_interval, last_hash_cpu
+        cpu = thread_time_ns()
         previous_hash = hash_start if hashed is None else hashed
         hashed = tick()
         elapsed = hashed - previous_hash
         if camera is not None:
           if elapsed >= 0 and (hash_peak is None or elapsed > hash_peak[0]):
-            hash_peak = (elapsed, 1 if camera == 'img' else 2, position)
+            hash_peak = (elapsed, 1 if camera == 'img' else 2, position, cpu - last_hash_cpu)
           request_times[camera + '_hash_offset_ns'] = hashed - slot
           request_times['camera_hashed_bytes'] = request_times.get('camera_hashed_bytes', 0) + nbytes
+        last_hash_cpu = cpu
         if not previous_hash <= hashed < deadline:
-          result['hash_thread_ns'] = thread_time_ns() - hash_cpu
+          result['hash_thread_ns'] = cpu - hash_cpu
           result.update(request_times)
           result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                         dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot)
@@ -1676,7 +1693,12 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
       finally:
         link.request_checkpoint = None
     returned = tick()
+    reply_ordered = True
     if stimulus is not None:
+      if len(reply_stamps) != len(_REPLY_TIMES):
+        raise ValueError('Incomplete FE Jetlink reply timing')
+      copying, copied, decoded = reply_stamps
+      reply_ordered = finished <= copying <= copied <= decoded <= returned
       requests += 1
       resets += int(stimulus[2])
       if (type(link.completed) is not int or link.completed != requests
@@ -1707,10 +1729,12 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     if previous is not None:
       result['max_gap_ns'] = max(result['max_gap_ns'], end - previous)
     previous = end
-    if not (finished is not None and dispatched < end < deadline and (last_io is None or last_io <= finished)
+    if not (reply_ordered and finished is not None and dispatched < end < deadline and (last_io is None or last_io <= finished)
             and (hashed if launched is None else launched) < finished <= returned <= audited <= compared <= before_terminal <= end):
       # A reversed final sample must not erase a deadline already reached.
-      record_work(max(last_io or 0, finished, returned, audited, compared, before_terminal) - slot, early)
+      record_work(max(last_io or 0, finished, returned, audited, compared, before_terminal, *reply_stamps) - slot, early)
+      if reply_stamps:
+        result.update((key, stamp - slot) for key, stamp in zip(_REPLY_TIMES, reply_stamps, strict=True))
       result.update(late=1, timing_failure_frame=count, early_setup_ns=early, ready_offset_ns=now - slot,
                     dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot,
                     finished_offset_ns=finished - slot, returned_offset_ns=returned - slot, audited_offset_ns=audited - slot,
@@ -1743,8 +1767,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
       for kind, peak in (('cast', cast_peak), ('hash', hash_peak)):
         if peak is not None:
           result[kind + '_peak_ns'], result[kind + '_peak_camera'], result[kind + '_peak_bytes'] = peak[:3]
-      if cast_peak is not None:
-        result['cast_peak_thread_ns'] = cast_peak[3]
+          result[kind + '_peak_thread_ns'] = peak[3]
   if link is not None:
     result.update(jetlink_frames=link.completed, jetlink_resets=link.resets)
   if 'io_readbacks' not in result:

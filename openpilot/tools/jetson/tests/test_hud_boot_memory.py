@@ -437,10 +437,15 @@ def test_boot_trace_and_renderer_at_ram_sample(monkeypatch, tmp_path, pause, age
   assert row['hud_trace_age_s'] == age
   assert row['panel_gap_count'] == 1
   previous = dict(jetson_mono_s=31., memavailable_kb=6800*1024, hud_trace_age_s=.1, panel_gap_count=0)
-  info = check.history_summary(dict(ok=True, history=dict(samples=[previous, row], read_only=True, fresh=True,
-                                                         available=True, age_s=1.)), .1)
+  reply = dict(ok=True, history=dict(samples=[previous, row], read_only=True, fresh=True, available=True, age_s=1.))
+  info = check.history_summary(reply, .1)
   assert info['crossing'] == (31., row['jetson_mono_s'], 6800*1024, 6552*1024)
-  assert bool(info['gaps']) is (age is not None and age < 2)
+  # A fresh counter alone cannot identify the renderer of the preceding sample.
+  assert info['gaps'] is None
+  if aligned:
+    assert row['renderer_pid'] == 88
+    previous['renderer_pid'] = 88
+  assert bool(check.history_summary(reply, .1)['gaps']) is (age is not None and age < 2)
 
 
 @pytest.mark.parametrize('width', [462, 464])

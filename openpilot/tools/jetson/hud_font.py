@@ -301,6 +301,24 @@ class _MaskBlocks:
     self.starts = array('H')
     self.hashes = bytearray()
 
+  def restore_index(self):
+    # This index is derived from the pinned FE bitmap and rectangle table.
+    # It saves a strided CPU copy and a second digest pass over the atlas.
+    # Every strip is still read back from GL and checked byte for byte.
+    if self.GROUP != 8 or self.starts.itemsize != 2 or self.starts or self.hashes:
+      return False
+    count = 1425
+    try:
+      with _BITMAP.with_suffix('.idx').open('rb') as stream:
+        raw = stream.read(count*34+1)
+    except OSError:
+      return False
+    if len(raw) != count*34 or hashlib.sha256(raw).hexdigest() != '319de57ea6bcad5dc8ed6e1802e03680481e84ce9e16de53f3f7329ac87b0c12':
+      return False
+    self.starts.frombytes(raw[:count*2])
+    self.hashes = raw[count*2:]
+    return True
+
   def _region(self, font, first, end):
     # Bind all original rectangles, including order and exact crop, to the
     # same SHA-256 as the pixels. _packed_layout has pinned the entire table.
@@ -636,6 +654,7 @@ def _from_packed(gl, font, rl, *, checksums=None, extra=None, bitmap=None, row_e
   crop_width = MAX_GLYPH_WIDTH if extra is not None else WIDTH
   strip = np.empty((GLYPH_ROWS, crop_width, 2), np.uint8)
   strip[:, :, 0] = 255
+  indexed = bitmap is not None and isinstance(checksums, _MaskBlocks) and checksums.restore_index()
   if bitmap is None:
     scratch = np.empty((GLYPH_ROWS, WIDTH), np.uint8)
   check = bytearray(GLYPH_ROWS*WIDTH)
@@ -717,7 +736,8 @@ def _from_packed(gl, font, rl, *, checksums=None, extra=None, bitmap=None, row_e
       if isinstance(checksums, _MaskBlocks) and i > max(first, HANGUL_START):
         if rows != GLYPH_ROWS:
           return False
-        checksums.record(font, max(first, HANGUL_START), i, alpha)
+        if not indexed:
+          checksums.record(font, max(first, HANGUL_START), i, alpha)
       started = time.monotonic()
       if not _upload_strip(gl, texture, y, WIDTH, rows, alpha[:rows], check):
         return False

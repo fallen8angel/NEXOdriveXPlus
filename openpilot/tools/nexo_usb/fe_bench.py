@@ -24,7 +24,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
 # The detached archive loads the continuous driver under the same pinned package as fe_study.
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink',
          *('nexo_usb/fe_continuous.py' if name == 'fe_continuous' else f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '030a4f7515ceee55130c038796aad3a187940be7ef0c993ea1ebec652ec6df8c'
+PAYLOAD_SHA = '7b717b1d8758e4bf3ef380d3c9c011096ed9c456f51d42c087dd38109a845009'
 
 
 class Stop(RuntimeError):
@@ -712,10 +712,11 @@ def validate_paced(reply, *, paced=True):
                                      'img_gather_offset_ns', 'big_img_gather_offset_ns', 'queue_end_offset_ns',
                                      'hash_start_offset_ns', 'big_img_hash_offset_ns', 'img_hash_offset_ns', 'camera_hashed_bytes',
                                      'cast_peak_ns', 'cast_peak_thread_ns', 'cast_peak_camera', 'cast_peak_bytes',
-                                     'hash_peak_ns', 'hash_peak_camera', 'hash_peak_bytes',
+                                     'hash_peak_ns', 'hash_peak_thread_ns', 'hash_peak_camera', 'hash_peak_bytes',
                                      'hash_offset_ns', 'reset_offset_ns', 'reset_progress_offset_ns', 'reset_submitted', 'launch_offset_ns',
                                      'engine_done_offset_ns', 'readback_start_offset_ns', 'readback_ready_offset_ns',
                                      'readback_submit_offset_ns', 'readback_submitted', 'readback_sync_offset_ns',
+                                     'reply_copy_offset_ns', 'reply_copied_offset_ns', 'reply_decode_offset_ns',
                                      'finished_offset_ns', 'returned_offset_ns', 'audited_offset_ns', 'compared_offset_ns', 'end_offset_ns'))
       or type(metrics.get('max_slot_ns')) is not int or not 0 < metrics['max_slot_ns'] < 50_000_000
       or type(metrics.get('max_work_ns')) is not int or not metrics['max_slot_ns'] <= metrics['max_work_ns'] < 50_000_000
@@ -953,7 +954,9 @@ def summarize(reply, run, *, paced=False, wait_memory=False):
                              ('launch_offset_ns', '엔진 호출 직전'), ('engine_done_offset_ns', '추론 응답 복사 후'),
                              ('readback_start_offset_ns', '역전송 검사 준비 후'), ('readback_ready_offset_ns', '마지막 역전송 요청 직전'),
                              ('readback_submit_offset_ns', '마지막 역전송 요청 후'), ('readback_sync_offset_ns', '역전송 동기화 후'),
-                             ('finished_offset_ns', '추론과 역전송 검사 후'), ('returned_offset_ns', '응답 확인 후'),
+                             ('finished_offset_ns', '추론과 역전송 검사 후'), ('reply_copy_offset_ns', 'FP32 응답 본문 복사 직전'),
+                             ('reply_copied_offset_ns', '응답 버퍼 복사 후'), ('reply_decode_offset_ns', '응답 해석 후'),
+                             ('returned_offset_ns', '응답 확인 후'),
                              ('audited_offset_ns', '역전송 횟수 확인 후'), ('compared_offset_ns', '출력 비교 후'),
                              ('terminal_offset_ns', '최종 횟수 재검사 직전'), ('end_offset_ns', '프레임 검사 종료')):
             delta = metrics.get(key)
@@ -972,9 +975,9 @@ def summarize(reply, run, *, paced=False, wait_memory=False):
                 and type(end) is int and 0 < end <= size):
               name = 'img' if camera == 1 else 'big_img'
               print(f'최장 {stage} 구간 · {name} · {end}바이트 지점 · {duration / 1e6:.6f}ms')
-              cpu = metrics.get('cast_peak_thread_ns')
-              if prefix == 'cast' and type(cpu) is int and 0 <= cpu < 1 << 63:
-                print('최장 변환 구간 현재 스레드 CPU 사용 시간', f'{cpu / 1e6:.6f}ms')
+              cpu = metrics.get(f'{prefix}_peak_thread_ns')
+              if type(cpu) is int and 0 <= cpu < 1 << 63:
+                print(f'최장 {stage} 구간 현재 스레드 CPU 사용 시간', f'{cpu / 1e6:.6f}ms')
           hashed = metrics.get('camera_hashed_bytes')
           if type(hashed) is int and 0 < hashed <= 2 * 12 * 128 * 256 * 2:
             print('두 카메라 지문 계산에 반영한 바이트', hashed)

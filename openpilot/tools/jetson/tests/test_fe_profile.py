@@ -334,7 +334,7 @@ def test_gpu_slots_and_individual_gaps_separate_from_panel_status(gap, remaining
   ('jetlink_resets', None), ('jetlink_resets', 60), ('jetlink_resets', 61.),
   ('img_cast_offset_ns', 1), ('big_img_cast_offset_ns', 1),
   ('cast_peak_ns', 0), ('cast_peak_thread_ns', 0), ('cast_peak_bytes', 32768), ('cast_peak_camera', 1),
-  ('hash_peak_ns', 0), ('hash_peak_bytes', 262144), ('hash_peak_camera', 2),
+  ('hash_peak_ns', 0), ('hash_peak_thread_ns', 0), ('hash_peak_bytes', 262144), ('hash_peak_camera', 2),
   ('copy_begin_offset_ns', 0), ('copy_image_offset_ns', 0), ('copy_state_offset_ns', 1), ('copy_end_offset_ns', 1),
   ('send_start_offset_ns', 1), ('client_start_offset_ns', 1), ('send_copy_offset_ns', 1), ('send_offset_ns', 1),
   ('request_header_offset_ns', 1), ('input_checked_offset_ns', 1), ('queue_start_offset_ns', 1),
@@ -344,6 +344,7 @@ def test_gpu_slots_and_individual_gaps_separate_from_panel_status(gap, remaining
   ('request_thread_ns', 0), ('hash_thread_ns', 0), ('reset_submitted', 0), ('reset_progress_offset_ns', 1),
   ('engine_done_offset_ns', 1), ('readback_start_offset_ns', 1), ('readback_ready_offset_ns', 1),
   ('readback_submit_offset_ns', 1), ('readback_sync_offset_ns', 1), ('readback_submitted', 1),
+  ('reply_copy_offset_ns', 1), ('reply_copied_offset_ns', 1), ('reply_decode_offset_ns', 1),
   ('hash_start_offset_ns', 1), ('finished_offset_ns', 1), ('hash_offset_ns', 0), ('reset_offset_ns', 0), ('launch_offset_ns', 1), ('returned_offset_ns', 1),
   ('copy_thread_ns', 0), ('compare_thread_ns', 0), ('terminal_offset_ns', 1), ('audited_offset_ns', 1), ('compared_offset_ns', 1),
   ('timing_failure_frame', 1), ('ready_offset_ns', -123), ('wait_offset_ns', -1), ('dispatch_offset_ns', 0), ('end_offset_ns', 1),
@@ -424,7 +425,7 @@ def test_failure_offsets_survive_worker_summary_and_block_a_stale_pass(capsys, b
 @pytest.mark.parametrize('bad', [None, True, 0, -1, 3, 4.0])
 def test_terminal_separates_cast_delay_from_camera_hash(capsys, bad):
   reply = paced_reply(late=1, timing_failure_frame=62, cast_peak_ns=44_660_425, cast_peak_thread_ns=25_000, cast_peak_camera=2, cast_peak_bytes=196608,
-                      hash_peak_ns=2_958_835, hash_peak_camera=1, hash_peak_bytes=786432)
+                      hash_peak_ns=2_958_835, hash_peak_thread_ns=123_456, hash_peak_camera=1, hash_peak_bytes=786432)
   if bad is not None:
     reply['paced']['cast_peak_camera'] = bad
     reply['paced']['hash_peak_bytes'] = 786433
@@ -433,6 +434,7 @@ def test_terminal_separates_cast_delay_from_camera_hash(capsys, bad):
   text = capsys.readouterr().out
   assert ('최장 변환 구간 · big_img · 196608바이트 지점 · 44.660425ms' in text) == (bad is None)
   assert ('최장 변환 구간 현재 스레드 CPU 사용 시간 0.025000ms' in text) == (bad is None)
+  assert ('최장 지문 구간 현재 스레드 CPU 사용 시간 0.123456ms' in text) == (bad is None)
   assert ('최장 지문 구간 · img · 786432바이트 지점 · 2.958835ms' in text) == (bad is None)
   assert '9,001회 통과' not in text
 

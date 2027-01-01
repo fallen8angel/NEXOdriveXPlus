@@ -719,10 +719,11 @@ def history_summary(reply, elapsed):
         if last is not None:
           return stop(i, 'HUD 추적 시각 누락 또는 만료' if stale else '누적값 누락 또는 형식 오류')
         continue
-      # Legacy histories can lack IDs throughout. Do not bridge a loss of
-      # identity once reported, even if adjacent PIDs and counts agree.
+      # Match the Jetson sampler in both directions. A PID or start tick
+      # first seen *after* a gap cannot identify the earlier renderer.
       detailed = 'hud_renderer_pid' in row or 'hud_renderer_ticks' in row
-      if not detailed and (ticks is not None or (pid is not None and 'renderer_pid' not in row)):
+      if last is not None and any((field in row) != (field in rows[i-1])
+                                  for field in ('renderer_pid', 'hud_renderer_pid', 'hud_renderer_ticks')):
         return stop(i, '렌더러 식별 정보 누락')
       if 'renderer_pid' in row:
         current = row['renderer_pid']
