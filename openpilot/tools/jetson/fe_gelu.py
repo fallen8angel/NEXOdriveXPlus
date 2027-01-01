@@ -124,6 +124,15 @@ def continuous_module():
   return fe_continuous
 
 
+def valid_history_cost(cost, rows):
+  # A call may complete just as the time or RAM guard rejects its row.
+  from openpilot.tools.jetson.fe_study import WATCHDOG_S
+  return (type(rows) is int and 0 <= rows <= PACED_FRAMES
+          and type(cost) is dict and cost.keys() == {'calls', 'total_ns'}
+          and type(cost['calls']) is int and max(1, rows) <= cost['calls'] <= min(PACED_FRAMES, rows + 1)
+          and type(cost['total_ns']) is int and 0 < cost['total_ns'] <= WATCHDOG_S * 10**9)
+
+
 def _cpu_payload(stream, source, directory, *, sidecar=False, run_id=None, history=None):
   """Anonymous, bounded handoff. Never pickle objects, inputs or ORT sessions."""
   evidence = {}
@@ -148,6 +157,9 @@ def _cpu_payload(stream, source, directory, *, sidecar=False, run_id=None, histo
     rows = getattr(history, 'rows_written', None)
     if type(rows) is int and 0 <= rows <= PACED_FRAMES and isinstance(error, (ContinuousBudgetError, _ReserveError)):
       evidence['cpu_history_rows'] = rows
+      cost = getattr(history, 'cpu_cost', None)
+      if valid_history_cost(cost, rows):
+        evidence['cpu_history_cost'] = cost
     # Keep CPU mismatches available to the supervisor without exception text or filenames.
     stream.write(json.dumps({'failed': True, **evidence}, allow_nan=False).encode() + b'\n')
     return
@@ -174,6 +186,10 @@ def _consume_cpu(stream, source, directory, result, *, sidecar=False, run_id=Non
         or ('cpu_low_bytes' not in record and record.get('continuous_budget_lost') is not True)):
       raise ValueError('Invalid interrupted CPU history')
     result['cpu_history_rows'] = rows
+  if 'cpu_history_cost' in record:
+    if not valid_history_cost(record['cpu_history_cost'], record.get('cpu_history_rows')):
+      raise ValueError('Invalid interrupted CPU timing')
+    result['cpu_history_cost'] = record['cpu_history_cost']
   if 'cpu_low_bytes' in record:
     error = _ReserveError(record['cpu_low_bytes'])
     result['cpu_low_bytes'] = error.available
@@ -570,6 +586,7 @@ def _input_hash(feeds, *, original=False, hash_progress=None):
       raise ValueError('Incomplete FE reference camera table')
     scratch = np.empty(6144, np.uint16)
     indices = np.empty(scratch.size, np.intp)
+    full_index = indices[:]
   for name, value in sorted(feeds.items()):
     image = original and name in ('img', 'big_img')
     if not value.flags.c_contiguous or value.dtype != (np.uint8 if image else np.float16):
@@ -579,8 +596,14 @@ def _input_hash(feeds, *, original=False, hash_progress=None):
       # Only the two UINT8 inputs differ in the reviewed export. Limit
       # temporary conversion to 64 KiB instead of copying whole images.
       flat = value.reshape(-1)
-      for start in range(0, flat.size, scratch.size):
-        part = flat[start:start + scratch.size]
+      # Both FE cameras consist of whole blocks. Reuse the two views
+      # across the pair and slice only for a short final block.
+      complete = flat.size - flat.size % scratch.size
+      for part in flat[:complete].reshape(-1, scratch.size):
+        full_index[:] = part
+        digest.update(np.take(table, full_index, out=scratch, mode='wrap'))
+      if complete < flat.size:
+        part = flat[complete:]
         index = indices[:part.size]
         index[:] = part
         digest.update(np.take(table, index, out=scratch[:part.size], mode='wrap'))
@@ -645,7 +668,7 @@ def _verified_baseline(baseline):
   return contract, spec, evidence, outputs, _verified_frames(evidence)
 
 
-def checked_cpu_runner(cpu, images, version, *, check_budget=None):
+def checked_cpu_runner(cpu, images, version, *, check_budget=None, call_cost=None):
   """Bind FE comparison to the original CPU session and bounded allocator settings."""
   session = cpu.session
 
@@ -664,7 +687,12 @@ def checked_cpu_runner(cpu, images, version, *, check_budget=None):
 
   def run(feeds):
     check()
+    if call_cost is not None:
+      start = time.monotonic_ns()
     result = cpu.run(feeds)
+    if call_cost is not None:
+      call_cost['total_ns'] += time.monotonic_ns() - start
+      call_cost['calls'] += 1
     check()  # An in-call fallback or replacement invalidates even the last prediction.
     return result
 

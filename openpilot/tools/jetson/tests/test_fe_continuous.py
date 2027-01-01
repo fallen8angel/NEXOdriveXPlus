@@ -650,11 +650,14 @@ def test_reference_hash_uses_all_uint8_values_and_unaligned_tail(monkeypatch):
   feeds = {'img': raw, 'big_img': raw[::-1].copy(), 'controls': np.array([-0., 0.], np.float16)}
   expected = fe._input_hash({k: v.astype(np.float16) for k, v in feeds.items()})
   take, sizes, buffers = np.take, [], []
+  full = []
 
   def checked(table, indices, *, out, mode):
     sizes.append(indices.size)
     assert indices.dtype == np.intp
     buffers.append(indices.base)
+    if indices.size == 6144:
+      full.append((indices, out))
     assert out.nbytes + indices.size * np.dtype(np.intp).itemsize <= 61440
     return take(table, indices, out=out, mode=mode)
 
@@ -662,6 +665,7 @@ def test_reference_hash_uses_all_uint8_values_and_unaligned_tail(monkeypatch):
   assert fe._input_hash(feeds, original=True) == expected
   assert sum(sizes) == raw.size * 2
   assert buffers[0] is not None and all(buf is buffers[0] for buf in buffers)
+  assert len(full) == 6 and all(i is full[0][0] and o is full[0][1] for i, o in full)
   raw[-1] ^= 1
   assert fe._input_hash(feeds, original=True) != expected
 

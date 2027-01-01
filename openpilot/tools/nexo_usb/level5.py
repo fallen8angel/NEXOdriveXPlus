@@ -7090,6 +7090,10 @@ def bulk_host(ids, *, expected=None):
   iface = usb_interface()
   index = if_nametoindex(iface)
   net = Path('/sys/class/net') / iface / 'device'
+
+  def check_ncm(stage):
+    require(usb_interface() == iface and if_nametoindex(iface) == index, 'NCM changed ' + stage)
+
   target = bulk_target(net, ids)
   # The seed claim is released while the CPU computes its reference. Match
   # the original host route and all endpoint owners before reopening libusb.
@@ -7101,6 +7105,9 @@ def bulk_host(ids, *, expected=None):
     devices = [d for d in context.getDeviceIterator(skip_on_error=True)
                if (d.getBusNumber(), d.getDeviceAddress(), d.getVendorID(), d.getProductID()) == (bus, address, *ids)]
     require(len(devices) == 1 and devices[0].getDeviceSpeed() >= usb1.SPEED_SUPER, 'Bulk device changed')
+    # Enumeration and descriptor reads can outlive a route even when every
+    # USB attribute stays unchanged. Recheck before opening and claiming AI.
+    check_ncm('before AI open')
     if JETSON_AI_FD:
       require(ids == (0x04d8, 0x1234) and callable(getattr(context, 'wrapSysDevice', None)),
               'AGNOS requires libusb1 wrapSysDevice')
@@ -7114,8 +7121,9 @@ def bulk_host(ids, *, expected=None):
         require((dev.getVendorID(), dev.getProductID(), dev.getDeviceAddress()) == (*ids, address)
                 and dev.getBusNumber() in (0, bus), 'Wrapped USB identity changed')
       # A fallback route to another cdc_ncm adapter must not attest this claim.
-      require(usb_interface() == iface and if_nametoindex(iface) == index, 'NCM changed before AI claim')
+      check_ncm('after AI open')
       require(handle.getConfiguration() == config and bulk_target(net, ids) == target, 'Changed USB configuration')
+      check_ncm('before AI claim')
       handle.claimInterface(interface)
       try:
         # A blocking claim may span a configuration or endpoint change.
@@ -7123,7 +7131,7 @@ def bulk_host(ids, *, expected=None):
         def check_claim():
           require(handle.getConfiguration() == config and bulk_target(net, ids, claimed=True) == target,
                   'USB changed during AI claim')
-          require(usb_interface() == iface and if_nametoindex(iface) == index, 'NCM changed during AI claim')
+          check_ncm('during AI claim')
         check_claim()
         link = TimedBulk(handle, timeout_ms=OUTAGE_MS, interface=interface, ep_in=ep_in, ep_out=ep_out)
         link.wire_protocol = wire
@@ -7141,7 +7149,7 @@ def bulk_host(ids, *, expected=None):
       else:
         handle.close()
   require(bulk_target(net, ids) == target, 'USB changed during AI replay')
-  require(usb_interface() == iface and if_nametoindex(iface) == index, 'NCM changed during AI replay')
+  check_ncm('during AI replay')
 
 
 def bulk_ffs(reader, writer):
@@ -7159,8 +7167,13 @@ def bulk_ffs(reader, writer):
     def send_tagged(self, secret, kind, seq, payload, timeout):
       started = time.perf_counter_ns()
       until = self.frame_until if self.frame_until is not None else started + int(timeout*1e9)
+      # The worker may resume after the dispatch check. A late or
+      # reversed tag interval must never reach the frame writer.
+      require(started < until, 'Bulk deadline exceeded')
       tag = usb_tag(secret, kind, seq, payload)
-      self.auth_ns = time.perf_counter_ns()-started
+      ended = time.perf_counter_ns()
+      require(started <= ended < until, 'Bulk deadline exceeded')
+      self.auth_ns = ended-started
       self.writev_ns = 0
       self.send(kind, seq, (tag, payload), timeout=bulk_remaining(until))
 

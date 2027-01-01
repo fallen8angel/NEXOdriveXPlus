@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
 import hashlib
+import io
 from itertools import pairwise
 import json
 import os
@@ -89,7 +90,7 @@ class _FileRows:
 
   def __init__(self, history):
     self.history = history
-    self.checks = []
+    self.checks = b''
 
   def _read(self, index, frames):
     # Avoid buffered read-ahead returning stale bytes. Include the EOF
@@ -101,20 +102,25 @@ class _FileRows:
 
   def bind(self, digest, frames):
     self.history.stream.flush()
+    checks = io.BytesIO()
     for index in range(frames):
       if index % 32 == 0:
-        self.history.check_budget()
-        fe.require_reserve()
+        self.history.check_room()
       row = self._read(index, frames)
       digest.update(row)
-      self.checks.append(hashlib.sha256(row).digest())
-    self.history.check_budget()
-    fe.require_reserve()
+      checks.write(hashlib.sha256(row).digest())
+    # Publish only after all rows (including the final EOF check) have been checked.
+    data = checks.getvalue()
+    self.history.check_room()
+    self.checks = data
     return digest.digest()
 
   def __getitem__(self, index):
-    row = self._read(index, len(self.checks))
-    if hashlib.sha256(row).digest() != self.checks[index]:
+    frames = len(self.checks) // 32
+    if type(index) is not int or not 0 <= index < frames:
+      raise IndexError(index)
+    row = self._read(index, frames)
+    if hashlib.sha256(row).digest() != self.checks[index * 32:(index + 1) * 32]:
       raise ValueError('Changed FE continuous history row')
     return row
 
@@ -210,25 +216,27 @@ class ContinuousHistory:
     if type(self.deadline_ns) is not int or not fe.PACED_FRAMES * fe.PERIOD_NS < self.deadline_ns - time.monotonic_ns() <= WATCHDOG_S * 10**9:
       raise fe.ContinuousBudgetError('Insufficient FE time for a continuous replay')
 
+  def check_room(self):
+    fe.require_reserve()
+    self.check_budget()
+
   def write(self, source, baseline):
     from openpilot.tools.jetson.fe_ort import VERSION
     _, spec, identity, _ = baseline
     if os.getppid() != self.owner or identity.get('version') != VERSION or digest(source) != MODEL_SHA:
       raise ValueError('Unexpected continuous CPU source')
     self.rows_written = 0
-    def cpu_boundary():
-      fe.require_reserve()
-      self.check_budget()
-    cpu_boundary()
+    self.cpu_cost = dict(calls=0, total_ns=0)
+    self.check_room()
     with closing(CPUReference(source, threads=1, bounded_memory=True)) as cpu:
-      run = fe.checked_cpu_runner(cpu, set(), VERSION, check_budget=cpu_boundary)
+      run = fe.checked_cpu_runner(cpu, set(), VERSION, check_budget=self.check_room, call_cost=self.cpu_cost)
       receipt = self._transfer(spec, identity, os.getpid(), _records(spec, fe.PACED_FRAMES, run))
-    self.check_budget()
+    self.check_room()
     self.stream.flush()
-    self.check_budget()
+    self.check_room()
     if digest(source) != MODEL_SHA:
       raise ValueError('Continuous CPU model changed')
-    self.check_budget()
+    self.check_room()
     return receipt
 
   def _transfer(self, spec, identity, child, records=None):
@@ -246,6 +254,8 @@ class ContinuousHistory:
       row = self.stream.read(width) if records is None else next(records, None)
       if type(row) is not bytes or len(row) != width:
         raise ValueError('Incomplete FE continuous history')
+      if i == fe.PACED_FRAMES - 1:
+        fe.require_reserve()
       self.check_budget()
       if records is not None:
         if self.stream.write(row) != width:
@@ -258,9 +268,10 @@ class ContinuousHistory:
     extra = self.stream.read(1) if records is None else next(records, None)
     if extra != (b'' if records is None else None):
       raise ValueError('Extra FE continuous history')
-    self.check_budget()
-    return dict(worker_pid=self.owner, cpu_pid=child, source_sha256=fe.reference_binding(identity),
-                reference_sha256=reference.hexdigest(), output_sha256=outputs.hexdigest())
+    receipt = dict(worker_pid=self.owner, cpu_pid=child, source_sha256=fe.reference_binding(identity),
+                   reference_sha256=reference.hexdigest(), output_sha256=outputs.hexdigest())
+    self.check_room()
+    return receipt
 
   def accept(self, child, baseline, receipt):
     from openpilot.tools.jetson.fe_ort import VERSION

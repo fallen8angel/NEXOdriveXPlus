@@ -242,7 +242,7 @@ def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, 
   original = getattr(installed, 'nexo_original', installed)
   fe_replay = profile == 'nexo-experiment-fe_gelu_replay'
   if fe_replay:
-    from openpilot.tools.jetson.trt_observation import _clear_load_frames
+    from openpilot.tools.jetson.trt_observation import _clear_load_frames, _init_fe_plugins
 
   class Logger(trt.ILogger):
     WARNING = trt.Logger.WARNING
@@ -277,6 +277,11 @@ def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, 
       return getattr(trt, name)
   runtime = RuntimeView()
   runtime.Logger = Logger
+  if fe_replay and getattr(trt, 'init_libnvinfer_plugins', None) is not None:
+    def checked_plugins(logger, namespace):
+      _capture.get()['report']('fe_before_plugins', 0.0, 'initializing plugins')
+      return _init_fe_plugins(trt.init_libnvinfer_plugins, logger, namespace)
+    runtime.init_libnvinfer_plugins = checked_plugins
   if strict_fp32:
     class FP32Builder:
       def __init__(self, *args):

@@ -363,9 +363,10 @@ def test_reject_before_trt(monkeypatch, tmp_path):
 @pytest.mark.parametrize('fault', ['none', 'threads', 'tf32', 'workspace', 'ram', 'parse', 'parser_low',
                                    'during_parse', 'lost_sample', 'no_samples', 'at_floor',
                                    'link_before', 'link_after', 'link_replace', 'link_alias',
-                                   *(f'{edge}_{condition}' for edge in ('trim', 'serialize')
+                                   *(f'{edge}_{condition}' for edge in ('trim', 'serialize', 'plugins')
                                      for condition in ('dip', 'missing', 'sample', 'lost', 'floor', 'short', 'paced', 'continuous',
                                                        'short_ok', 'paced_ok', 'continuous_ok')),
+                                   'plugins_false', 'plugins_void', 'plugins_integer',
                                    *(f'digest_{stage}_{margin}' for stage in range(3) for margin in ('short', 'exact')),
                                    'budget_config', 'budget_config_long', 'plan_budget_load', 'plan_budget_load_long',
                                    'plan_budget_context', 'plan_budget_context_long', 'plan_budget_ok', 'plan_budget_ok_long',
@@ -434,9 +435,27 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
 
   phase = 'builder'
   waited = False
-  if fault.startswith(('trim_', 'serialize_')) or fault in ('parse_stale', 'parse_lost_live'):
+  if fault.startswith(('trim_', 'serialize_', 'plugins_')) or fault in ('parse_stale', 'parse_lost_live'):
     monitor = experiments._BuildSamples()
     monitor.update(samples=1, host_memavailable_min_bytes=3 << 30)
+  plugin_calls = []
+  if fault.startswith('plugins_'):
+    class Logger(trt.Logger):
+      def __init__(self, severity):
+        nonlocal phase
+        super().__init__(severity)
+        # Jetlink has already logged available RAM. The next native call
+        # initializes plugins before the first patch progress callback.
+        phase = 'plugins'
+
+    def initialize(logger, namespace):
+      nonlocal phase
+      plugin_calls.append(namespace)
+      phase = 'builder'
+      return {'plugins_false': False, 'plugins_void': None, 'plugins_integer': 1}.get(fault, True)
+
+    trt.Logger = Logger
+    trt.init_libnvinfer_plugins = initialize
   if fault in ('parse_stale', 'parse_lost_live'):
     class Inflight:
       def acquire(self, timeout):
@@ -464,7 +483,7 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
     return dict(MemAvailable_bytes=(2 << 30) - 1024 * (fault == phase + '_dip'))
   monkeypatch.setattr(experiments, '_host_memory', measure)
   # The three builder cross-checks are independent of the injected stage observations.
-  monkeypatch.setattr(experiments, 'fe_host_memory', lambda: measure() if phase in ('trim', 'serialize') else dict(MemAvailable_bytes=6 << 30))
+  monkeypatch.setattr(experiments, 'fe_host_memory', lambda: measure() if phase in ('trim', 'serialize', 'plugins') else dict(MemAvailable_bytes=6 << 30))
 
   if fault.startswith('digest_'):
     from openpilot.tools.jetson import prepare_engine
@@ -607,12 +626,12 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
                optimization_level=1, arithmetic_rewrite=True, full_model=True)
   vendor, result = builder['vendor'], {}
   history = None
-  if fault.startswith(('trim_', 'serialize_')) and fault.split('_')[1] in ('short', 'paced', 'continuous'):
+  if fault.startswith(('trim_', 'serialize_', 'plugins_')) and fault.split('_')[1] in ('short', 'paced', 'continuous'):
     paced = {'short': False, 'paced': True, 'continuous': 'continuous'}[fault.split('_')[1]]
     deadline = study.WATCHDOG_S * 10**9
     limit = deadline - (fe.PACED_FRAMES * fe.PERIOD_NS if paced else 1)
     def clock():
-      expired = phase == 'serialize' if fault.startswith('serialize_') else 'parser_trim' in events
+      expired = 'parser_trim' in events if fault.startswith('trim_') else phase == fault.split('_')[0]
       return limit + int(expired and not fault.endswith('_ok'))
     monkeypatch.setattr(experiments, 'time', SimpleNamespace(monotonic_ns=clock, monotonic=lambda: clock() / 1e9))
     trial.update(paced=paced, fe_deadline_ns=deadline)
@@ -688,13 +707,23 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
     return
   assert result['builder_available_bytes'] == [int(5.2 * (1 << 30))] * 3
   assert row['state'] == 'failed' and output is None and not row['production_cache_published']
-  if fault.startswith(('trim_', 'serialize_')):
+  if fault.startswith(('trim_', 'serialize_', 'plugins_')):
     edge, condition = fault.split('_', 1)
-    assert row['parser_link_released'] and path.stat().st_nlink == 1 and not (tmp_path/'stage/experiment.plan').exists()
-    if condition == 'floor' or condition.endswith('_ok'):
-      assert phase == 'plan' and 'simulated native boundary' in row['error']
+    assert path.stat().st_nlink == 1 and not (tmp_path/'stage/experiment.plan').exists()
+    allowed = condition == 'floor' or condition.endswith('_ok')
+    rejected_status = condition in ('false', 'void', 'integer')
+    if edge == 'plugins':
+      assert plugin_calls == ([''] if allowed or rejected_status else [])
+      if not allowed:
+        assert 'network_flags' not in builder and not events
     else:
-      assert phase == edge and events == (['parser_trim'] if edge == 'trim' else ['parser_trim', 'reserve'])
+      assert row['parser_link_released']
+    if allowed:
+      assert phase == 'plan' and 'simulated native boundary' in row['error']
+    elif rejected_status:
+      assert row['failed_phase'] == 'building' and 'plugin initialization failed' in row['error']
+    else:
+      assert phase == edge and events == {'plugins': [], 'trim': ['parser_trim'], 'serialize': ['parser_trim', 'reserve']}[edge]
       if condition in ('short', 'paced', 'continuous'):
         assert 'TimeoutError' in row['error']
         assert row['failed_phase'] == ('fe_paced_budget' if paced else 'building')

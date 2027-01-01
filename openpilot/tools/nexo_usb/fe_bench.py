@@ -24,7 +24,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
 # The detached archive loads the continuous driver under the same pinned package as fe_study.
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink',
          *('nexo_usb/fe_continuous.py' if name == 'fe_continuous' else f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'a330b8a55cd276fb0371b974db92f13c547d257851459037a381b9713bac7c12'
+PAYLOAD_SHA = 'd0bbce7908cecb783513bdad333ed78424f97db0a251ef5794e4961142aa08e6'
 
 
 class Stop(RuntimeError):
@@ -692,7 +692,7 @@ def validate_paced(reply, *, paced=True):
   continuous = paced == 'continuous'
   metrics = reply.get('paced')
   remaining = reply.get('paced_remaining_ns')
-  if 'cpu_history_rows' in reply or 'cpu_low_bytes' in reply:
+  if 'cpu_history_rows' in reply or 'cpu_history_cost' in reply or 'cpu_low_bytes' in reply:
     raise Stop('CPU 준비 중단 기록과 장시간 시험 성공 기록이 함께 있습니다.')
   if (not paced or not exact_counts(metrics, 9001) or reply.get('physical_hud_verified') is not False
       or type(remaining) is not int or not 450_050_000_000 <= remaining <= 960_000_000_000
@@ -944,6 +944,12 @@ def summarize(reply, run, *, paced=False, wait_memory=False):
       if (paced == 'continuous' and reply.get('reason') in ('RAM_FLOOR', 'GPU_9001_BUDGET')
           and type(rows) is int and 0 <= rows <= 9001):
         print(f'중단 전 CPU 원본 이력 기록 {rows:,} / 9,001개 · GPU 재생 미실행')
+        cost = reply.get('cpu_history_cost')
+        if (type(cost) is dict and cost.keys() == {'calls', 'total_ns'}
+            and type(cost['calls']) is int and max(1, rows) <= cost['calls'] <= min(9001, rows + 1)
+            and type(cost['total_ns']) is int and 0 < cost['total_ns'] <= 960_000_000_000):
+          count, total = cost['calls'], cost['total_ns']
+          print(f'CPU 원본 호출 {count:,}회 · 누적 {total / 1e9:.3f}초 · 평균 {total / count / 1e6:.3f}ms · 기록 전 중단 {count - rows}회')
       remaining = reply.get('paced_remaining_ns')
       if type(remaining) is int and 0 <= remaining <= 960_000_000_000:
         print(f'장시간 시험 직전 감시 잔여 시간 {remaining / 1e9:.9f}초 · 9,001개 시간 구간에 450.05초가 필요합니다.')
@@ -1049,7 +1055,7 @@ def summarize(reply, run, *, paced=False, wait_memory=False):
   for current, minimum, floor in (('ram_mib', 'required_mib', 6656), ('free_mib', 'required_free_mib', 4096)):
     if (type(reply.get(current)) is not int or type(reply.get(minimum)) is not int or not reply[current] >= reply[minimum] >= floor):
       raise Stop('메모리 또는 저장 공간 확인이 불완전합니다.')
-  if ('cpu_history_rows' in reply or 'cpu_low_bytes' in reply
+  if ('cpu_history_rows' in reply or 'cpu_history_cost' in reply or 'cpu_low_bytes' in reply
       or reply.get('driving_approved') is not False or reply.get('production_cache_published') is not False
       or not all(reply.get(key) is True for key in ('model_verified', 'display_only', 'reverse_offroad'))
       or reply.get('missing') != [] or reply.get('synthetic_passed') is not run

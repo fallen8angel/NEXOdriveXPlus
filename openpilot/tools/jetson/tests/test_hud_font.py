@@ -883,3 +883,94 @@ def test_decoder_releases_discarded_strip_before_allocating_next(monkeypatch):
   finally:
     rows.close()
   assert released == [123]
+
+
+@pytest.mark.parametrize('fault', ['none', 'changed', 'short', 'trailing', 'close'])
+def test_bitmap_stream_bounds_reads_and_rechecks_before_decoding(monkeypatch, fault):
+  from io import BytesIO
+  data = atlas._BITMAP.read_bytes()
+  ffi = _bitmap_raylib().ffi
+  opened, sizes = [], []
+
+  class Tracked(BytesIO):
+    def read(self, size=-1):
+      sizes.append(size)
+      return super().read(size)
+
+  def reopen(mode):
+    assert mode == 'rb'
+    raw = data
+    if opened:
+      if fault == 'changed':
+        raw = raw[:4] + bytes([raw[4] ^ 1]) + raw[5:]
+      elif fault == 'short':
+        raw = raw[:100]
+      elif fault == 'trailing':
+        raw += b'x'
+    opened.append(Tracked(raw))
+    return opened[-1]
+
+  monkeypatch.setattr(atlas, '_BITMAP', NS(open=reopen))
+  monkeypatch.setattr(atlas, '_bitmap_decoder', lambda: None)
+  rows = atlas._bitmap_source(ffi)
+  assert rows is not None and opened[0].closed
+  if fault in ('changed', 'short'):
+    monkeypatch.setattr(atlas.zlib, 'decompressobj', lambda: pytest.fail('Unverified data reached zlib'))
+    with pytest.raises(ValueError):
+      next(rows)
+  elif fault == 'trailing':
+    with pytest.raises(ValueError):
+      for _ in rows:
+        pass
+  elif fault == 'close':
+    next(rows)
+    rows.close()
+  else:
+    assert sum(row.nbytes for row in rows) == 11940*32 + atlas.WIDTH*atlas.HEIGHT//2
+  assert all(0 < size <= 65536 for size in sizes)
+  assert len(opened) == 2 and all(stream.closed for stream in opened)
+
+
+@pytest.mark.parametrize('interrupt', [True, False])
+def test_glyph_table_uses_one_owned_block(monkeypatch, interrupt):
+  rl = _bitmap_raylib()
+  ffi, lib = rl.ffi, rl.rl
+  font = ffi.new('Font *')
+  points = _bitmap_points(ffi)
+  font.glyphCount = len(points)
+  metrics = next(atlas._bitmap_source(ffi)).copy()
+  size = font.glyphCount*ffi.sizeof('GlyphInfo')
+  allocations, released = [], []
+  original = np.frombuffer
+
+  def allocate(n):
+    allocations.append(n)
+    buf = lib.MemAlloc(n)
+    ct.memset(int(ffi.cast('uintptr_t', buf)), 0xA5, n)
+    return buf
+
+  def read(buf, *args, **kwargs):
+    if len(buf) == size and interrupt:
+      raise KeyboardInterrupt
+    return original(buf, *args, **kwargs)
+
+  def release(buf):
+    if buf:
+      released.append(True)
+      lib.MemFree(buf)
+
+  monkeypatch.setattr(np, 'frombuffer', read)
+  monkeypatch.setattr(np, 'zeros', lambda *a, **kw: pytest.fail('Second glyph table'))
+  proxy = NS(ffi=ffi, rl=NS(MemAlloc=allocate, MemFree=release))
+  try:
+    if interrupt:
+      with pytest.raises(KeyboardInterrupt):
+        atlas._restore_metrics(font, proxy, points, iter([metrics]))
+      assert allocations == [size] and not font.glyphs and released == [True]
+    else:
+      atlas._restore_metrics(font, proxy, points, iter([metrics]))
+      assert allocations == [size, len(points)*16] and not released
+      assert not original(ffi.buffer(font.glyphs, size), np.int32).reshape(-1, 10)[:, 4:6].any()
+  finally:
+    lib.MemFree(font.recs)
+    lib.MemFree(font.glyphs)

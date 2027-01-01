@@ -596,14 +596,33 @@ def _bitmap_source(ffi):
       or tuple(ffi.offsetof('Image', k) for k in ('data', 'width', 'height', 'mipmaps', 'format')) != (0, 8, 12, 16, 20)
       or ffi.sizeof('Rectangle') != 16 or tuple(ffi.offsetof('Rectangle', k) for k in ('x', 'y', 'width', 'height')) != (0, 4, 8, 12)):
     return None
+  # Verify the entire archive before decoding. Keep only the length and
+  # digest of each prefix, not 2.51 MiB of compressed data during upload.
+  path = _BITMAP
+  prefix = hashlib.sha256()
+  checks = []
   try:
-    with _BITMAP.open('rb') as stream:
-      data = stream.read(2636521)
+    with path.open('rb') as stream:
+      for _ in range(1 + len(_strip_tops())):  # metrics followed by alpha strips
+        header = stream.read(4)
+        size = int.from_bytes(header, 'little')
+        if len(header) != 4 or not 0 < size <= 65536 - 4:
+          return None
+        payload = stream.read(size)
+        if len(payload) != size:
+          return None
+        prefix.update(header)
+        prefix.update(payload)
+        checks.append((size, prefix.digest()))
+      if stream.read(1) or prefix.hexdigest() != _BITMAP_SHA:
+        return None
   except OSError:
     return None
-  if hashlib.sha256(data).hexdigest() == _BITMAP_SHA:
-    return _bitmap_rows(memoryview(data), native=_bitmap_decoder())
-  return None
+
+  def rows():
+    with path.open('rb') as stream:
+      yield from _bitmap_rows(stream, native=_bitmap_decoder(), checks=checks)
+  return rows()
 
 
 def _bitmap_decoder():
@@ -623,16 +642,27 @@ def _bitmap_decoder():
     return None
 
 
-def _bitmap_rows(data, *, native=None):
+def _bitmap_rows(data, *, native=None, checks=None):
   import numpy as np
   ctx = native[0]() if native else None
   try:
     digest = hashlib.sha256() if ctx else None
-    for n in (11940*32, 4*WIDTH, *(min(GLYPH_ROWS, HEIGHT//2-y)*WIDTH for y in range(4, HEIGHT//2, GLYPH_ROWS))):
-      size = int.from_bytes(data[:4], 'little')
-      if not size or size+4 > len(data):
-        raise ValueError('Incomplete FE bitmap strip')
-      chunk, data = data[4:4+size], data[4+size:]
+    prefix = hashlib.sha256() if checks is not None else None
+    sizes = (11940*32, 4*WIDTH, *(min(GLYPH_ROWS, HEIGHT//2-y)*WIDTH for y in range(4, HEIGHT//2, GLYPH_ROWS)))
+    for i, n in enumerate(sizes):
+      if checks is None:
+        size = int.from_bytes(data[:4], 'little')
+        if not size or size+4 > len(data):
+          raise ValueError('Incomplete FE bitmap strip')
+        chunk, data = data[4:4+size], data[4+size:]
+      else:
+        # Never pass bytes from a replaced or modified file to either decoder.
+        size, expected = checks[i]
+        raw = data.read(4+size)
+        prefix.update(raw)
+        if len(raw) != 4+size or prefix.digest() != expected:
+          raise ValueError('Changed FE bitmap strip')
+        chunk = memoryview(raw)[4:]
       if ctx:
         # Keep each output independent. The previous row can still be in
         # use when the next one is decoded. A null output count requires
@@ -652,7 +682,8 @@ def _bitmap_rows(data, *, native=None):
           raise ValueError('Incomplete FE bitmap strip')
         yield np.frombuffer(decoded, np.uint8)
         del decoded, decoder
-    if data:
+    trailing = data if checks is None else data.read(1)
+    if trailing:
       raise ValueError('Trailing FE bitmap data')
     # Exhausted before _replace transfers texture ownership.
     if ctx and digest.hexdigest() != '08b3d847cf76ce91584c19c728b111263416c3daa110ced4679fbde363c2d78b':
@@ -670,15 +701,20 @@ def _restore_metrics(font, rl, points, bitmap):
       or metrics[:, 4:6].min() < 0 or metrics[:, 4].max() > MAX_GLYPH_WIDTH or metrics[:, 5].max() > GLYPH_ROWS):
     raise ValueError('Unexpected FE glyph metrics')
   rects = _row_layout(metrics[:, 4:6])
-  # Initialize every data pointer to NULL before raylib takes ownership.
-  block = np.zeros((font.glyphCount, 10), np.int32)
-  block[:, :4], block[:, 6:] = metrics[:, :4], metrics[:, 4:]
-  src = ffi.from_buffer(block)
-  raw = lib.MemAlloc(len(src))
+  # Fill the verified 40-byte GlyphInfo layout in the single owned table.
+  # Initialize all pointer words before transferring ownership to raylib.
+  size = font.glyphCount * 40
+  raw = lib.MemAlloc(size)
   if not raw:
     raise MemoryError
-  ffi.memmove(raw, src, len(src))
-  font.glyphs = ffi.cast('GlyphInfo *', raw)
+  try:
+    block = np.frombuffer(ffi.buffer(raw, size), np.int32).reshape(-1, 10)
+    block[:, :4], block[:, 6:] = metrics[:, :4], metrics[:, 4:]
+    block[:, 4:6] = 0
+    font.glyphs = ffi.cast('GlyphInfo *', raw)
+  finally:
+    if not font.glyphs:
+      lib.MemFree(raw)
   if rects is None or not _install_rects(font, rl, rects):
     raise ValueError('Unexpected FE bitmap rectangles')
   # A bound search method would retain every rectangle through upload and
@@ -941,5 +977,9 @@ def direct(renderer, rl, size):
     transferred = True
     return result
   finally:
-    if not transferred and font.glyphs:
-      lib.UnloadFont(font[0])
+    try:
+      if bitmap is not None:
+        bitmap.close()
+    finally:
+      if not transferred and font.glyphs:
+        lib.UnloadFont(font[0])

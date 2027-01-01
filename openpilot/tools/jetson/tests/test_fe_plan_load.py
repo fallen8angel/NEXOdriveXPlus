@@ -170,7 +170,7 @@ def test_fe_reserve_before_runtime_creation(runtime, monkeypatch, boundary, faul
     raise MemoryError('end of test')
 
   observe.fe_load_samples = samples
-  r.vendor.trt.init_libnvinfer_plugins = lambda *args: r.events.append('plugins')
+  r.vendor.trt.init_libnvinfer_plugins = lambda *args: r.events.append('plugins') or True
   r.vendor.trt.Runtime = lambda logger: r.events.append('runtime')
   monkeypatch.setattr(engine_experiments, 'fe_host_memory', available)
   checked = trt_observation.engine_class(r.vendor, fe_spec=object())
@@ -182,6 +182,19 @@ def test_fe_reserve_before_runtime_creation(runtime, monkeypatch, boundary, faul
     assert samples['incomplete'] is True
   else:
     assert samples['host_memavailable_min_bytes'] == floor - 1024 * (fault != 'exact')
+
+
+@pytest.mark.parametrize('status', [False, None, 1])
+def test_fe_failed_plugins_stop_before_runtime(runtime, monkeypatch, status):  # noqa: F811
+  from openpilot.tools.jetson import engine_experiments, trt_observation
+  r = runtime
+  monkeypatch.setattr(engine_experiments, 'fe_host_memory', lambda: dict(MemAvailable_bytes=3 << 30))
+  r.vendor.trt.init_libnvinfer_plugins = lambda *args: r.events.append('plugins') or status
+  r.vendor.trt.Runtime = lambda logger: pytest.fail('Runtime entered after plugin initialization failed')
+  checked = trt_observation.engine_class(r.vendor, fe_spec=object())
+  with pytest.raises(RuntimeError, match='plugin initialization failed'):
+    checked(r.plan, expected_plan_sha256=hashlib.sha256(r.plan.read_bytes()).hexdigest())
+  assert r.events == ['plugins'] and not r.live
 
 
 @pytest.mark.parametrize('spare', ('unknown', 'floor', 'short', 'exact'))

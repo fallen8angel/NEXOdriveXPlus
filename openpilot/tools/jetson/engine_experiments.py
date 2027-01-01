@@ -666,9 +666,10 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
 
       def guard_build(stage, fraction, message):
         nonlocal saved_plan
-        if stage == 'fe_before_serialize':
-          # The last native flag and pool reads follow the parser gate.
-          # Rejoin the sampler and charge that time before tactic search.
+        if stage in ('fe_before_plugins', 'fe_before_serialize'):
+          # Logger creation precedes Jetlink's first patch report. Final
+          # flag and pool reads follow the parser gate. Rejoin the sampler
+          # and charge both intervals before the next native call.
           _reserve_fe_load(0, low_water)
           check_trial_room()
           return

@@ -1,6 +1,7 @@
 """Link the guarded FE worker, anonymous reference, real Jetlink queues and supervisor. No devices."""
 from contextlib import closing
 import hashlib
+import io
 import json
 import os
 from types import SimpleNamespace
@@ -234,7 +235,6 @@ def test_short_ort_calls_reserve_the_long_window(tmp_path, monkeypatch, at_call,
 
 @pytest.mark.parametrize('error', [fe.ContinuousBudgetError, TimeoutError])
 def test_only_history_expiry_is_a_replay_budget_failure(tmp_path, monkeypatch, error):
-  import io
   def expire():
     raise error()
   monkeypatch.setattr(fe, 'prepare_comparison', lambda *_, check_budget, **kw: check_budget())
@@ -245,7 +245,8 @@ def test_only_history_expiry_is_a_replay_budget_failure(tmp_path, monkeypatch, e
   assert ('continuous_budget_lost' in data) == (error is fe.ContinuousBudgetError)
 
 
-@pytest.mark.parametrize('phase', ['input', 'cpu', 'output', 'close', 'flush', 'model', 'ram_input', 'ram_cpu'])
+@pytest.mark.parametrize('phase', ['input', 'cpu', 'output', 'close', 'flush', 'model', 'ram_input', 'ram_cpu',
+                                   'ram_output', 'ram_close', 'ram_flush', 'ram_model'])
 def test_history_write_stops_at_exact_replay_reserve(tmp_path, small_spec, monkeypatch, phase):  # noqa: F811
   now = 0
   calls = []
@@ -280,9 +281,13 @@ def test_history_write_stops_at_exact_replay_reserve(tmp_path, small_spec, monke
   with closing(history.ContinuousHistory(tmp_path, fe.PERIOD_NS + 100)) as saved:
     monkeypatch.setattr(history, 'os', SimpleNamespace(getpid=lambda: saved.owner + 1, getppid=lambda: saved.owner))
     monkeypatch.setattr(saved.stream, 'flush', lambda: spend('flush'))
+    ticks = iter((29, 58))
+    monkeypatch.setattr(fe, 'time', SimpleNamespace(monotonic_ns=lambda: next(ticks)))
     with pytest.raises(MemoryError if phase.startswith('ram_') else fe.ContinuousBudgetError):
       saved.write(tmp_path, baseline)
     phase = phase.removeprefix('ram_')
+    n = int(phase != 'input')
+    assert saved.cpu_cost == dict(calls=n, total_ns=n * 29)
     assert calls == ['source', 'input', 'cpu', 'output', 'close', 'flush', 'model'][:calls.index(phase)+1] + (
       ['close'] if phase in ('input', 'cpu', 'output') else [])
     assert saved.stream.tell() == (history._ROW_BYTES if phase in ('close', 'flush', 'model') else 0)
@@ -303,7 +308,6 @@ def test_recorded_hidden_words_drive_next_input_even_if_output_is_reused(small_s
 
 @pytest.mark.parametrize('fault', ['low', 'unknown', 'budget'])
 def test_cpu_child_reports_interrupted_history_without_accepting_it(tmp_path, monkeypatch, capsys, fault):
-  import io
   source = proof()['cpu_replay']['reference']
   def prepare(*args, **kwargs):
     return {}, ({}, None, source, ())
@@ -315,7 +319,8 @@ def test_cpu_child_reports_interrupted_history_without_accepting_it(tmp_path, mo
   available = (2 << 30) - 1024
   sample = {} if fault == 'unknown' else {'MemAvailable_bytes': available}
   monkeypatch.setattr(experiments, '_host_memory', lambda: sample)
-  saved = SimpleNamespace(check_budget=lambda: None, write=stop, rows_written=4066)
+  cost = dict(calls=4067, total_ns=4067 * 100_000_000)
+  saved = SimpleNamespace(check_budget=lambda: None, write=stop, rows_written=4066, cpu_cost=cost)
   stream = io.BytesIO()
   fe._cpu_payload(stream, tmp_path, tmp_path, history=saved)
   result = {}
@@ -325,16 +330,17 @@ def test_cpu_child_reports_interrupted_history_without_accepting_it(tmp_path, mo
   reply = study.verdict(result, paced='continuous')
   reason = 'GPU_9001_BUDGET' if fault == 'budget' else 'RAM_FLOOR'
   assert reply['reason'] == reason and not reply['synthetic_passed']
-  assert reply['cpu_history_rows'] == 4066
+  assert reply['cpu_history_rows'] == 4066 and reply['cpu_history_cost'] == cost
   assert reply.get('cpu_low_bytes') == (available if fault == 'low' else None)
   with pytest.raises(cli.Stop, match=reason):
     cli.summarize(reply, True, paced='continuous')
   text = capsys.readouterr().out
   assert '4,066 / 9,001' in text
+  assert '4,067회 · 누적 406.700초 · 평균 100.000ms · 기록 전 중단 1회' in text
   assert ('2,097,151 KiB' in text) == (fault == 'low')
 
 
-@pytest.mark.parametrize('key', ['cpu_low_bytes', 'cpu_history_rows'])
+@pytest.mark.parametrize('key', ['cpu_low_bytes', 'cpu_history_rows', 'cpu_history_cost'])
 def test_interruption_evidence_cannot_coexist_with_success(key):
   result = evidence()
   result[key] = 1
@@ -345,3 +351,80 @@ def test_interruption_evidence_cannot_coexist_with_success(key):
   reply[key] = 1
   with pytest.raises(cli.Stop):
     cli.validate_paced(reply, paced='continuous')
+
+
+@pytest.mark.parametrize('stage', ['last_read_ram', 'eof_clock', 'eof_ram'])
+def test_parent_does_not_accept_late_history(tmp_path, monkeypatch, small_spec, stage):  # noqa: F811
+  now, read = 0, 0
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 1)
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  identity = proof()['cpu_replay']['reference']
+  baseline = ({}, small_spec, identity, ())
+  child = os.getpid() + 1
+  with closing(history.ContinuousHistory(tmp_path, fe.PERIOD_NS + 100)) as saved:
+    receipt = saved._transfer(small_spec, identity, child, iter((bytes(history._ROW_BYTES),)))
+    original = saved.stream.read
+    def measured(size):
+      nonlocal now, read
+      data = original(size)
+      read += 1
+      if read == 2 and stage == 'eof_clock':
+        now = 100
+      return data
+    def memory():
+      if (read == 1 and stage == 'last_read_ram') or (read == 2 and stage == 'eof_ram'):
+        raise MemoryError
+    monkeypatch.setattr(fe, 'require_reserve', memory)
+    monkeypatch.setattr(saved.stream, 'read', measured)
+    with pytest.raises(fe.ContinuousBudgetError if stage == 'eof_clock' else MemoryError):
+      saved.accept(child, baseline, receipt)
+    assert saved.receipt is None
+
+
+def test_history_index_is_compact_and_rejects_mutation(tmp_path, monkeypatch, small_spec):  # noqa: F811
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic_ns=lambda: 0))
+  with closing(history.ContinuousHistory(tmp_path, 960 * 10**9)) as saved:
+    frames = 150
+    data = bytes(history._ROW_BYTES)
+    saved.stream.write(data * frames)
+    index = history._FileRows(saved)
+    assert history._binding(small_spec, frames, index) == history._binding(small_spec, frames, (data,)*frames)
+    assert type(index.checks) is bytes and len(index.checks) == frames * 32
+    assert index[148] == data
+    os.pwrite(saved.stream.fileno(), b'X', 148 * history._ROW_BYTES)
+    with pytest.raises(ValueError, match='Changed'):
+      index[148]
+
+
+@pytest.mark.parametrize('rows,cost', [
+  (None, dict(calls=1, total_ns=1)), (1, dict(calls=True, total_ns=1)), (1, dict(calls=1, total_ns=True)),
+  (2, dict(calls=1, total_ns=1)), (1, dict(calls=3, total_ns=1)), (9001, dict(calls=9002, total_ns=1)),
+  (0, dict(calls=0, total_ns=1)), (1, dict(calls=1, total_ns=0)), (1, dict(calls=1, total_ns=960_000_000_001)),
+  (1, dict(calls=1, total_ns=1, other=0)), (1, None),
+])
+def test_history_cost_rejects_invalid_interrupted_handoff(tmp_path, rows, cost):
+  record = dict(failed=True, continuous_budget_lost=True, cpu_history_cost=cost)
+  if rows is not None:
+    record['cpu_history_rows'] = rows
+  with pytest.raises(ValueError, match='timing'):
+    fe._consume_cpu(io.BytesIO(json.dumps(record).encode() + b'\n'), tmp_path, tmp_path, {}, history=object())
+  reply = study.verdict(record, paced='continuous')
+  assert not reply['synthetic_passed'] and 'cpu_history_cost' not in reply
+
+
+def test_history_cost_includes_only_calls_between_cpu_checks(monkeypatch):
+  now = 0
+  def advance(ns):
+    nonlocal now
+    now += ns
+  options = SimpleNamespace(intra_op_num_threads=1, inter_op_num_threads=1, graph_optimization_level=0,
+                            enable_cpu_mem_arena=False, enable_mem_pattern=False)
+  session = SimpleNamespace(get_providers=lambda: ['CPUExecutionProvider'], get_session_options=lambda: options)
+  cpu = SimpleNamespace(session=session, run=advance, fp16_images=set(), evidence=dict(version='1.23.2', graph_optimization='disabled'))
+  monkeypatch.setattr(fe, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  cost = dict(calls=0, total_ns=0)
+  run = fe.checked_cpu_runner(cpu, set(), '1.23.2', check_budget=lambda: advance(100), call_cost=cost)
+  run(13)
+  run(27)
+  assert now == 540 and cost == dict(calls=2, total_ns=40)
+  assert fe.valid_history_cost(cost, 2) and fe.valid_history_cost(cost, 1)

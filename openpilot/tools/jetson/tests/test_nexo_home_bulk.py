@@ -446,7 +446,9 @@ def simulate_bulk_claim(monkeypatch, host, ids, *, fault=None, change=lambda sta
     def getDeviceAddress(self): return 4
     def getVendorID(self): return ids[0]
     def getProductID(self): return ids[1]
-    def getDeviceSpeed(self): return 4
+    def getDeviceSpeed(self):
+      change('enumeration')
+      return 4
     def getConfiguration(self): return 1
     def open(self):
       change('open')
@@ -480,6 +482,44 @@ def simulate_bulk_claim(monkeypatch, host, ids, *, fault=None, change=lambda sta
   resolve = bench.bulk_target
   monkeypatch.setattr(bench, 'bulk_target', lambda path, ids, **kwargs: resolve(net, ids, **kwargs))
   return calls
+
+
+@pytest.mark.parametrize('scan', ['preflight', 'enumeration', 'open'])
+@pytest.mark.parametrize('fault', ['none', 'route', 'index'])
+def test_agnos_rechecks_ncm_after_host_scan(monkeypatch, agnos_host, scan, fault):
+  net, _ = agnos_host
+  ids = (0x04d8, 0x1234)
+  stage = 'preflight'
+  changed = False
+
+  def change(when):
+    nonlocal stage, changed
+    stage = when
+    if when == scan == 'enumeration':
+      changed = True
+
+  calls = simulate_bulk_claim(monkeypatch, agnos_host, ids, change=change)
+  original = type(net).read_text
+
+  def read_text(path, *args, **kwargs):
+    nonlocal changed
+    value = original(path, *args, **kwargs)
+    # The sysfs tree can remain intact while the route or netdev changes.
+    if stage == scan and path == net.parent / 'devnum':
+      changed = True
+    return value
+
+  monkeypatch.setattr(type(net), 'read_text', read_text)
+  monkeypatch.setattr(bench, 'usb_interface', lambda: 'other' if changed and fault == 'route' else 'test')
+  monkeypatch.setattr(socket, 'if_nametoindex', lambda _: 8 if changed and fault == 'index' else 7)
+  error = nullcontext() if fault == 'none' else pytest.raises(ValueError, match='NCM')
+  with error, bench.bulk_host(ids):
+    calls.append('ready')
+  assert changed
+  if fault == 'none':
+    assert calls == [('claim', 3), 'ready', ('release', 3), 'close']
+  else:
+    assert calls == (['close'] if scan == 'open' else [])
 
 
 @pytest.mark.parametrize('when', ['preflight', 'claim', 'replay', 'release'])
@@ -805,6 +845,29 @@ def test_bulk_ffs_syscall_deadline(monkeypatch, stage, offset):
     assert not calls
   else:
     assert calls == [1 if stage in ('read', 'read_dispatch') else 2]
+
+
+@pytest.mark.parametrize('start,end', [(1, 49_999_999), (1, 50_000_000), (1, 50_000_001),
+                                       (50_000_000, 50_000_000), (50_000_001, 50_000_002), (10, 9)])
+def test_bulk_ffs_tag_keeps_absolute_deadline(monkeypatch, start, end):
+  stream = bench.bulk_ffs(-1, -1)
+  until = stream.frame_until = 50_000_000
+  now = start
+  calls = []
+
+  def tag(*args):
+    nonlocal now
+    calls.append('tag')
+    now = end
+    return b''
+
+  monkeypatch.setattr(bench, 'time', SimpleNamespace(perf_counter_ns=lambda: now))
+  monkeypatch.setattr(bench, 'usb_tag', tag)
+  stream.send = lambda *args, **kwargs: calls.append('send')
+  valid = start <= end < until
+  with nullcontext() if valid else pytest.raises(ValueError, match='Bulk deadline'):
+    stream.send_tagged(b'', 2, 498, b'', .05)
+  assert calls == ['tag'] * (start < until) + ['send'] * valid
 
 
 def test_bulk_read_rejects_reversed_completion(monkeypatch):

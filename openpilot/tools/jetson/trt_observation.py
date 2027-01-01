@@ -203,6 +203,14 @@ def _reserve_fe_step(pending, on_fe_load):
     check_budget()
 
 
+def _init_fe_plugins(initialize, logger, namespace):
+  # TensorRT 10.3 binds the native bool result directly. A missing return
+  # or a truthy integer cannot certify the builder or the reloaded runtime.
+  if initialize(logger, namespace) is not True:
+    raise RuntimeError('FE TensorRT plugin initialization failed')
+  return True
+
+
 def _fe_load_layout(native, trt, spec, on_fe_load=None):
   """Use the independently checked Jetlink ModelSpec before allocating a context or buffers."""
   from openpilot.tools.jetson.nexo_n16_candidate_strong_precision import check_scalar_storage
@@ -307,7 +315,9 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
       if initialize is not None:
         if fe_spec is not None:
           _reserve_fe_step(0, on_fe_load)
-        initialize(self.logger, '')
+          _init_fe_plugins(initialize, self.logger, '')
+        else:
+          initialize(self.logger, '')
       if device is not None:
         if fe_spec is not None:
           _reserve_fe_step(0, on_fe_load)
