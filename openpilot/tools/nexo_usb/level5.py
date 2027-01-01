@@ -7633,11 +7633,12 @@ def bulk_stream(control, secret, planes, check, reference, journal):
       validating = time.perf_counter_ns()
       values, service, reserved = bridge_values(reply)
       require(reserved == 0, 'Unexpected bulk metadata')
-      # Compare durations, never timestamps across hosts. Remote service
-      # cannot include dispatch or local verification after the reply.
+      # Request tagging completes before the first write. Jetson service can
+      # overlap that write and the in-flight image digest, but not the tag.
       entered, written, received, write_cpu, read_cpu, finish_cpu, write_q, read_q, finish_q = exchange.timing
-      require(sent <= entered <= written <= received <= validating < until and service <= received-entered,
-              'Bulk transaction exceeded budget')
+      auth = exchange.write_parts[0] if exchange.write_parts is not None else 0
+      require(sent <= entered <= written <= received <= validating < until
+              and 0 <= auth <= written-entered and service <= received-entered-auth, 'Bulk transaction exceeded budget')
       raw = memoryview(reply)[12:]
       if i < 0:
         warm_digest = bulk_warm_output(warm_digest, raw)
@@ -7735,7 +7736,8 @@ def verify_bulk(row, data, control, count):
               'wait_entry_late_ns', 'final_wake_late_ns', 'post_write_ns', 'verify_ns', 'finish_cpu_ns'}
   for rec in (first, *steady):
     require(type(rec) is dict and required <= rec.keys(), 'Missing bulk stage evidence')
-    require(all(type(v) is int and v >= 0 for v in rec.values()) and 0 < rec['service_ns'] <= rec['write_ns'] + rec['read_ns']
+    require(all(type(v) is int and v >= 0 for v in rec.values())
+            and 0 < rec['service_ns'] <= rec['write_ns'] + rec['read_ns'] - rec.get('auth_ns', 0)
             and rec['total_ns'] == sum(rec[k] for k in ('wake_ns', 'guard_ns', 'pack_ns', 'exchange_ns'))
             and rec['total_ns'] < OUTAGE_MS*1_000_000, 'Invalid bulk timing')
     if 'auth_ns' in rec or 'writev_ns' in rec:

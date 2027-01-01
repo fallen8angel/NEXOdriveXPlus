@@ -2831,6 +2831,53 @@ def test_tuned_idle_drain_preserves_deadline_and_checks_duplicate(fault):
     assert rx.summary()['copies_verified'] == 2
 
 
+@pytest.mark.parametrize('conflict', [False, True])
+@pytest.mark.parametrize('expired', [False, True])
+def test_idle_duplicate_timeout_cannot_hide_conflict(monkeypatch, conflict, expired):
+  from socket import socketpair
+  import time
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  from openpilot.selfdrive.modeld.jetlink.protocol import HEADER_SIZE, Msg
+  from openpilot.tools.jetson.transport import base
+
+  with ExitStack() as stack:
+    a, b, c, d = [Link(stack.enter_context(sock)) for _ in range(2) for sock in socketpair()]
+    rx = level5.PairedUSB((b, d), 1, eager=True)
+    key, kind = os.urandom(32), Msg.INFER_RESP
+    level5.usb_send(c, key+b'pair\x01', kind, 2, b'ok')
+    assert level5.usb_receive(rx, key, kind, 2, 2) == b'ok'
+    level5.usb_send(a, key+b'pair\x00', kind, 2, b'no' if conflict else b'ok')
+    level5.usb_send(a, key, kind, 3, b'end')
+
+    # Simulate a preemption just after reading the duplicate's header.
+    # Keep both the real parser and the normal final receive on local sockets.
+    now = 0.
+    read = b._read_into
+    def pause(dest, timeout):
+      nonlocal now
+      count = read(dest, timeout)
+      now = .000800000 if expired else .000799999
+      return count
+
+    with monkeypatch.context() as patch:
+      patch.setattr(base, 'time', SimpleNamespace(monotonic=lambda: now))
+      patch.setattr(b, '_read_into', pause)
+      until = time.perf_counter_ns() + 1_000_000_000
+      if conflict and not expired:
+        with pytest.raises(ValueError, match='Conflicting'):
+          rx.drain_idle(key, kind, until)
+        return
+      assert rx.drain_idle(key, kind, until) == int(not expired)
+    if expired:
+      assert rx.next_rx == [2, 3] and set(rx.pending) == {2} and b.rx.available == HEADER_SIZE
+    if conflict:
+      with pytest.raises(ValueError, match='Conflicting'):
+        level5.usb_receive(rx, key, kind, 3, 3)
+    else:
+      assert level5.usb_receive(rx, key, kind, 3, 3) == b'end'
+      assert not rx.pending and rx.summary()['copies_verified'] == 1
+
+
 def test_paired_duplicate_must_match_even_on_final_receipt():
   from socket import socketpair
   from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link

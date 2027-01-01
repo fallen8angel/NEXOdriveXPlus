@@ -386,8 +386,16 @@ class _MaskBlocks:
     digest.update(buf)
     if digest.digest() != self.hashes[n*32:n*32+32]:
       return None
-    at = x-left
-    return b''.join(buf[pos:pos+w] for pos in range(at, at+width*h, width))
+    # Pack the requested rows only after verifying the entire readback.
+    return _mask_crop(buf, width, x-left, w, h)
+
+
+def _mask_crop(buf, stride, left, width, height):
+  import numpy as np
+  # Treat a row as one opaque item. Skip the alignment padding and adjacent
+  # glyphs in C instead of slicing and joining up to 40 bytearrays.
+  rows = np.ndarray(height, dtype=f'V{width}', buffer=buf, offset=left, strides=(stride,))
+  return rows.tobytes()
 
 
 def _read_mask(renderer, font, index):
@@ -408,7 +416,7 @@ def _read_mask(renderer, font, index):
   gl.glGetTextureSubImage(texture, 0, x, y, 0, stride, h, 1, RED, UBYTE, len(buf), buf)
   if gl.glGetError():
     return None
-  mask = b''.join(buf[pos:pos+w] for pos in range(0, len(buf), stride))
+  mask = _mask_crop(buf, stride, 0, w, h)
   if index < HANGUL_START:
     entry = renderer._fe_extra_masks.get(font.glyphs[index].value)
     if entry is None or entry[0] != index:
@@ -431,9 +439,11 @@ def _expand_mask(glyph, rl, mask=None):
   if not data:
     raise MemoryError
   try:
-    pixels = memoryview(ffi.buffer(data, 2*count))
-    pixels[::2] = b'\xff'*count
-    pixels[1::2] = mask if mask is not None else memoryview(ffi.buffer(image.data, count))
+    # Use the same bounded interleave as the Latin cache. A single
+    # contiguous transfer avoids two strided memoryview assignments.
+    raw = bytearray(b'\xff') * (2*count)
+    raw[1::2] = mask if mask is not None else memoryview(ffi.buffer(image.data, count))
+    memoryview(ffi.buffer(data, 2*count))[:] = raw
   except BaseException:
     lib.MemFree(data)
     raise

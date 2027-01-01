@@ -578,7 +578,7 @@ def _hash_block_bytes(narrow):
   return (64 if narrow else 256) * 1024
 
 
-def _input_hash(feeds, *, original=False, hash_progress=None):
+def _input_hash(feeds, *, original=False, hash_progress=None, check_budget=None):
   """Hash every tensor as supplied to the candidate, before it can be overwritten."""
   import numpy as np
   digest = hashlib.sha256()
@@ -599,6 +599,11 @@ def _input_hash(feeds, *, original=False, hash_progress=None):
     if not value.flags.c_contiguous or value.dtype != (np.uint8 if image else np.float16):
       raise ValueError('Unexpected FE replay input format')
     digest.update(_tensor_header(name, value.shape))
+    # The CPU reference has a separate watchdog reserve, including the
+    # normalization work before the next ORT call. Keep its digest order
+    # and 60 KiB scratch bound independent of the paced Jetlink checks.
+    if check_budget is not None:
+      check_budget()
     if image:
       # Only the two UINT8 inputs differ in the reviewed export. Limit
       # temporary conversion to 64 KiB instead of copying whole images.
@@ -609,11 +614,15 @@ def _input_hash(feeds, *, original=False, hash_progress=None):
       for part in flat[:complete].reshape(-1, scratch.size):
         full_index[:] = part
         digest.update(lookup(full_index, out=scratch, mode='wrap'))
+        if check_budget is not None:
+          check_budget()
       if complete < flat.size:
         part = flat[complete:]
         index = indices[:part.size]
         index[:] = part
         digest.update(lookup(index, out=scratch[:part.size], mode='wrap'))
+        if check_budget is not None:
+          check_budget()
     elif hash_progress is not None and name in ('big_img', 'img'):
       # A header or the intervening state tensors can consume the rest of
       # the slot before the next camera starts. Check before touching it.
@@ -640,6 +649,8 @@ def _input_hash(feeds, *, original=False, hash_progress=None):
       if hash_progress is not None:
         hash_progress(name, 0)
       digest.update(value)
+      if check_budget is not None:
+        check_budget()
       if hash_progress is not None:
         hash_progress(name, value.nbytes)
   return digest.hexdigest()
@@ -742,7 +753,7 @@ def reference(source, *, check_budget=None, memory=None):
     run = checked_cpu_runner(original, set(), original.evidence.get('version'), check_budget=check_budget)
 
     def step(group, inputs):
-      frames.append(_input_hash(inputs, original=True))
+      frames.append(_input_hash(inputs, original=True, check_budget=check_budget))
       expected = run(_readonly_feeds(inputs))
       validate_outputs(expected, {'outputs': (1, 2576)}, {'outputs': np.float16})
       outputs.append((group, expected['outputs'].tobytes()))

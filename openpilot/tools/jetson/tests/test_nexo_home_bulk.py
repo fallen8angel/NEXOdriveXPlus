@@ -990,6 +990,7 @@ def test_unusable_bulk_session_never_retries(monkeypatch, fault):
 @pytest.mark.parametrize('fault', ['slot', 'first', 'duplicate', 'digest', 'mode', 'mixed', 'peak', 'stage', 'dispatch',
                                    'partial', 'wake', 'verify', 'overlap', 'auth', 'send_sum',
                                    'local_service_first', 'local_service_worst', 'local_service_verify_peak', 'local_service_post_write_peak',
+                                   'tag_service_first', 'tag_service_worst', 'tag_service_verify_peak', 'tag_service_post_write_peak',
                                    'peak_missing', 'peak_verify', 'peak_post_write', 'peak_duplicate', 'peak_frame',
                                    'first_cutoff', 'steady_cutoff', 'first_exact', 'steady_exact', 'early_end', 'late_end', 'last_mismatch', 'service_peak',
                                    'late_last', 'late_last_mismatch', 'late_service_exact', 'late_service_over',
@@ -1044,11 +1045,13 @@ def test_bulk_evidence_cannot_mask_misses(fault):
   if fault == 'last_mismatch':
     data['trace']['worst']['frame'] = 9000
     data['steady_elapsed_s'] = 450.009999999
-  if fault.startswith('local_service_'):
-    # Keep the exchange and all peak counters consistent. The Jetson
-    # cannot use the client's dispatch or post-receipt validation time.
-    rec = data['trace'][fault.removeprefix('local_service_')]
-    rec['service_ns'] = rec['write_ns'] + rec['read_ns']
+  if fault.startswith(('local_service_', 'tag_service_')):
+    # Dispatch, request tagging and post-receipt checks cannot overlap
+    # Jetson processing. The write syscall itself can overlap it.
+    rec = data['trace'][fault.split('_service_')[1]]
+    if fault.startswith('tag_service_'):
+      rec.update(auth_ns=200_000, writev_ns=300_000)
+    rec['service_ns'] = rec['write_ns'] + rec['read_ns'] - rec.get('auth_ns', 0)
     if rec['frame']:
       path['service_ms'][2] = rec['service_ns'] * 1e-6
     bench.verify_bulk(path, data, control, 9000)
@@ -2216,24 +2219,31 @@ def test_bulk_watchdog_between_slots(monkeypatch, case):
 
 @pytest.mark.parametrize('case', ['next_reset', 'first_photo', 'late_reset', 'late_guard', 'invalid_service',
                                   'masked_service_reset', 'masked_service_first', 'masked_service_steady',
+                                  'tag_reset', 'tag_first', 'tag_steady', 'tag_exact',
                                   'drift_first', 'drift_middle', 'drift_last'])
 def test_bulk_reset_watchdog(monkeypatch, planes, case):
   # The next guard can cross the old reset's deadline while remaining well
   # within its own slot. Exercise both the reset loop and its exit to frame 0.
   now, sent = [0], []
   resets = bench.PANEL_WARMUPS
-  slow = {'next_reset': 1, 'masked_service_first': resets+1, 'masked_service_steady': resets+2}.get(case, resets)
+  slow = {'next_reset': 1, 'masked_service_first': resets+1, 'masked_service_steady': resets+2,
+          'tag_first': resets+1, 'tag_steady': resets+2}.get(case, resets)
   masked = case.startswith('masked_service_')
+  tagged = case.startswith('tag_')
   changed = {'drift_first': 1, 'drift_middle': resets//2, 'drift_last': resets}.get(case)
   images = hashlib.sha256()
   output = np.zeros(2576, np.float16)
 
   @contextmanager
   def opener(ids):
-    yield object()
+    yield SimpleNamespace()
 
   def send(stream, secret, kind, seq, packet, *, timeout):
     sent.append(seq)
+    if tagged:
+      stream.auth_ns = 2_000_000 if seq == slow else 0
+      stream.writev_ns = 0
+      now[0] += stream.auth_ns
     if resets < seq <= resets+2:
       images.update(packet[:bench.IMAGE_SIZE])
 
@@ -2245,6 +2255,8 @@ def test_bulk_reset_watchdog(monkeypatch, planes, case):
     delay = (250 if case == 'late_reset' else 237) if seq == slow else 1
     now[0] += delay*1_000_000
     service = 238_000_000 if (masked or case == 'invalid_service') and seq == slow else 1_000_000
+    if tagged and seq == slow:
+      service = delay*1_000_000 + int(case != 'tag_exact')
     result = output.copy()
     if seq == changed:
       result.view(np.uint16)[1575] ^= 0x8000
@@ -2259,7 +2271,7 @@ def test_bulk_reset_watchdog(monkeypatch, planes, case):
   monkeypatch.setattr(bench, 'bridge_values', verify)
 
   def guard():
-    if len(sent) == slow and case != 'invalid_service':
+    if len(sent) == slow and case not in ('invalid_service', 'tag_exact'):
       now[0] += 250_000_000 if case == 'late_guard' else 20_000_000
 
   def wait(scheduled):
@@ -2275,14 +2287,14 @@ def test_bulk_reset_watchdog(monkeypatch, planes, case):
     with pytest.raises(RuntimeError, match='Bulk warm-up output drift'):
       bench.bulk_stream(None, bytes(32), planes, guard, [output.tobytes()]*2, {})
     assert sent == list(range(1, max(2, changed)+1))
-  elif case in ('next_reset', 'first_photo'):
+  elif case in ('next_reset', 'first_photo', 'tag_exact'):
     data = bench.bulk_stream(None, bytes(32), planes, guard, [output.tobytes()]*2, {})
-    assert sent == list(range(1, resets+4)) and data['warmup']['roundtrip_ms'][slow-1] == 237
+    assert sent == list(range(1, resets+4)) and data['warmup']['roundtrip_ms'][slow-1] == (239 if tagged else 237)
     assert data['first_ms'] == (21 if case == 'first_photo' else 1)
   else:
     reason = {'late_reset': 'Bulk deadline exceeded', 'late_guard': 'Abandoned bulk session',
               'invalid_service': 'Bulk transaction exceeded budget'}
-    with pytest.raises(RuntimeError, match=reason['invalid_service' if masked else case]):
+    with pytest.raises(RuntimeError, match=reason['invalid_service' if masked or tagged else case]):
       bench.bulk_stream(None, bytes(32), planes, guard, [output.tobytes()]*2, {})
     assert sent == list(range(1, slow+1))
 

@@ -549,6 +549,41 @@ def test_load_preserves_unrelated_caller_traceback(runtime):
     assert not runtime.live
 
 
+@pytest.mark.parametrize('failure', [None, MemoryError, TimeoutError, ValueError, KeyboardInterrupt])
+def test_fe_rejected_graph_is_never_available_to_retries(runtime, failure):
+  r = runtime
+  cuda = r.vendor.cudart
+  cuda.check = lambda status: None
+  cuda._rt = SimpleNamespace(cudaGraphDestroy=cuda.graph_destroy, cudaGraphExecDestroy=cuda.graph_exec_destroy)
+  cuda.graph_launch = lambda graph, stream: r.events.append('launch')
+  engine = recovery.engine_class(r.vendor, checked_graph_release=True)(r.plan)
+
+  def check():
+    if 'exec' in r.live and failure is not None:
+      raise failure('injected post-instantiation rejection')
+
+  engine._fe_capture_guard = check
+  try:
+    if failure is None:
+      assert engine.capture_graph() and engine.capture_graph()
+      assert engine.graph_exec == r.live['exec']
+    else:
+      with pytest.raises(failure, match='post-instantiation'):
+        engine.capture_graph()
+      # The disposable warmup removes its callback even on failure.
+      del engine._fe_capture_guard
+      with pytest.raises(RuntimeError, match='fresh engine'):
+        engine.capture_graph()
+      assert engine.graph_exec is None
+    assert r.events.count('begin') == r.events.count('instantiate') == 1
+    assert r.events.count('graph_destroy') == 1 and 'launch' not in r.events
+  finally:
+    engine.close()
+    engine.close()
+  recovery.verify_cleanup(engine)
+  assert r.events.count('exec_destroy') == 1 and not r.live
+
+
 def test_failed_graph_retries_do_not_grow_cleanup_list(runtime, monkeypatch):
   engine = runtime.checked(runtime.plan)
   cuda = runtime.vendor.cudart

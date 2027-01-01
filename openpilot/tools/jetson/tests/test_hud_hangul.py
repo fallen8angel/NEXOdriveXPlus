@@ -362,3 +362,29 @@ def test_private_stroke_releases_only_its_own_latin_masks(masks, monkeypatch, fa
     rl.rl.MemAlloc, rl.ffi.memmove, packed[second] = alloc, copy_pixels, saved
     fault = 'none'
   assert draws and draws[-1] == pending.text
+
+
+@pytest.mark.parametrize('left,width,height,stride', [(0, 1, 1, 8), (7, 25, 31, 40), (512, 64, 40, 576)])
+def test_mask_crop_excludes_adjacent_glyphs_and_alignment(masks, left, width, height, stride):
+  # Exercise a short final row, non-zero origin and the largest supported block.
+  _, renderer, rl, freed = masks
+  src = bytearray(i % 251 for i in range(stride * height))
+  expected = bytes(src[y * stride + left + x] for y in range(height) for x in range(width))
+  mask = atlas._mask_crop(src, stride, left, width, height)
+  src[:] = b'\0' * len(src)
+  assert mask == expected
+  glyph = renderer._fe_hangul.glyphs[atlas.HANGUL_START]
+  glyph.image = NS(data=None, width=width, height=height, format=1)
+  atlas._expand_mask(glyph, rl, mask)
+  assert glyph.image.data[::2] == b'\xff' * len(expected)
+  assert glyph.image.data[1::2] == expected and not freed
+
+
+@pytest.mark.parametrize('bad_mask', [b'1', b'123'])
+def test_partial_mask_does_not_replace_glyph(masks, bad_mask):
+  _, renderer, rl, freed = masks
+  glyph = renderer._fe_hangul.glyphs[atlas.HANGUL_START]
+  with pytest.raises(ValueError):
+    atlas._expand_mask(glyph, rl, bad_mask)
+  assert glyph.image.format == 1 and glyph.image.data == b'\0\xff'
+  assert freed == [bytearray(4)]

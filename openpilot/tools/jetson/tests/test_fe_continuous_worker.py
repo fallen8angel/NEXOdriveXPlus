@@ -516,3 +516,48 @@ def test_history_input_budget_boundary(tmp_path, small_spec, monkeypatch, phase,
       saved.write(tmp_path, baseline)
     assert saved.rows_written == saved.stream.tell() == 0
     assert seen == phases[:phases.index(phase)+1] + ['close']
+
+
+@pytest.mark.parametrize('phase', ['header', 'first', 'second', 'tail', 'state'])
+@pytest.mark.parametrize('stamp', [0, 99, 100])
+def test_reference_digest_reserve(tmp_path, small_spec, monkeypatch, phase, stamp):  # noqa: F811
+  # Restore the clock at the next read. A final-only check could accept
+  # the expired normalization and even launch the next CPU prediction.
+  now = 1
+  events = []
+  raw = np.arange(2 * 6144 + 7, dtype=np.uint8)
+  inputs = {'big_img': raw, 'features_buffer': np.zeros(4, np.float16), 'img': raw[::-1].copy()}
+  expected = fe._input_hash(inputs, original=True)
+  stages = ('header', 'first', 'second', 'tail', 'state_header', 'state')
+  sha = hashlib.sha256
+
+  def digest(*args):
+    d = sha(*args)
+    if args:
+      return d
+
+    def update(value):
+      nonlocal now
+      d.update(value)
+      index = len(events)
+      events.append(stages[index] if index < len(stages) else 'extra')
+      now = stamp if events[-1] == phase else max(1, min(now, 99))
+
+    return SimpleNamespace(update=update, hexdigest=d.hexdigest)
+
+  def predict(_):
+    events.append('cpu')
+    return {'outputs': np.zeros((1, 2576), np.float16)}
+
+  monkeypatch.setattr(fe, 'hashlib', SimpleNamespace(sha256=digest))
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  monkeypatch.setattr(fe, 'recurrent_buffers', lambda *a, **kw: (SimpleNamespace(step_into=lambda *a: None), inputs))
+  with closing(history.ContinuousHistory(tmp_path, fe.PACED_FRAMES * fe.PERIOD_NS + 100)) as saved:
+    rows = history._records(small_spec, 1, predict, check_budget=saved.check_budget)
+    if stamp == 99:
+      assert next(rows)[32:64].hex() == expected
+      assert events[-1] == 'cpu'
+    else:
+      with pytest.raises(fe.ContinuousBudgetError):
+        next(rows)
+      assert events == list(stages[:stages.index(phase)+1])

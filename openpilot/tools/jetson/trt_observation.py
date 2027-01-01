@@ -418,6 +418,8 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
     def capture_graph(self):
       if self.graph_exec is not None:
         return True
+      if self._instantiate is None:
+        raise RuntimeError('CUDA graph capture requires a fresh engine')
       # The FE warmup owns these checks. Capture may consume RAM even
       # before graph instantiation, and both graphs coexist until destroy.
       guard = getattr(self, '_fe_capture_guard', None)
@@ -435,11 +437,13 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
           checking = True
           guard()
           checking = False
-        self.graph_exec = self._instantiate(cuda.graph_instantiate, graph)
+        # The cleanup stack owns the executable immediately. A rejected
+        # graph must never be published or treated as a successful retry.
+        executable = self._instantiate(cuda.graph_instantiate, graph)
+        self._instantiate = None
         if guard is not None:
           checking = True
           guard()
-        return True
       except (MemoryError, _InvalidGraph):
         raise
       except Exception:
@@ -462,6 +466,8 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
               self.cleanup_errors.append(f'stream_end_capture: {type(error).__name__}')
         if graph is not None:
           _release(self.cleanup_errors, graph_destroy, graph)
+      self.graph_exec = executable
+      return True
 
     def run_without_graph(self):
       """Isolated Offroad-only baseline: execute the same plan without CUDA Graph replay.
