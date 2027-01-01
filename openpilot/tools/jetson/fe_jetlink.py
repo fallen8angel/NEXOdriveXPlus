@@ -105,6 +105,15 @@ def _check_input_bytes(buf, payload, image, state, checkpoint=None):
       or not np.shares_memory(payload[:1], memoryview(buf)[P.HEADER_SIZE:P.HEADER_SIZE + 1])):
     raise LinkError('Unexpected FE Jetlink input bytes view')
   offset = P.HEADER_SIZE + P.INFER_REQ_SIZE
+  if checkpoint is not None:
+    # Don't read the second camera if comparing the first exhausted the slot.
+    raw = memoryview(image).cast('B')
+    half = raw.nbytes // 2
+    if not buf.startswith(raw[:half], offset, offset + half):
+      raise LinkError('FE Jetlink input bytes changed')
+    checkpoint('input_first_plane_offset_ns')
+    offset += half
+    image = raw[half:]
   for source in (image, state):
     end = offset + source.nbytes
     if not buf.startswith(source, offset, end):

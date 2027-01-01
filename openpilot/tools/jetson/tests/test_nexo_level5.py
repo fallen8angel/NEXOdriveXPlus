@@ -3401,6 +3401,63 @@ def test_folded_source_and_command(monkeypatch, capsys):
     level5.main()
 
 
+@pytest.mark.parametrize('prefix', [0, 1, 20, None, 'fragment'])
+@pytest.mark.parametrize('second', [b'one', b'two'])
+def test_eager_timeout_never_returns_while_complete_duplicate_is_unverified(monkeypatch, prefix, second):
+  from socket import socketpair
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  from openpilot.tools.jetson.transport.base import LinkTimeout
+  with ExitStack() as stack:
+    a, b, c, d = [Link(stack.enter_context(sock)) for _ in range(2) for sock in socketpair()]
+    key, kind = os.urandom(32), Msg.INFER_REQ
+    rx = level5.PairedUSB((b, d), 1, eager=True)
+    level5.usb_send(a, key+b'pair\x00', kind, 2, b'one')
+    calls, deferred = [], []
+    receive, duplicate = b.recv, d.recv
+
+    def primary(timeout):
+      # Establish which lane won before injecting the duplicate timeout.
+      message = receive(timeout=timeout)
+      level5.usb_send(c, key+b'pair\x01', kind, 2, second)
+      if prefix == 'fragment':
+        packet = d.sock.recv(4096)
+        c.sock.sendall(packet[:1])
+        deferred.append(packet[1:])
+      elif prefix:
+        d._fill(prefix, timeout)
+      return message
+
+    if prefix is None:
+      def unavailable(*_):
+        raise OSError
+      monkeypatch.setattr(level5.fcntl, 'ioctl', unavailable)
+
+    def preempted(timeout):
+      calls.append(timeout)
+      raise LinkTimeout('preempted before duplicate verification')
+
+    monkeypatch.setattr(b, 'recv', primary)
+    monkeypatch.setattr(d, 'recv', preempted)
+    if prefix == 'fragment':
+      import time
+      assert level5.usb_receive(rx, key, kind, 2, 3) == b'one'
+      assert calls == [.0008] and rx.early_copies == 0 and 2 in rx.pending
+      monkeypatch.setattr(d, 'recv', duplicate)
+      c.sock.sendall(deferred.pop())
+      until = time.perf_counter_ns() + 100_000_000
+      if second == b'one':
+        assert rx.drain_idle(key, kind, until) == 1 and not rx.pending
+      else:
+        with pytest.raises(ValueError, match='Conflicting paired copy'):
+          rx.drain_idle(key, kind, until)
+      return
+    with pytest.raises(ValueError, match='Unverified paired copy'):
+      level5.usb_receive(rx, key, kind, 2, 3)
+    assert calls == [.0008] and rx.early_copies == 0 and 2 in rx.pending
+    assert d.rx.available == (prefix or 0) and rx.next_rx == [3, 2]
+
+
 @pytest.mark.parametrize('conflict', [False, True])
 def test_eager_authenticates_both_ready_copies(conflict):
   from socket import socketpair

@@ -587,6 +587,7 @@ def _input_hash(feeds, *, original=False, hash_progress=None):
     scratch = np.empty(6144, np.uint16)
     indices = np.empty(scratch.size, np.intp)
     full_index = indices[:]
+    lookup = table.take
   for name, value in sorted(feeds.items()):
     image = original and name in ('img', 'big_img')
     if not value.flags.c_contiguous or value.dtype != (np.uint8 if image else np.float16):
@@ -601,12 +602,12 @@ def _input_hash(feeds, *, original=False, hash_progress=None):
       complete = flat.size - flat.size % scratch.size
       for part in flat[:complete].reshape(-1, scratch.size):
         full_index[:] = part
-        digest.update(np.take(table, full_index, out=scratch, mode='wrap'))
+        digest.update(lookup(full_index, out=scratch, mode='wrap'))
       if complete < flat.size:
         part = flat[complete:]
         index = indices[:part.size]
         index[:] = part
-        digest.update(np.take(table, index, out=scratch[:part.size], mode='wrap'))
+        digest.update(lookup(index, out=scratch[:part.size], mode='wrap'))
     elif hash_progress is not None and name in ('big_img', 'img'):
       # A header or the intervening state tensors can consume the rest of
       # the slot before the next camera starts. Check before touching it.
@@ -1235,12 +1236,12 @@ PERIOD_NS = 50_000_000
 _REQUEST_PARTIAL = {'send_copy_offset_ns': 'send_offset_ns',
                     'img_cast_offset_ns': 'img_queue_offset_ns', 'big_img_cast_offset_ns': 'big_img_queue_offset_ns'}
 _REQUEST_TIMES = ('send_start_offset_ns', 'client_start_offset_ns', 'send_offset_ns', 'request_header_offset_ns',
-                  'input_image_checked_offset_ns', 'input_checked_offset_ns',
+                  'input_first_plane_offset_ns', 'input_image_checked_offset_ns', 'input_checked_offset_ns',
                   'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
                   'img_gather_offset_ns', 'big_img_gather_offset_ns', 'queue_end_offset_ns')
 _REPLY_TIMES = ('reply_copy_offset_ns', 'reply_copied_offset_ns', 'reply_decode_offset_ns')
 TIMING_FAILURE_KEYS = ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
-                       'copy_begin_offset_ns', 'copy_image_offset_ns', 'copy_state_offset_ns', 'copy_end_offset_ns',
+                       'copy_begin_offset_ns', 'copy_image_offset_ns', 'copy_second_offset_ns', 'copy_state_offset_ns', 'copy_end_offset_ns',
                        'copy_thread_ns', 'compare_thread_ns', 'terminal_offset_ns',
                        *_REQUEST_TIMES, *_REPLY_TIMES, 'request_thread_ns', 'hash_thread_ns',
                        'send_copy_offset_ns', 'img_cast_offset_ns', 'big_img_cast_offset_ns',
@@ -1563,6 +1564,8 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
             copy_started = stamp, thread_time_ns()
           elif processed == required[1]:
             copy_marks['copy_image_offset_ns'] = stamp - slot
+          elif processed == required[2]:
+            copy_marks['copy_second_offset_ns'] = stamp - slot
           elif processed == required[-2]:
             copy_marks['copy_state_offset_ns'] = stamp - slot
           elif processed == required[-1] and stamp >= last_request:

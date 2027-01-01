@@ -649,19 +649,21 @@ def test_reference_hash_uses_all_uint8_values_and_unaligned_tail(monkeypatch):
   raw = np.arange(3 * 6144 + 7, dtype=np.uint8)
   feeds = {'img': raw, 'big_img': raw[::-1].copy(), 'controls': np.array([-0., 0.], np.float16)}
   expected = fe._input_hash({k: v.astype(np.float16) for k, v in feeds.items()})
-  take, sizes, buffers = np.take, [], []
+  arange, sizes, buffers = np.arange, [], []
   full = []
 
-  def checked(table, indices, *, out, mode):
-    sizes.append(indices.size)
-    assert indices.dtype == np.intp
-    buffers.append(indices.base)
-    if indices.size == 6144:
-      full.append((indices, out))
-    assert out.nbytes + indices.size * np.dtype(np.intp).itemsize <= 61440
-    return take(table, indices, out=out, mode=mode)
+  class Table(np.ndarray):
+    def take(self, indices, *, out, mode):
+      sizes.append(indices.size)
+      assert indices.dtype == np.intp
+      buffers.append(indices.base)
+      if indices.size == 6144:
+        full.append((indices, out))
+      assert out.nbytes + indices.size * np.dtype(np.intp).itemsize <= 61440
+      return super().take(indices, out=out, mode=mode)
 
-  monkeypatch.setattr(np, 'take', checked)
+  monkeypatch.setattr(np, 'arange', lambda *args, **kwargs: arange(*args, **kwargs).view(Table))
+  monkeypatch.setattr(np, 'take', lambda *args, **kwargs: pytest.fail('per-block dispatch'))
   assert fe._input_hash(feeds, original=True) == expected
   assert sum(sizes) == raw.size * 2
   assert buffers[0] is not None and all(buf is buffers[0] for buf in buffers)
@@ -959,8 +961,23 @@ def test_fingerprinted_cpu_history_cannot_be_changed_during_call(small_spec, sta
   assert counts[side] == 149
 
 
+@pytest.mark.parametrize('pos', [0, 15, 16, 31, 32, 35])
+def test_plane_byte_boundaries(pos):
+  from openpilot.tools.jetson import fe_jetlink as link
+  image, state = np.arange(32, dtype=np.uint8), np.array([-0.], dtype=np.float32)
+  header = link.P.HEADER_SIZE
+  body = header + link.P.INFER_REQ_SIZE
+  buf = bytearray(body) + image.tobytes() + state.tobytes()
+  buf[body + pos] ^= 1
+  marks = []
+  with pytest.raises(link.LinkError, match='input bytes changed'):
+    link._check_input_bytes(buf, memoryview(buf)[header:], image, state, marks.append)
+  assert marks == ['input_first_plane_offset_ns', 'input_image_checked_offset_ns'][:pos // 16]
+
+
 @pytest.mark.parametrize('fault', ['none', 'send', 'parse', 'reverse', 'queue', 'skip_send', 'duplicate_send', 'duplicate_queue', 'queue45',
                                    'skip_copy_start', 'skip_copy_image', 'skip_copy_second', 'skip_copy_state', 'skip_copy_end', 'extra_copy', 'replace_copy',
+                                   'plane_deadline', 'plane_reverse', 'skip_plane', 'duplicate_plane',
                                    'header46', 'bytes46', 'image_deadline', 'image_reverse', 'rewind', 'skip_header', 'skip_image', 'duplicate_bytes'])
 def test_request_deadline_protects_history(small_spec, monkeypatch, fault):
   from jetlink.queues import PolicyQueues
@@ -1014,13 +1031,17 @@ def test_request_deadline_protects_history(small_spec, monkeypatch, fault):
   def check(buf, payload, image, state, *args):
     nonlocal checked, now
     checked += 1
-    if calls == completed and fault in ('image_deadline', 'image_reverse'):
+    if calls == completed and fault in ('plane_deadline', 'plane_reverse', 'image_deadline', 'image_reverse'):
       class DelayedImage(bytearray):
         def startswith(self, source, *bounds):
           nonlocal now
-          assert source is image, 'state checked after the camera deadline'
+          assert source is not state, 'state checked after the camera deadline'
+          assert source.obj is image and source.nbytes == image.nbytes // 2
+          first = bounds[0] == header + fe_jetlink.P.INFER_REQ_SIZE
+          assert first or not fault.startswith('plane_'), 'second camera read after expiry'
           result = super().startswith(source, *bounds)
-          now += 46_323_004 if fault == 'image_deadline' else -1
+          if first == fault.startswith('plane_'):
+            now += 46_323_004 if fault.endswith('deadline') else -1
           return result
       buf = DelayedImage(buf)
       header = fe_jetlink.P.HEADER_SIZE
@@ -1046,7 +1067,7 @@ def test_request_deadline_protects_history(small_spec, monkeypatch, fault):
     return bench.paced_continuous(small_spec, saved, run, plan_sha256='c' * 64, sleep=wait, deadline_ns=960 * 10**9)
 
   if fault in ('skip_send', 'duplicate_send', 'duplicate_queue', 'skip_copy_start', 'skip_copy_image', 'skip_copy_second', 'skip_copy_state', 'skip_copy_end',
-               'extra_copy', 'replace_copy', 'skip_header', 'skip_image', 'duplicate_bytes'):
+               'extra_copy', 'replace_copy', 'skip_header', 'skip_plane', 'duplicate_plane', 'skip_image', 'duplicate_bytes'):
     original = fe_jetlink.Replay.exchange
     def altered(link, *args):
       checkpoint = link.request_checkpoint
@@ -1062,11 +1083,11 @@ def test_request_deadline_protects_history(small_spec, monkeypatch, fault):
           if copies == {'skip_copy_start': 1, 'skip_copy_image': 2, 'skip_copy_second': 3, 'skip_copy_state': 4, 'skip_copy_end': 5}.get(fault):
             return
         if (fault, key) in (('skip_send', 'send_offset_ns'), ('skip_header', 'request_header_offset_ns'),
-                            ('skip_image', 'input_image_checked_offset_ns')):
+                            ('skip_plane', 'input_first_plane_offset_ns'), ('skip_image', 'input_image_checked_offset_ns')):
           return
         checkpoint(key, *progress)
         if (fault, key) in (('duplicate_queue', 'queue_start_offset_ns'), ('duplicate_send', 'send_offset_ns'),
-                           ('duplicate_bytes', 'input_checked_offset_ns')):
+                           ('duplicate_plane', 'input_first_plane_offset_ns'), ('duplicate_bytes', 'input_checked_offset_ns')):
           checkpoint(key, *progress)
       if calls == completed:
         link.request_checkpoint = injected
@@ -1084,7 +1105,13 @@ def test_request_deadline_protects_history(small_spec, monkeypatch, fault):
   assert calls == result['io_readbacks'] == result['jetlink_frames'] == completed
   assert queued == completed + (fault in ('queue', 'queue45'))
   assert result['timing_failure_frame'] == completed + 1 and result['late'] == 1
+  if fault in ('plane_deadline', 'plane_reverse'):
+    assert checked == completed + 1
+    assert result['input_first_plane_offset_ns'] == (50_000_000 if fault == 'plane_deadline' else 3_676_995)
+    assert 'input_image_checked_offset_ns' not in result and 'input_checked_offset_ns' not in result and 'queue_start_offset_ns' not in result
+    return
   if fault in ('image_deadline', 'image_reverse'):
+    assert result['input_first_plane_offset_ns'] == 3_676_996
     assert checked == completed + 1
     assert result['input_image_checked_offset_ns'] == (50_000_000 if fault == 'image_deadline' else 3_676_995)
     assert 'input_checked_offset_ns' not in result and 'queue_start_offset_ns' not in result
@@ -2463,6 +2490,7 @@ def test_full_camera_work_stops_at_the_first_expired_boundary(small_spec, monkey
   if stage.startswith('copy'):
     assert copied == (plane if late else 2 * plane)
     if late:
+      assert result['copy_second_offset_ns'] == 50_000_000
       assert result['send_copy_offset_ns'] == 50_000_000 and 'copy_state_offset_ns' not in result
   else:
     assert converted == (24576 if late else plane)

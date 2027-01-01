@@ -288,6 +288,15 @@ def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, 
         self.builder = trt.Builder(*args)
       def __getattr__(self, name):
         return getattr(self.builder, name)
+      if fe_replay:
+        def create_network(self, flags):
+          # Jetlink reports parse start only after all three constructors.
+          # Check while the builder and then its network are resident.
+          report = _capture.get()['report']
+          report('fe_before_network', 0.0, 'creating network')
+          network = self.builder.create_network(flags)
+          report('fe_before_parser', 0.0, 'creating parser')
+          return network
       # The FE memory limiter must set the native thread count, never a
       # diagnostic wrapper attribute that only appears to take effect.
       @property

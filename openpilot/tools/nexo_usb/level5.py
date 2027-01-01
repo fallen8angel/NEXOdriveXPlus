@@ -3681,8 +3681,8 @@ class PairedUSB:
       import termios
       queued, = struct.unpack('=i', fcntl.ioctl(lane.sock, termios.FIONREAD, bytes(4)))
       return queued + lane.rx.available >= size + int(size % wire.PACKET_MULTIPLE == 0)
-    except (AttributeError, ImportError, OSError, ValueError, struct.error):
-      return True  # Preserve the bounded receive path where the queue hint is unavailable.
+    except (AttributeError, ImportError, OSError, TypeError, ValueError, struct.error):
+      return True  # Try a bounded read, but never assume a fragment after an unverified timeout.
 
   def paired_receive(self, secret, kind, seq, maximum, *, until=None, observations=None, poll_at=()):
     deadline = time.monotonic() + 2 if until is None else until
@@ -3807,7 +3807,14 @@ class PairedUSB:
           try:
             copy = self._read_lane(self.links[other], secret + b'pair' + bytes([other]), kind, seq, maximum, deadline)
           except LinkTimeout:
-            return data  # resumable framing, normal digest check on the next request
+            from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+            # A descheduled reader can time out with both inputs queued.
+            # Don't start inference or renew the read window in that case.
+            # Fragments and deferred replies still owe a digest at idle,
+            # on the next request or at the final receipt.
+            if kind == Msg.INFER_REQ:
+              require(not self.duplicate_available(self.links[other], len(data)), 'Unverified paired copy')
+            return data
           require(self.pending.pop(seq) == hashlib.sha256(copy).digest(), 'Conflicting paired copy')
           self.acknowledge(self.links[other])
           self.next_rx[other] += 1
@@ -7410,11 +7417,17 @@ def bulk_reply(stream, secret, seq, payload, until, panel=None):
   # On the Jetson libusb path, include authentication in the same absolute
   # budget as receive and inference. Never start a stale response write.
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  started = time.perf_counter_ns()
+  require(started < until, 'Bulk deadline exceeded')
   tag = usb_tag(secret, Msg.INFER_RESP, seq, payload)
+  tagged = time.perf_counter_ns()
+  require(started <= tagged < until, 'Bulk deadline exceeded')
   if panel is not None:
     panel.check()
-  stream.send(Msg.INFER_RESP, seq, (tag, payload), timeout=bulk_remaining(until))
-  bulk_remaining(until)
+  sending = time.perf_counter_ns()
+  require(tagged <= sending < until, 'Bulk deadline exceeded')
+  stream.send(Msg.INFER_RESP, seq, (tag, payload), timeout=(until-sending)*1e-9)
+  require(sending <= time.perf_counter_ns() < until, 'Bulk deadline exceeded')
 
 
 def bulk_hello_host(control, secret, stream):

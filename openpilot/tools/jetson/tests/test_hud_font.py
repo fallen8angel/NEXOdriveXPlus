@@ -974,3 +974,53 @@ def test_glyph_table_uses_one_owned_block(monkeypatch, interrupt):
   finally:
     lib.MemFree(font.recs)
     lib.MemFree(font.glyphs)
+
+
+@pytest.mark.parametrize('fault', ['none', 'corrupt', 'allocation', 'interrupt'])
+def test_bitmap_rectangles_fill_one_owned_block(monkeypatch, fault):
+  rl = _bitmap_raylib()
+  ffi, lib = rl.ffi, rl.rl
+  font = ffi.new('Font *')
+  points = _bitmap_points(ffi)
+  font.glyphCount = len(points)
+  metrics = next(atlas._bitmap_source(ffi)).copy().view(np.int32).reshape(-1, 8)
+  if fault == 'corrupt':
+    metrics[5, 4] ^= 1
+  size = font.glyphCount * ffi.sizeof('Rectangle')
+  released, allocated = [], []
+  empty, frombuffer = np.empty, np.frombuffer
+
+  def allocate(n):
+    allocated.append(n)
+    if n == size and fault == 'allocation':
+      return ffi.NULL
+    return lib.MemAlloc(n)
+
+  def release(buf):
+    released.append(buf)
+    lib.MemFree(buf)
+
+  def scratch(shape, *args, **kwargs):
+    assert shape != (len(points), 4), 'duplicate rectangle table'
+    return empty(shape, *args, **kwargs)
+
+  def read(buf, *args, **kwargs):
+    if fault == 'interrupt' and len(buf) == size:
+      raise KeyboardInterrupt
+    return frombuffer(buf, *args, **kwargs)
+
+  monkeypatch.setattr(np, 'empty', scratch)
+  monkeypatch.setattr(np, 'frombuffer', read)
+  proxy = NS(ffi=ffi, rl=NS(MemAlloc=allocate, MemFree=release))
+  try:
+    if fault == 'none':
+      ends = atlas._restore_metrics(font, proxy, points, iter([metrics]))
+      assert font.recs and not released and ends[-1] == len(points)
+    else:
+      with pytest.raises({'corrupt': ValueError, 'allocation': MemoryError, 'interrupt': KeyboardInterrupt}[fault]):
+        atlas._restore_metrics(font, proxy, points, iter([metrics]))
+      assert not font.recs and len(released) == int(fault != 'allocation')
+    assert allocated == [len(points)*40, size]
+  finally:
+    lib.MemFree(font.recs)
+    lib.MemFree(font.glyphs)

@@ -24,7 +24,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
 # The detached archive loads the continuous driver under the same pinned package as fe_study.
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink',
          *('nexo_usb/fe_continuous.py' if name == 'fe_continuous' else f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'd0bbce7908cecb783513bdad333ed78424f97db0a251ef5794e4961142aa08e6'
+PAYLOAD_SHA = 'c76c2c59acc79b6a14bd81956783ed915b20e23fd5c01efaf54fd1e1806d0255'
 
 
 class Stop(RuntimeError):
@@ -705,11 +705,11 @@ def validate_paced(reply, *, paced=True):
       or type(metrics.get('io_readbacks')) is not int or metrics['io_readbacks'] != 9001
       or type(metrics.get('late')) is not int or metrics['late'] != 0
       or any(k in metrics for k in ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
-                                     'copy_begin_offset_ns', 'copy_image_offset_ns', 'copy_state_offset_ns', 'copy_end_offset_ns',
+                                     'copy_begin_offset_ns', 'copy_image_offset_ns', 'copy_second_offset_ns', 'copy_state_offset_ns', 'copy_end_offset_ns',
                                      'copy_thread_ns', 'compare_thread_ns', 'terminal_offset_ns',
                                      'request_thread_ns', 'hash_thread_ns', 'send_copy_offset_ns', 'img_cast_offset_ns', 'big_img_cast_offset_ns',
                                      'send_start_offset_ns', 'client_start_offset_ns', 'send_offset_ns', 'request_header_offset_ns',
-                                     'input_image_checked_offset_ns', 'input_checked_offset_ns',
+                                     'input_first_plane_offset_ns', 'input_image_checked_offset_ns', 'input_checked_offset_ns',
                                      'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
                                      'img_gather_offset_ns', 'big_img_gather_offset_ns', 'queue_end_offset_ns',
                                      'hash_start_offset_ns', 'action_t_hash_offset_ns', 'desire_pulse_hash_offset_ns',
@@ -992,9 +992,11 @@ def summarize(reply, run, *, paced=False, wait_memory=False):
                              ('dispatch_offset_ns', '요청 시작'), ('send_start_offset_ns', '상태 복사 후 송신 직전'),
                              ('client_start_offset_ns', '입력 이력 확인 후 Jetlink 호출 직전'),
                              ('copy_begin_offset_ns', '로컬 수신 버퍼 복사 직전'), ('copy_image_offset_ns', '카메라 바이트 복사 직전'),
+                             ('copy_second_offset_ns', '두 번째 카메라 복사 직전'),
                              ('copy_state_offset_ns', 'FP32 상태 복사 직전'), ('copy_end_offset_ns', '로컬 수신 버퍼 복사 직후'),
                              ('send_copy_offset_ns', '로컬 요청 복사 중'), ('send_offset_ns', '로컬 요청 송신 후'),
                              ('request_header_offset_ns', '로컬 요청 헤더 확인 후'),
+                             ('input_first_plane_offset_ns', '첫 번째 카메라 대조 후'),
                              ('input_image_checked_offset_ns', '카메라 바이트 대조 후'), ('input_checked_offset_ns', '입력 바이트 대조 후'),
                              ('queue_start_offset_ns', '요청 대조 후 큐 처리 전'),
                              ('img_cast_offset_ns', '첫 카메라 변환 중'), ('big_img_cast_offset_ns', '두 번째 카메라 변환 중'),

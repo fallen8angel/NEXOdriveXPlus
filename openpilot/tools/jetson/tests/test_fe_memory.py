@@ -360,10 +360,13 @@ def test_reject_before_trt(monkeypatch, tmp_path):
   assert all(min(mark.values()) > 0 for mark in result['heap'].values())
 
 
+FE_BUILD_EDGES = ('trim', 'serialize', 'plugins', 'network', 'onnx')
+
+
 @pytest.mark.parametrize('fault', ['none', 'threads', 'tf32', 'workspace', 'ram', 'parse', 'parser_low',
                                    'during_parse', 'lost_sample', 'no_samples', 'at_floor',
                                    'link_before', 'link_after', 'link_replace', 'link_alias',
-                                   *(f'{edge}_{condition}' for edge in ('trim', 'serialize', 'plugins')
+                                   *(f'{edge}_{condition}' for edge in FE_BUILD_EDGES
                                      for condition in ('dip', 'missing', 'sample', 'lost', 'floor', 'short', 'paced', 'continuous',
                                                        'short_ok', 'paced_ok', 'continuous_ok')),
                                    'plugins_false', 'plugins_void', 'plugins_integer',
@@ -434,8 +437,9 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
       return None
 
   phase = 'builder'
+  guarded = fault.partition('_')[0] in FE_BUILD_EDGES
   waited = False
-  if fault.startswith(('trim_', 'serialize_', 'plugins_')) or fault in ('parse_stale', 'parse_lost_live'):
+  if guarded or fault in ('parse_stale', 'parse_lost_live'):
     monitor = experiments._BuildSamples()
     monitor.update(samples=1, host_memavailable_min_bytes=3 << 30)
   plugin_calls = []
@@ -483,7 +487,7 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
     return dict(MemAvailable_bytes=(2 << 30) - 1024 * (fault == phase + '_dip'))
   monkeypatch.setattr(experiments, '_host_memory', measure)
   # The three builder cross-checks are independent of the injected stage observations.
-  monkeypatch.setattr(experiments, 'fe_host_memory', lambda: measure() if phase in ('trim', 'serialize', 'plugins') else dict(MemAvailable_bytes=6 << 30))
+  monkeypatch.setattr(experiments, 'fe_host_memory', lambda: measure() if phase in FE_BUILD_EDGES else dict(MemAvailable_bytes=6 << 30))
 
   if fault.startswith('digest_'):
     from openpilot.tools.jetson import prepare_engine
@@ -528,6 +532,11 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
     monkeypatch.setattr(os, 'link', change_at_link)
 
   class Parser(trt.OnnxParser):
+    def __init__(self, *args):
+      nonlocal phase
+      phase = 'entry'
+      super().__init__(*args)
+
     def parse_from_file(self, path):
       nonlocal phase
       phase = 'parse'
@@ -543,8 +552,15 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
 
     def __init__(self, logger):
       nonlocal phase
-      phase = 'entry'
       super().__init__(logger)
+      # Short-lived pressure can recover before Jetlink reports parse start.
+      phase = 'network'
+
+    def create_network(self, flags):
+      nonlocal phase
+      network = super().create_network(flags)
+      phase = 'onnx'
+      return network
 
     def create_builder_config(self):
       nonlocal phase
@@ -626,7 +642,7 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
                optimization_level=1, arithmetic_rewrite=True, full_model=True)
   vendor, result = builder['vendor'], {}
   history = None
-  if fault.startswith(('trim_', 'serialize_', 'plugins_')) and fault.split('_')[1] in ('short', 'paced', 'continuous'):
+  if guarded and fault.split('_')[1] in ('short', 'paced', 'continuous'):
     paced = {'short': False, 'paced': True, 'continuous': 'continuous'}[fault.split('_')[1]]
     deadline = study.WATCHDOG_S * 10**9
     limit = deadline - (fe.PACED_FRAMES * fe.PERIOD_NS if paced else 1)
@@ -707,7 +723,7 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
     return
   assert result['builder_available_bytes'] == [int(5.2 * (1 << 30))] * 3
   assert row['state'] == 'failed' and output is None and not row['production_cache_published']
-  if fault.startswith(('trim_', 'serialize_', 'plugins_')):
+  if guarded:
     edge, condition = fault.split('_', 1)
     assert path.stat().st_nlink == 1 and not (tmp_path/'stage/experiment.plan').exists()
     allowed = condition == 'floor' or condition.endswith('_ok')
@@ -716,6 +732,9 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
       assert plugin_calls == ([''] if allowed or rejected_status else [])
       if not allowed:
         assert 'network_flags' not in builder and not events
+    elif edge in ('network', 'onnx') and not allowed:
+      assert ('network_flags' in builder) is (edge == 'onnx')
+      assert builder['parse_model'] is None and not events
     else:
       assert row['parser_link_released']
     if allowed:
@@ -723,7 +742,8 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
     elif rejected_status:
       assert row['failed_phase'] == 'building' and 'plugin initialization failed' in row['error']
     else:
-      assert phase == edge and events == {'plugins': [], 'trim': ['parser_trim'], 'serialize': ['parser_trim', 'reserve']}[edge]
+      expected = {'plugins': [], 'network': [], 'onnx': [], 'trim': ['parser_trim'], 'serialize': ['parser_trim', 'reserve']}
+      assert phase == edge and events == expected[edge]
       if condition in ('short', 'paced', 'continuous'):
         assert 'TimeoutError' in row['error']
         assert row['failed_phase'] == ('fe_paced_budget' if paced else 'building')

@@ -247,14 +247,18 @@ def _glyph_rectangles(font, ffi, grayscale):
   return _row_layout(fields[:, :2])
 
 
-def _row_layout(sizes):
+def _row_layout(sizes, rects=None):
   import numpy as np
   w = sizes[:, 0]
   # x starts at 4. Wrap before the glyph whose padded right edge reaches WIDTH.
   edges = np.empty(len(w) + 1, np.int32)
   edges[0] = 0
-  np.cumsum(w + 8, out=edges[1:])
-  rects = np.empty((len(w), 4), np.float32)
+  # At most 11,940 cells of 72 px. Keep both widths and running totals
+  # in the same int32 buffer instead of promoting the scan to int64.
+  np.add(w, 8, out=edges[1:])
+  np.cumsum(edges[1:], dtype=np.int32, out=edges[1:])
+  if rects is None:
+    rects = np.empty((len(w), 4), np.float32)
   rects[:, 2:] = sizes
   start, y = 0, 4
   while start < len(w):
@@ -279,9 +283,13 @@ def _packed_layout(font, rl):
   return _install_rects(font, rl, rects)
 
 
+def _verified_rects(rects):
+  return hashlib.sha256(rects).hexdigest() == 'ee6f3e533c1937e75237e3e43ae0169d6c2a5ac8f1c2f5c974d9d4ddf6c84d0b'
+
+
 def _install_rects(font, rl, rects):
   ffi, lib = rl.ffi, rl.rl
-  if hashlib.sha256(rects).hexdigest() != 'ee6f3e533c1937e75237e3e43ae0169d6c2a5ac8f1c2f5c974d9d4ddf6c84d0b':
+  if not _verified_rects(rects):
     return False
   # UnloadFont owns this rectangle block.
   data = ffi.from_buffer(rects)
@@ -700,7 +708,6 @@ def _restore_metrics(font, rl, points, bitmap):
   if (len(metrics) != font.glyphCount or not np.array_equal(metrics[:, 0], np.frombuffer(ffi.buffer(points), np.int32))
       or metrics[:, 4:6].min() < 0 or metrics[:, 4].max() > MAX_GLYPH_WIDTH or metrics[:, 5].max() > GLYPH_ROWS):
     raise ValueError('Unexpected FE glyph metrics')
-  rects = _row_layout(metrics[:, 4:6])
   # Fill the verified 40-byte GlyphInfo layout in the single owned table.
   # Initialize all pointer words before transferring ownership to raylib.
   size = font.glyphCount * 40
@@ -715,11 +722,22 @@ def _restore_metrics(font, rl, points, bitmap):
   finally:
     if not font.glyphs:
       lib.MemFree(raw)
-  if rects is None or not _install_rects(font, rl, rects):
-    raise ValueError('Unexpected FE bitmap rectangles')
-  # A bound search method would retain every rectangle through upload and
-  # repeat a strided dtype conversion per strip. Keep only the 53 end indices.
-  return rects[:, 1].searchsorted(np.asarray(_strip_tops(), np.float32), side='right')
+  # Reconstruct directly in the final raylib table. Transfer ownership
+  # only after the complete geometry and the strip offsets are available.
+  size = font.glyphCount * 16
+  raw = lib.MemAlloc(size)
+  if not raw:
+    raise MemoryError
+  try:
+    rects = np.frombuffer(ffi.buffer(raw, size), np.float32).reshape(-1, 4)
+    if _row_layout(metrics[:, 4:6], rects) is None or not _verified_rects(rects):
+      raise ValueError('Unexpected FE bitmap rectangles')
+    ends = rects[:, 1].searchsorted(np.asarray(_strip_tops(), np.float32), side='right')
+    font.recs = ffi.cast('Rectangle *', raw)
+    return ends
+  finally:
+    if not font.recs:
+      lib.MemFree(raw)
 
 
 def _strip_tops():

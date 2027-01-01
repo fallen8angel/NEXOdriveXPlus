@@ -1224,6 +1224,43 @@ def test_shipped_bulk_reopens_only_the_challenged_composite(monkeypatch, agnos_h
   assert calls == (expected*2 if fault == 'none' else expected)
 
 
+@pytest.mark.parametrize('start,tagged,guarded,sent,actions', [
+  (1, 2, 3, 4, 'tag panel send'), (99, 99, 99, 99, 'tag panel send'),
+  (100, 100, 100, 100, ''), (101, 101, 101, 101, ''),
+  (1, 100, 100, 100, 'tag'), (2, 1, 3, 4, 'tag'),
+  (1, 2, 100, 100, 'tag panel'), (1, 3, 2, 4, 'tag panel'),
+  (1, 2, 3, 100, 'tag panel send'), (1, 2, 4, 3, 'tag panel send'),
+])
+def test_bulk_host_reply_checks_each_boundary(bulk_worker_source, start, tagged, guarded, sent, actions):
+  worker = {}
+  exec(bulk_worker_source, worker)
+  now = start
+  calls = []
+
+  def tag(*args):
+    nonlocal now
+    calls.append('tag')
+    now = tagged
+    return b'tag'
+
+  def panel_check():
+    nonlocal now
+    calls.append('panel')
+    now = guarded
+
+  def send(kind, seq, parts, timeout):
+    nonlocal now
+    calls.append('send')
+    assert kind == wire.Msg.INFER_RESP and seq == 498 and parts == (b'tag', b'result')
+    assert timeout == (100 - guarded) * 1e-9
+    now = sent
+
+  worker.update(usb_tag=tag, time=SimpleNamespace(perf_counter_ns=lambda: now))
+  with nullcontext() if start <= tagged <= guarded <= sent < 100 else pytest.raises(ValueError, match='Bulk deadline'):
+    worker['bulk_reply'](SimpleNamespace(send=send), bytes(32), 498, b'result', 100, SimpleNamespace(check=panel_check))
+  assert calls == actions.split()
+
+
 @pytest.mark.parametrize('fault', ['ok', 'expired_rx', 'lost_panel', 'expired_tag', 'lost_tag', 'expired_receipt', 'late_receipt', 'lost_receipt'])
 def test_bulk_host_shared_budget_and_hud_guard(bulk_worker_source, fault):
   worker = {}
