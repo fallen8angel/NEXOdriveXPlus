@@ -7491,13 +7491,18 @@ def bulk_serve(control, secret, spec, run, frames, expected, session, gpu, sampl
   for i in range(-PANEL_WARMUPS, count+1):
     panel.check()
     seq = i + PANEL_WARMUPS + 1
-    until = stream.frame_until = time.perf_counter_ns()+OUTAGE_MS*1_000_000
+    started = time.perf_counter_ns()
+    until = stream.frame_until = started+OUTAGE_MS*1_000_000
     raw = usb_receive(stream, secret, Msg.INFER_REQ, seq, RAW_SIZE, timeout=bulk_remaining(until))
-    bulk_remaining(until)
-    arrived = time.perf_counter_ns()
+    arrived = guarded = time.perf_counter_ns()
+    require(started <= arrived < until, 'Bulk deadline exceeded')
     require(len(raw) == RAW_SIZE, 'Invalid bulk length')
     if i < 0:
       require(raw == warm, 'Invalid bulk warm-up')
+      # Reset mutates recurrent history. Guard it separately from the model call.
+      panel.check()
+      guarded = time.perf_counter_ns()
+      require(arrived <= guarded < until, 'Bulk deadline exceeded')
       run.reset()
       controls = zero
     else:
@@ -7505,10 +7510,11 @@ def bulk_serve(control, secret, spec, run, frames, expected, session, gpu, sampl
       controls = usb_controls(i, hidden)
       require(raw[IMAGE_SIZE:] == bridge_state(controls), f'Bulk feedback drift at {i}')
       images.update(memoryview(raw)[:IMAGE_SIZE])
+    image = np.frombuffer(raw, np.uint8, IMAGE_SIZE).reshape(spec.warped_shape)
     panel.check()
-    bulk_remaining(until)
-    actual = run(np.frombuffer(raw, np.uint8, IMAGE_SIZE).reshape(spec.warped_shape), controls)
-    del raw
+    require(guarded <= time.perf_counter_ns() < until, 'Bulk deadline exceeded')
+    actual = run(image, controls)
+    del image, raw
     encoded = actual.tobytes()
     if i >= 0:
       require(encoded == expected[i].tobytes(), f'Jetson original output drift at frame {i}')

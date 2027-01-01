@@ -666,7 +666,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
 
       def guard_build(stage, fraction, message):
         nonlocal saved_plan
-        if stage in ('fe_before_plugins', 'fe_before_network', 'fe_before_parser', 'fe_before_serialize'):
+        if stage in ('fe_before_plugins', 'fe_before_network', 'fe_before_parser', 'fe_before_settings', 'fe_before_serialize'):
           # Native setup between Jetlink reports can consume unified RAM
           # or exhaust the replay margin. Join the sampler before proceeding.
           _reserve_fe_load(0, low_water)

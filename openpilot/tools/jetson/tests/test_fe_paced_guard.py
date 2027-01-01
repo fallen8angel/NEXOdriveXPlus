@@ -656,3 +656,52 @@ def test_repeated_slot_keeps_the_admitted_reference(monkeypatch, at, fault):
       play(monkeypatch, at, change=change, calls=calls)
     if fault == 'image':
       assert len(calls) == at - 1
+
+
+@pytest.mark.parametrize('setup', [9_999_999, 10_000_000, 12_000_000])
+@pytest.mark.parametrize('expiry', [False, True])
+def test_camera_hash_uses_cumulative_slot_cost(monkeypatch, replay_spec, setup, expiry):
+  # Neither dispatch nor the first block alone takes half a slot.
+  image = np.zeros(replay_spec.warped_shape, np.uint8)
+  state = np.zeros(replay_spec.packed_nelem, np.float32)
+  queue, feeds = fe.recurrent_buffers(replay_spec, original=True)
+  queue.step_into(image, state, feeds)
+  wanted = fe._input_hash(feeds, original=True)
+  output = np.zeros((1, 2576), np.float16)
+  now, calls, blocks = 0, [], []
+  sha256 = fe.hashlib.sha256
+
+  def timed(*args):
+    digest = sha256(*args)
+    def update(part):
+      nonlocal now
+      digest.update(part)
+      if isinstance(part, memoryview):
+        blocks.append(part.nbytes // 1024)
+        if len(blocks) == 1:
+          now += 15_000_000
+        elif expiry:
+          now = fe.PERIOD_NS
+    return SimpleNamespace(update=update, hexdigest=digest.hexdigest)
+
+  def run(inputs):
+    nonlocal now
+    now += 1
+    calls.append(True)
+    return dict(outputs=output)
+
+  def drive(step):
+    nonlocal now
+    now += setup
+    step(None, wanted, output.tobytes(), stimulus=(image, state, True))
+
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 1)
+  monkeypatch.setattr(fe, 'hashlib', SimpleNamespace(sha256=timed))
+  report, digest = fe._paced_frames(replay_spec, run, drive, 1, clock=lambda: now, sleep=None, observe=None, jetlink=True)
+  width = 64 if setup >= 10_000_000 else 256
+  if expiry:
+    assert not calls and digest is None and report['late'] == 1
+    assert blocks == [256, width] and report['camera_hashed_bytes'] == sum(blocks) * 1024
+  else:
+    assert calls == [True] and not report['late'] and digest == sha256(output).hexdigest()
+    assert blocks == [256] + [width] * (1280 // width)

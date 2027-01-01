@@ -307,6 +307,10 @@ def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, 
         self.builder.max_threads = value
       def create_builder_config(self):
         config = self.builder.create_builder_config()
+        if fe_replay:
+          # Jetlink configures the precision flags and pools before the next
+          # build callback. Sample while the fresh native config is resident.
+          _capture.get()['report']('fe_before_settings', 0.0, 'configuring builder')
         config.clear_flag(trt.BuilderFlag.TF32)
         config.clear_flag(trt.BuilderFlag.FP16)
         return config

@@ -360,7 +360,7 @@ def test_reject_before_trt(monkeypatch, tmp_path):
   assert all(min(mark.values()) > 0 for mark in result['heap'].values())
 
 
-FE_BUILD_EDGES = ('trim', 'serialize', 'plugins', 'network', 'onnx')
+FE_BUILD_EDGES = ('trim', 'serialize', 'plugins', 'network', 'onnx', 'settings')
 
 
 @pytest.mark.parametrize('fault', ['none', 'threads', 'tf32', 'workspace', 'ram', 'parse', 'parser_low',
@@ -399,6 +399,10 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
       self.pools = {}
 
     def clear_flag(self, flag):
+      nonlocal phase
+      # A transient dip at config creation may recover at the first setter.
+      if phase == 'settings':
+        phase = 'config'
       if fault != 'tf32' or flag != 'TF32':
         self.flags.discard(flag)
 
@@ -564,7 +568,11 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
 
     def create_builder_config(self):
       nonlocal phase
-      phase = 'config'
+      phase = 'settings' if fault.startswith('settings_') else 'config'
+      if fault == 'settings_sample':
+        monitor['host_memavailable_min_bytes'] = (2 << 30) - 1024
+      if fault == 'settings_lost':
+        monitor['incomplete'] = True
       assert path.stat().st_nlink == 1
       assert events == ['parser_trim']
       # A dip during parse can recover before either heap snapshot.
@@ -648,6 +656,8 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
     limit = deadline - (fe.PACED_FRAMES * fe.PERIOD_NS if paced else 1)
     def clock():
       expired = 'parser_trim' in events if fault.startswith('trim_') else phase == fault.split('_')[0]
+      if fault.startswith('settings_') and phase in ('config', 'plan'):
+        expired = True
       return limit + int(expired and not fault.endswith('_ok'))
     monkeypatch.setattr(experiments, 'time', SimpleNamespace(monotonic_ns=clock, monotonic=lambda: clock() / 1e9))
     trial.update(paced=paced, fe_deadline_ns=deadline)
@@ -742,7 +752,8 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
     elif rejected_status:
       assert row['failed_phase'] == 'building' and 'plugin initialization failed' in row['error']
     else:
-      expected = {'plugins': [], 'network': [], 'onnx': [], 'trim': ['parser_trim'], 'serialize': ['parser_trim', 'reserve']}
+      expected = {'plugins': [], 'network': [], 'onnx': [], 'trim': ['parser_trim'],
+                  'settings': ['parser_trim'], 'serialize': ['parser_trim', 'reserve']}
       assert phase == edge and events == expected[edge]
       if condition in ('short', 'paced', 'continuous'):
         assert 'TimeoutError' in row['error']

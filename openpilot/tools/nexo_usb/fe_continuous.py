@@ -203,6 +203,7 @@ class ContinuousHistory:
   def __init__(self, directory, deadline_ns):
     self.deadline_ns = deadline_ns
     self.owner = os.getpid()
+    self.last_check_ns = 0
     self.receipt = None
     self.check_budget()
     # Keep the 44.8 MiB of outputs and hashes off the TensorRT builder heap.
@@ -213,8 +214,11 @@ class ContinuousHistory:
 
   def check_budget(self):
     from openpilot.tools.jetson.fe_study import WATCHDOG_S
-    if type(self.deadline_ns) is not int or not fe.PACED_FRAMES * fe.PERIOD_NS < self.deadline_ns - time.monotonic_ns() <= WATCHDOG_S * 10**9:
+    now = time.monotonic_ns()
+    if (type(now) is not int or now < self.last_check_ns or type(self.deadline_ns) is not int
+        or not fe.PACED_FRAMES * fe.PERIOD_NS < self.deadline_ns - now <= WATCHDOG_S * 10**9):
       raise fe.ContinuousBudgetError('Insufficient FE time for a continuous replay')
+    self.last_check_ns = now
 
   def check_room(self):
     fe.require_reserve()

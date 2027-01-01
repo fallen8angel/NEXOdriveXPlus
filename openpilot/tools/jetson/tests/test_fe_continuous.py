@@ -2499,7 +2499,7 @@ def test_full_camera_work_stops_at_the_first_expired_boundary(small_spec, monkey
 
 
 @pytest.mark.parametrize('tensor', ['action_t', 'desire_pulse', 'features_buffer', 'traffic_convention'])
-@pytest.mark.parametrize('fault', ['in_time', 'expired', 'masked'])
+@pytest.mark.parametrize('fault', ['in_time', 'expired', 'masked', 'header_before_state', 'header_before_state_masked'])
 @pytest.mark.parametrize('fixed', [False, True])
 def test_paced_hash_charges_each_non_image_input(small_spec, monkeypatch, tensor, fault, fixed):
   """A late control/history hash must stop before the next tensor or digest finalization."""
@@ -2518,6 +2518,8 @@ def test_paced_hash_charges_each_non_image_input(small_spec, monkeypatch, tensor
     nonlocal now
     if seen and seen[-1] == tensor and fault == 'masked':
       now = 0
+    if name == tensor and fault.startswith('header_before_state'):
+      now = fe.PERIOD_NS
     seen.append(name)
     return header(name, shape)
 
@@ -2527,7 +2529,11 @@ def test_paced_hash_charges_each_non_image_input(small_spec, monkeypatch, tensor
       nonlocal now
       d.update(data)
       if seen and seen[-1] == tensor and isinstance(data, np.ndarray):
-        now = fe.PERIOD_NS - 2 if fault == 'in_time' else fe.PERIOD_NS
+        if fault.startswith('header_before_state'):
+          seen.append('late read')
+          now = 0 if fault.endswith('_masked') else fe.PERIOD_NS
+        else:
+          now = fe.PERIOD_NS - 2 if fault == 'in_time' else fe.PERIOD_NS
     def finish():
       nonlocal now
       if seen and seen[-1] == tensor and fault == 'masked':
@@ -2565,12 +2571,16 @@ def test_paced_hash_charges_each_non_image_input(small_spec, monkeypatch, tensor
     assert result['max_work_ns'] == fe.PERIOD_NS - 1
   else:
     assert seen[-1] == tensor and result['late'] == result['timing_failure_frame'] == 1
-    assert result[tensor + '_hash_offset_ns'] == result['hash_offset_ns'] == fe.PERIOD_NS
+    assert result['hash_offset_ns'] == fe.PERIOD_NS
+    if fault.startswith('header_before_state'):
+      assert tensor + '_hash_offset_ns' not in result
+    else:
+      assert result[tensor + '_hash_offset_ns'] == fe.PERIOD_NS
     assert 'reset_offset_ns' not in result
 
 
 @pytest.mark.parametrize('tensor', ['action_t', 'desire_pulse', 'features_buffer', 'traffic_convention'])
-@pytest.mark.parametrize('fault', ['skip', 'repeat', 'partial', 'swap'])
+@pytest.mark.parametrize('fault', ['skip', 'repeat', 'partial', 'swap', 'state_header_boundary_skip', 'state_header_boundary_repeat', 'skip_data'])
 def test_paced_hash_requires_each_state_boundary(monkeypatch, small_spec, tensor, fault):
   from openpilot.tools.jetson import engine_experiments
   monkeypatch.setattr(fe, 'PACED_FRAMES', 1)
@@ -2580,7 +2590,9 @@ def test_paced_hash_requires_each_state_boundary(monkeypatch, small_spec, tensor
   def altered(feeds, *, hash_progress):
     def progress(name=None, end=0):
       if name == tensor:
-        if fault == 'skip':
+        if fault == 'state_header_boundary_repeat' and end == 0:
+          hash_progress(name, end)
+        if fault == 'skip' or (fault == 'state_header_boundary_skip' and end == 0) or (fault == 'skip_data' and end > 0):
           return False
         if fault == 'repeat':
           hash_progress(name, end)

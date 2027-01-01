@@ -1261,6 +1261,57 @@ def test_bulk_host_reply_checks_each_boundary(bulk_worker_source, start, tagged,
   assert calls == actions.split()
 
 
+@pytest.mark.parametrize('stage', ['warm', 'prepare'])
+@pytest.mark.parametrize('fault', ['expired', 'reversed', 'lost_panel'])
+def test_bulk_warm_reset_and_launch_guard(bulk_worker_source, stage, fault):
+  worker = {}
+  exec(bulk_worker_source, worker)
+  now, stopped, actions = 0, False, []
+
+  def interrupt(at):
+    nonlocal now, stopped
+    if stage == at:
+      if fault == 'lost_panel':
+        stopped = True
+      else:
+        now = bench.OUTAGE_MS * 1_000_000 if fault == 'expired' else 1
+
+  def check():
+    if stopped:
+      raise ValueError('HUD stopped')
+
+  class Warm(bytes):
+    def __eq__(self, expected):
+      matches = super().__eq__(expected)
+      interrupt('warm')
+      return matches
+
+  class Spec:
+    @property
+    def warped_shape(self):
+      interrupt('prepare')
+      return (2, 6, 128, 256)
+
+  def receive(*args, **kwargs):
+    nonlocal now
+    now = 2
+    return Warm(bytes(bench.IMAGE_SIZE) + bench.bridge_state(np.zeros(524, np.float32)))
+
+  def infer(*args):
+    actions.append('infer')
+    pytest.fail('launched inference after losing the warm-up guard')
+
+  infer.reset = lambda: actions.append('reset')
+  worker.update(time=SimpleNamespace(perf_counter_ns=lambda: now), PANEL_WARMUPS=1, usb_count=lambda _: 1,
+                usb_receive=receive, usb_send=lambda *a, **kw: None, HudWindow=object)
+  records = {}
+  with pytest.raises(ValueError, match='deadline|HUD stopped'):
+    worker['bulk_serve'](SimpleNamespace(links=[None]), bytes(32), Spec(), infer, [None]*2, [None]*2, None, None, [],
+                         SimpleNamespace(check=check), ExitStack(), records, SimpleNamespace())
+  assert actions == ([] if stage == 'warm' else ['reset'])
+  assert not records
+
+
 @pytest.mark.parametrize('fault', ['ok', 'expired_rx', 'lost_panel', 'expired_tag', 'lost_tag', 'expired_receipt', 'late_receipt', 'lost_receipt'])
 def test_bulk_host_shared_budget_and_hud_guard(bulk_worker_source, fault):
   worker = {}

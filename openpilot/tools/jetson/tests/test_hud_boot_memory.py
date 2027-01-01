@@ -612,6 +612,63 @@ def test_fe_vehicle_quad_preserves_triangle_order_and_color(monkeypatch, case):
   assert calls[-1] == 'native'
 
 
+@pytest.mark.parametrize('case', ['ready', 'missing', 'custom', 'foreign', 'no_memory', 'failed'])
+def test_fe_rounded_rect_reuses_geometry_without_changing_outline_or_replaying(monkeypatch, case):
+  calls, allocations = [], []
+
+  class Rectangle:
+    def __getitem__(self, index):
+      assert index == 0
+      return self.x, self.y, self.width, self.height
+
+  def allocate(name):
+    assert name == 'struct Rectangle *'
+    if case == 'no_memory':
+      raise MemoryError
+    allocations.append(Rectangle())
+    return allocations[-1]
+
+  def solid(*args):
+    calls.append(args)
+    if case == 'failed':
+      raise RuntimeError('draw failed')
+
+  class Renderer:
+    def _draw_quad(self, *args): pass
+    def _rounded_rect(self, *args): calls.append('native')
+
+  obj = Renderer()
+  rl = NS(ffi=NS(new=allocate), rl=NS(DrawRectangleRounded=solid, DrawRectangleRoundedLinesEx=solid))
+  monkeypatch.setitem(Renderer._draw_quad.__globals__, 'rl_color', lambda color: ('tinted', color))
+  if case == 'custom':
+    obj._rounded_rect = lambda *args: calls.append('custom')
+  if case == 'missing':
+    rl.rl.DrawRectangleRoundedLinesEx = None
+  if case == 'foreign':
+    monkeypatch.setattr(Renderer, '_rounded_rect', None)
+  before = obj._rounded_rect
+  hud._install_panel_rect(obj, rl, Renderer._draw_quad)
+  if case in ('missing', 'custom', 'foreign', 'no_memory'):
+    assert not allocations and obj._rounded_rect == before
+    return
+  fill, edge = (0, 1, 2, 3), (255, 15, 0)
+  if case == 'failed':
+    with pytest.raises(RuntimeError, match='draw failed'):
+      obj._rounded_rect(1., 2., 3., 4., 5., fill, edge)
+    assert len(calls) == 1
+    return
+  obj._rounded_rect(-.5, 3., 10., 25., 2., fill, edge, 1.5)
+  obj._rounded_rect(14., 32., 2., .5, 3., fill)
+  obj._rounded_rect(1., 2., 3., 4., -1., fill, edge, 0.)
+  assert len(allocations) == 1
+  assert calls == [
+    ((-.5, 3., 10., 25.), .2, 12, ('tinted', fill)),
+    ((-.5, 3., 10., 25.), .2, 12, 1.5, ('tinted', edge)),
+    ((14., 32., 2., .5), 1., 12, ('tinted', fill)),
+    ((1., 2., 3., 4.), 0., 12, ('tinted', fill)),
+  ]
+
+
 @pytest.mark.parametrize('case', ['ready', 'disabled', 'custom', 'foreign', 'switch', 'failed'])
 def test_fe_plain_text_uses_one_by_value_position_and_original_layout(monkeypatch, case):
   import hashlib

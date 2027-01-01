@@ -1108,6 +1108,7 @@ def _install_quad_buffer(renderer, rl):
   _install_label_buffer(renderer, rl, draw)
   if native and frozen:
     _install_ego_mesh(renderer, rl, draw)
+    _install_panel_rect(renderer, rl, draw)
 
 
 def _install_ego_mesh(renderer, rl, draw):
@@ -1196,6 +1197,31 @@ def _install_panel_strips(renderer, rl, draw):
       submit(points, count, tint(mesh.color))
 
   renderer._draw_strip = strip
+
+
+def _install_panel_rect(renderer, rl, draw):
+  # As with the raw text path, the private GL thread can overwrite this
+  # rectangle after both by-value submissions. Keep Carrot's 12 segments.
+  method = getattr(type(renderer), '_rounded_rect', None)
+  solid = getattr(rl.rl, 'DrawRectangleRounded', None)
+  border = getattr(rl.rl, 'DrawRectangleRoundedLinesEx', None)
+  if (not callable(solid) or not callable(border) or '_rounded_rect' in vars(renderer)
+      or getattr(method, '__globals__', None) is not draw.__globals__ or method.__code__.co_filename != draw.__code__.co_filename):
+    return
+  tint = draw.__globals__['rl_color']
+  try:
+    rect = rl.ffi.new('struct Rectangle *')
+  except MemoryError:
+    return
+
+  def rounded(x, y, width, height, radius, fill, outline=None, outline_width=1.):
+    rect.x, rect.y, rect.width, rect.height = x, y, width, height
+    roundness = max(0., min(1., radius / max(1., min(width, height))))
+    solid(rect[0], roundness, 12, tint(fill))
+    if outline is not None and outline_width > 0:
+      border(rect[0], roundness, 12, outline_width, tint(outline))
+
+  renderer._rounded_rect = rounded
 
 
 def _install_label_buffer(renderer, rl, draw):

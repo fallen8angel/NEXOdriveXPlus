@@ -629,10 +629,12 @@ def _input_hash(feeds, *, original=False, hash_progress=None):
           # Report the end position within this camera, not a byte count.
           narrow = hash_progress(name, start)
     else:
+      # A check after the header must precede even a short state read.
+      # Otherwise a late header can be masked by a subsequent clock reversal.
+      if hash_progress is not None:
+        hash_progress(name, 0)
       digest.update(value)
       if hash_progress is not None:
-        # State and hidden history can cross a deadline before the next
-        # camera (or the final hexdigest). Never charge them to its header.
         hash_progress(name, value.nbytes)
   return digest.hexdigest()
 
@@ -688,6 +690,10 @@ def checked_cpu_runner(cpu, images, version, *, check_budget=None, call_cost=Non
 
   def run(feeds):
     check()
+    # Provider and option queries may consume the remaining replay reserve.
+    # Keep this guard outside the measured model call.
+    if check_budget is not None:
+      check_budget()
     if call_cost is not None:
       start = time.monotonic_ns()
     result = cpu.run(feeds)
@@ -1609,14 +1615,10 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
                       dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot)
         stop_incomplete(hash_start - slot, early)
 
-      # A late wakeup or a long request can leave little room even for
-      # the first camera. Include the work already charged to this slot.
-      longest_interval = early + hash_start - slot
-
       last_hash_cpu = hash_cpu
 
       def check_hash_time(camera=None, nbytes=0, *, state=None):
-        nonlocal hashed, hash_peak, longest_interval, last_hash_cpu
+        nonlocal hashed, hash_peak, last_hash_cpu
         cpu = thread_time_ns()
         previous_hash = hash_start if hashed is None else hashed
         hashed = tick()
@@ -1635,10 +1637,9 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
           result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                         dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot)
           stop_incomplete(hashed - slot, early)
-        # A cheap short block cannot justify going back to a long one.
-        # Remember the slowest interval across both cameras for this frame.
-        longest_interval = max(longest_interval, elapsed)
-        return longest_interval >= deadline - hashed
+        # As for conversion, shorten blocks once half the budget is used.
+        # The cumulative charge includes setup, both cameras and queueing.
+        return early + hashed - slot >= deadline - hashed
 
       # A matching final digest alone cannot attest the two camera
       # headers and their intervening bounded deadline checks.
@@ -1646,10 +1647,11 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
       # Bind every checkpoint to the canonical digest order, including
       # equal-sized action and traffic inputs on either side of both images.
       pending = iter(sorted(feeds)) if jetlink else None
+      active_state = None
 
       def input_progress(name=None, end=0):
-        nonlocal plane, position, size, block
-        if type(end) is not int:
+        nonlocal plane, position, size, block, active_state
+        if type(end) is not int or (active_state is not None and name != active_state):
           raise ValueError('Unexpected FE camera hash timing')
         if name is None:
           if position != size or plane == 'img' or end:
@@ -1659,8 +1661,14 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
             raise ValueError('Unexpected FE camera hash timing')
           position, size = 0, feeds[plane].nbytes
         elif name not in ('img', 'big_img'):
-          if position != size or next(pending, None) != name or end != feeds[name].nbytes:
-            raise ValueError('Unexpected FE camera hash timing or state input order')
+          if active_state is None:
+            if position != size or next(pending, None) != name or end != 0:
+              raise ValueError('Unexpected FE camera hash timing or state input order')
+            active_state = name
+            return check_hash_time()
+          if end != feeds[name].nbytes:
+            raise ValueError('Unexpected FE camera hash timing or state input length')
+          active_state = None
           return check_hash_time(state=name)
         elif name != plane or position == size or end != min(size, position + block):
           raise ValueError('Unexpected FE camera hash timing')
@@ -1675,7 +1683,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
       if hashed is not None:
         raise ValueError('Duplicate FE paced input check')
       received = _input_hash(feeds, hash_progress=input_progress) if jetlink else _input_hash(feeds)
-      if jetlink and (plane != 'img' or position != size or next(pending, None) is not None):
+      if jetlink and (plane != 'img' or position != size or active_state is not None or next(pending, None) is not None):
         raise ValueError('Incomplete FE camera hash timing')
       if received != wanted:
         raise ValueError('FE paced input history changed')

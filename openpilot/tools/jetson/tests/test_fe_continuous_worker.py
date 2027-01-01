@@ -426,5 +426,39 @@ def test_history_cost_includes_only_calls_between_cpu_checks(monkeypatch):
   run = fe.checked_cpu_runner(cpu, set(), '1.23.2', check_budget=lambda: advance(100), call_cost=cost)
   run(13)
   run(27)
-  assert now == 540 and cost == dict(calls=2, total_ns=40)
+  # One initial check, then two before each call and one afterwards.
+  assert now == 740 and cost == dict(calls=2, total_ns=40)
   assert fe.valid_history_cost(cost, 2) and fe.valid_history_cost(cost, 1)
+
+
+@pytest.mark.parametrize('phase', ['providers', 'options'])
+@pytest.mark.parametrize('fault', ['expired', 'reversed', 'low_ram', 'last_tick'])
+def test_history_rechecks_after_session_queries(tmp_path, monkeypatch, phase, fault):
+  now, available, calls = 10, 2 << 30, []
+  def query(which, result):
+    nonlocal now, available
+    if armed and which == phase:
+      now = {'expired': 100, 'reversed': 9, 'low_ram': 20, 'last_tick': 99}[fault]
+      if fault == 'low_ram':
+        available -= 1024
+    return result
+
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  monkeypatch.setattr(experiments, '_host_memory', lambda: {'MemAvailable_bytes': available})
+  options = SimpleNamespace(intra_op_num_threads=1, inter_op_num_threads=1, graph_optimization_level=0,
+                            enable_cpu_mem_arena=False, enable_mem_pattern=False)
+  session = SimpleNamespace(get_providers=lambda: query('providers', ['CPUExecutionProvider']),
+                            get_session_options=lambda: query('options', options))
+  cpu = SimpleNamespace(session=session, run=calls.append, fp16_images=set(),
+                        evidence=dict(version='1.23.2', graph_optimization='disabled'))
+  armed = False
+  with closing(history.ContinuousHistory(tmp_path, fe.PACED_FRAMES * fe.PERIOD_NS + 100)) as saved:
+    run = fe.checked_cpu_runner(cpu, set(), '1.23.2', check_budget=saved.check_room)
+    armed = True
+    if fault == 'last_tick':
+      run(1)
+      assert calls == [1]
+    else:
+      with pytest.raises(MemoryError if fault == 'low_ram' else fe.ContinuousBudgetError):
+        run(1)
+      assert not calls
