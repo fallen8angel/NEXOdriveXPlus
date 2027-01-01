@@ -39,7 +39,7 @@ class _Loop(StreamTransport):
       raise LinkError('Unexpected FE Jetlink message overlap')
     checkpoint = self.request_checkpoint
     if checkpoint is not None:
-      checkpoint('send_copy_offset_ns')
+      checkpoint('send_copy_offset_ns', 0)
     dest = rx.view
     offset = 0
     for buf in bufs:
@@ -51,7 +51,7 @@ class _Loop(StreamTransport):
     if checkpoint is not None:
       # A preempted copy may have expired. Keep the entire request
       # invisible to the receiver until its final byte is in time.
-      checkpoint('send_copy_offset_ns')
+      checkpoint('send_copy_offset_ns', offset)
     rx.committed(offset)
     return offset
 

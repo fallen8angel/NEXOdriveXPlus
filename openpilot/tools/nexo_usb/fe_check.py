@@ -748,10 +748,15 @@ def history_summary(reply, elapsed):
   valid = [m for r in rows if (m := memory(r)) is not None]
   target = 6656 * 1024
   longest = tail = below = 0
+  first_boot = None
   for i, row in enumerate(rows):
     if i in breaks:
       tail = below = 0
     available = memory(row)
+    # Match hud_memory.boot_crossing even after recovery or a later lost
+    # sample. The standalone checker cannot import the Jetson module.
+    if first_boot is None and tail and available and available < target and stamps[i] <= 90:
+      first_boot = i
     tail = tail + 1 if available and available >= target else 0
     below = below + 1 if available and available < target else 0
     longest = max(longest, tail)
@@ -766,6 +771,18 @@ def history_summary(reply, elapsed):
     if before is not None and before >= target and i not in breaks:
       crossing = (stamps[i-1], stamps[i], before, after)
       entry = entry_observations(rows, i)
+
+  def loss(i):
+    return dict(interval=(stamps[i-1], stamps[i]), drop_kb=memory(rows[i-1]) - memory(rows[i]), fields=entry_observations(rows, i))
+
+  # Only retain the earlier episode if the current suffix won't report it.
+  earlier = []
+  if first_boot is not None and first_boot != len(rows) - below:
+    earlier.append(loss(first_boot))
+    j = first_boot + 1
+    if (j < len(rows) and j not in breaks and stamps[j] <= 90
+        and (next_kb := memory(rows[j])) is not None and next_kb < memory(rows[first_boot])):
+      earlier.append(loss(j))
   subsequent = combined = None
   if below >= 2:
     deficit = (below, round(stamps[-1] - stamps[-below], 1), round((latest - memory(rows[-below])) / 1024, 1))
@@ -782,13 +799,11 @@ def history_summary(reply, elapsed):
     # A larger, unrelated loss minutes later must not displace the second
     # half of a reported boot loss. Keep the two adjacent pairs separate.
     if combined and j != start+1:
-      subsequent['followup'] = dict(interval=(stamps[start], stamps[start+1]),
-                                    drop_kb=memory(rows[start]) - memory(rows[start+1]),
-                                    fields=entry_observations(rows, start+1))
+      subsequent['followup'] = loss(start+1)
     if drop > 0:
-      subsequent.update(interval=(stamps[j-1], stamps[j]), drop_kb=drop, fields=entry_observations(rows, j))
+      subsequent.update(loss(j))
   return dict(samples=len(rows), window=(stamps[0], stamps[-1]), changes=sorted(changes), deficit=deficit, crossing=crossing,
-              counter_stops=counter_stops,
+              counter_stops=counter_stops, earlier_boot=earlier,
               subsequent=subsequent, combined=combined, history_breaks=len(breaks),
               boot_peaks={side: boot_peak(as_dict(history.get('boot_peaks')).get(side), history.get('boot_pair'), side, stamps[-1])
                           for side in ('before', 'after')},
@@ -836,6 +851,14 @@ def print_history(info):
         a, b, high, low, services = peak
         print(f'첫 미달 {label} 5초 이내 인접 표본 중 최대 감소 {(high-low)/1024:.1f} MiB · Jetson {a:.3f}~{b:.3f}초')
         print_services(services)
+  if earlier := info.get('earlier_boot'):
+    print('부팅 일반 이력 · 이전 미달 진입 · 현재 연속 표본과 별개이며 별도 관측과 겹칠 수 있습니다.')
+    for item in earlier:
+      a, b = item['interval']
+      print(f"Jetson {a:.3f}~{b:.3f}초 · 가용 RAM 감소 {item['drop_kb']/1024:.1f} MiB")
+      print_entry(item['fields'], '부팅 감소 전후')
+    if len(earlier) == 2:
+      print(f"두 인접 구간의 총감소량 {sum(item['drop_kb'] for item in earlier)/1024:.1f} MiB")
   if info['available_mib'] is None:
     print('현재 여유 RAM 미확인')
   else:
@@ -1101,6 +1124,10 @@ def print_boot_modes(info, trace, elapsed):
   window = info.get('crossing')
   end = trace['updated']
   intervals = _passive_intervals(info, end)
+  for item in info.get('earlier_boot', ()):
+    a, b = item['interval']
+    if b <= end:
+      intervals.append((f'부팅 일반 이력 · {a:.3f}~{b:.3f}초', (a, b)))
   if window and window[1] <= min(end, 90):
     intervals.append(('RAM 미달 진입', window[:2]))
     part = as_dict(info.get('subsequent'))

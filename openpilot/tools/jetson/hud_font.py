@@ -338,7 +338,9 @@ def defer_latin(renderer, rl):
   if not all(getattr(getattr(renderer, name, None), '_fe_masks', None) is rl
              for name in ('_create_stroked_text_texture', '_world_label_texture')):
     return
+  import numpy as np
   packed = {}
+  scratch = np.empty(24*1024, np.uint8)
   for index in range(95):
     glyph = font.glyphs[index]
     image = glyph.image
@@ -346,7 +348,17 @@ def defer_latin(renderer, rl):
         or image.mipmaps != 1 or not image.data or not 0 < image.width <= 320 or not 0 < image.height <= 320):
       return
     if glyph.value != ord('?'):  # Leave raylib's fallback '?' available for unsupported codepoints.
-      packed[index] = zlib.compress(rl.ffi.buffer(image.data, 2*image.width*image.height), 1)
+      # Verify the CPU crop independently of the already compacted GL atlas.
+      # Reuse one alpha strip for the pinned font (largest crop 22,040 pixels).
+      count = image.width*image.height
+      pixels = np.frombuffer(rl.ffi.buffer(image.data, 2*count), np.uint8)
+      if pixels[::2].min() != 255:
+        return
+      if scratch.size < count:
+        scratch = np.empty(count, np.uint8)
+      scratch[:count] = pixels[1::2]
+      packed[index] = zlib.compress(scratch[:count], 1)
+      del pixels  # Drop the borrowed image view before any UnloadImage call.
   # Only release memory once every non-fallback image has a recoverable copy.
   renderer._fe_latin = font
   renderer._fe_packed_latin = packed
@@ -367,9 +379,11 @@ def _prepare_masks(renderer, font, text, rl, *, temporary=None):
         image = font.glyphs[index].image
         if image.data:
           continue
-        raw = zlib.decompress(renderer._fe_packed_latin[index])
-        if len(raw) != image.width*image.height*2:
+        alpha = zlib.decompress(renderer._fe_packed_latin[index])
+        if len(alpha) != image.width*image.height:
           return False
+        raw = bytearray(b'\xff') * (2*len(alpha))
+        raw[1::2] = alpha
         data = rl.rl.MemAlloc(len(raw))
         if not data:
           return False

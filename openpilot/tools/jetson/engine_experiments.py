@@ -894,11 +894,14 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         check_synthetic_room('replay')
 
       def guard_readback(key, submitted=None):
-        # pinned_replay emits this after run() or run_without_graph(), still
-        # inside the measured call, before mutating any pinned input.
-        if key == 'engine_done_offset_ns':
+        # Check both when the engine returns and after comparing all pinned
+        # inputs, before inverting the first host buffer for the D2H audit.
+        if key in ('engine_done_offset_ns', 'readback_start_offset_ns'):
           check_synthetic_room('replay')
 
+      # Loading the pinned camera inputs can consume the remaining reserve.
+      # Reuse pinned_replay's pre-reset hook before the first CUDA operation.
+      check_replay.before_reset = lambda: check_synthetic_room('replay')
       check_replay.readback_checkpoint = guard_readback
       check_replay()
       gpu = row['gpu_replay'] = fe_gelu.gpu_check(trial, engine, baseline=fe_reference, replay=replay,

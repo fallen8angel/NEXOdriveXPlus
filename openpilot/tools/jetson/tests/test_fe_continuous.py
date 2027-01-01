@@ -953,7 +953,7 @@ def test_fingerprinted_cpu_history_cannot_be_changed_during_call(small_spec, sta
 
 
 @pytest.mark.parametrize('fault', ['none', 'send', 'parse', 'reverse', 'queue', 'skip_send', 'duplicate_send', 'duplicate_queue', 'queue45',
-                                   'skip_copy_start', 'skip_copy_end', 'extra_copy'])
+                                   'skip_copy_start', 'skip_copy_end', 'extra_copy', 'replace_copy'])
 def test_request_deadline_protects_history(small_spec, monkeypatch, fault):
   from jetlink.queues import PolicyQueues
   from openpilot.tools.jetson import engine_experiments, fe_jetlink
@@ -1011,24 +1011,26 @@ def test_request_deadline_protects_history(small_spec, monkeypatch, fault):
   def play():
     return bench.paced_continuous(small_spec, saved, run, plan_sha256='c' * 64, sleep=wait, deadline_ns=960 * 10**9)
 
-  if fault in ('skip_send', 'duplicate_send', 'duplicate_queue', 'skip_copy_start', 'skip_copy_end', 'extra_copy'):
+  if fault in ('skip_send', 'duplicate_send', 'duplicate_queue', 'skip_copy_start', 'skip_copy_end', 'extra_copy', 'replace_copy'):
     original = fe_jetlink.Replay.exchange
     def altered(link, *args):
       checkpoint = link.request_checkpoint
       copies = 0
-      def injected(key):
+      def injected(key, *progress):
         nonlocal copies
         if key == 'send_copy_offset_ns':
           copies += 1
-          if fault == 'extra_copy' and copies == 1:
-            checkpoint(key)
+          if fault == 'replace_copy' and copies == 1:
+            return
+          if (fault == 'extra_copy' and copies == 1) or (fault == 'replace_copy' and copies == 2):
+            checkpoint(key, *progress)
           if copies == {'skip_copy_start': 1, 'skip_copy_end': 2}.get(fault):
             return
         if key == 'send_offset_ns' and fault == 'skip_send':
           return
-        checkpoint(key)
+        checkpoint(key, *progress)
         if (fault, key) in (('duplicate_queue', 'queue_start_offset_ns'), ('duplicate_send', 'send_offset_ns')):
-          checkpoint(key)
+          checkpoint(key, *progress)
       if calls == completed:
         link.request_checkpoint = injected
       return original(link, *args)
@@ -1284,7 +1286,7 @@ def test_gather_deadline_frame_498(small_spec, monkeypatch, fault):
   def slower(link, *args):
     if calls == 497:
       checkpoint = link.request_checkpoint
-      def sample(key):
+      def sample(key, *progress):
         nonlocal now
         boundaries.append(key)
         if key == 'big_img_queue_offset_ns':
@@ -1293,11 +1295,11 @@ def test_gather_deadline_frame_498(small_spec, monkeypatch, fault):
           if fault == 'omit':
             return
           if fault == 'duplicate':
-            checkpoint(key)
+            checkpoint(key, *progress)
           now += -1 if fault == 'reverse' else 14_093_000
         elif key == 'big_img_gather_offset_ns' and fault == 'second':
           now += 19_222_000
-        checkpoint(key)
+        checkpoint(key, *progress)
       link.request_checkpoint = sample
     return exchange(link, *args)
 
@@ -1349,6 +1351,86 @@ def test_wrap_mirror_corruption_rejected_before_model(small_spec, monkeypatch, c
   with pytest.raises(ValueError, match='Jetlink input history changed'):
     bench.compare(small_spec, None, source, candidate, 150, link=link)
   assert link.client.dead and calls == link.completed == 149
+
+
+@pytest.mark.parametrize('native', [False, True])
+@pytest.mark.parametrize('camera', ['img', 'big_img'])
+@pytest.mark.parametrize('fault', ['skip_first', 'skip_last', 'duplicate', 'replace_cast'])
+def test_paced_camera_cast_requires_all_checks(small_spec, monkeypatch, native, camera, fault):
+  from dataclasses import replace
+  from openpilot.tools.jetson import engine_experiments, fe_jetlink
+  shape = (1, 12, 128, 256)
+  spec = replace(small_spec, input_shapes=dict(small_spec.input_shapes, img=shape, big_img=shape))
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 1)
+  saved = bench._capture(spec, 1, _zero)
+  monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: 0))
+  if native:
+    monkeypatch.setattr(bench, '_trial_cast', lambda enabled: lambda src, dest: np.copyto(dest, src))
+  exchange = fe_jetlink.Replay.exchange
+  seen = 0
+
+  def altered(link, *args):
+    checkpoint = link.request_checkpoint
+
+    def sample(key, *progress):
+      nonlocal seen
+      if key == camera + '_cast_offset_ns':
+        seen += 1
+        if (fault == 'skip_first' and seen == 1) or (fault == 'skip_last' and seen == (2 if native else 7)):
+          return
+        if fault == 'replace_cast' and seen == (1 if native else 3):
+          return  # Lose one check and report the next one twice, keeping the count.
+        if (fault == 'duplicate' and seen == 2) or (fault == 'replace_cast' and seen == (2 if native else 4)):
+          checkpoint(key, *progress)
+      checkpoint(key, *progress)
+
+    link.request_checkpoint = sample
+    return exchange(link, *args)
+
+  def run(*args, **kwargs):
+    pytest.fail('incomplete camera conversion timings reached the engine')
+
+  run.targeted_reset = True
+  run.io_readbacks = lambda: 0
+  monkeypatch.setattr(fe_jetlink.Replay, 'exchange', altered)
+  with pytest.raises(ValueError, match='request timing'):
+    bench.paced_continuous(spec, saved, run, native_cast=native, plan_sha256='1' * 64, deadline_ns=960 * 10**9)
+  assert seen >= 2
+
+
+@pytest.mark.parametrize('fault', ['split', 'ignore_narrow'])
+def test_hash_timing_requires_selected_block_size(small_spec, monkeypatch, fault):
+  from dataclasses import replace
+  from openpilot.tools.jetson import engine_experiments
+  shape = (1, 12, 128, 256)
+  spec = replace(small_spec, input_shapes=dict(small_spec.input_shapes, img=shape, big_img=shape))
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 1)
+  saved = bench._capture(spec, 1, _zero)
+  now = 0
+  monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  original = fe._input_hash
+
+  def altered(feeds, *, hash_progress):
+    def progress(camera=None, size=0):
+      nonlocal now
+      if camera is None and fault == 'ignore_narrow' and not now:
+        now = 30_000_000
+        assert hash_progress()  # The header consumed more than the remaining budget.
+        return False
+      if camera == 'big_img' and fault == 'split':
+        hash_progress(camera, size // 2)
+        size //= 2
+      return hash_progress(camera, size)
+    return original(feeds, hash_progress=progress)
+
+  def run(*args, **kwargs):
+    pytest.fail('inconsistent block boundaries reached the engine')
+
+  run.targeted_reset = True
+  run.io_readbacks = lambda: 0
+  monkeypatch.setattr(fe, '_input_hash', altered)
+  with pytest.raises(ValueError, match='camera hash timing'):
+    bench.paced_continuous(spec, saved, run, plan_sha256='1' * 64, deadline_ns=960 * 10**9)
 
 
 @pytest.mark.parametrize('fault', ['skip_header', 'skip_block', 'extra_block', 'other_camera', 'short', 'missing_tail'])

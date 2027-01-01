@@ -2,6 +2,7 @@
 from copy import copy
 from pathlib import Path
 from types import SimpleNamespace as NS
+import zlib
 
 import pytest
 
@@ -176,7 +177,7 @@ def test_mask_rows_and_partial_failure_reuse(masks):
   assert len(reads) == 3
 
 
-@pytest.mark.parametrize('fault', ['none', 'hook', 'shared', 'late_glyph', 'allocation', 'copy', 'corrupt'])
+@pytest.mark.parametrize('fault', ['none', 'hook', 'shared', 'late_glyph', 'nonwhite', 'allocation', 'copy', 'corrupt', 'wrong_size'])
 def test_latin_images_keep_fallback_and_restore_only_used_glyphs(masks, fault):
   module, renderer, rl, freed = masks
   atlas.defer_hangul(module, rl)
@@ -191,8 +192,10 @@ def test_latin_images_keep_fallback_and_restore_only_used_glyphs(masks, fault):
     renderer._world_label_texture = lambda *args: None
   if fault == 'late_glyph':
     glyphs[-1].value = 0
+  if fault == 'nonwhite':
+    pixels[-1] = glyphs[-1].image.data = b'\xffx\xfey'
   atlas.defer_latin(renderer, rl)
-  if fault in ('hook', 'shared', 'late_glyph'):
+  if fault in ('hook', 'shared', 'late_glyph', 'nonwhite'):
     assert not freed and [g.image.data for g in glyphs] == pixels
     return
   assert len(freed) == len(renderer._fe_packed_latin) == 94
@@ -200,6 +203,10 @@ def test_latin_images_keep_fallback_and_restore_only_used_glyphs(masks, fault):
   index = ord('7') - 32
   pending = NS(font=font, text='77?')
   original = renderer._fe_packed_latin[index]
+  if fault == 'none':
+    assert all(zlib.decompress(data) == pixels[i][1::2] for i, data in renderer._fe_packed_latin.items())
+  if fault == 'wrong_size':
+    renderer._fe_packed_latin[index] = zlib.compress(pixels[index])
   alloc, move = rl.rl.MemAlloc, rl.ffi.memmove
   if fault == 'allocation':
     rl.rl.MemAlloc = lambda size: None

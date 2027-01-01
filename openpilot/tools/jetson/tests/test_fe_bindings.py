@@ -68,6 +68,8 @@ def fe_engine():
   *(f'{kind}_readback_{step}' for kind in ('transient', 'timeout') for step in ('first', 'sample', 'final', 'replay', 'control', 'repeat')),
   'transient_reset_replay', 'transient_reset_control', 'transient_reset_repeat',
   'timeout_reset_replay', 'timeout_reset_control', 'timeout_reset_repeat',
+  *(f'{kind}_staged_{op}_{step}' for kind in ('transient', 'timeout') for op in ('reset', 'readback')
+    for step in ('replay', 'control', 'repeat')),
   'feed_entry', 'feed_second', 'feed_unknown', 'feed_precision', 'feed_partial_model',
   'preload_low', 'preload_low_after', 'postload_low', 'postload_units', 'postload_duplicate', 'dip_warm_entry', 'dip_warm', 'dip_benchmark',
   'load_start', 'load_plan', 'load_deserialized', 'load_context', 'load_dip', 'load_lost', 'load_skipped', 'load_reordered', 'load_total',
@@ -112,8 +114,10 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
 
   calls = []
   # Run a plain warmup, optionally a captured graph, then 3+2 benchmarks and a final replay.
-  reset_fault = fault.partition('_reset_')[2] if fault.startswith(('timeout_reset_', 'transient_reset_')) else ''
-  readback_fault = fault.partition('_readback_')[2] if fault.startswith(('timeout_readback_', 'transient_readback_')) else ''
+  staged = '_staged_' in fault
+  action = fault.replace('_staged_', '_')
+  reset_fault = action.partition('_reset_')[2] if action.startswith(('timeout_reset_', 'transient_reset_')) else ''
+  readback_fault = action.partition('_readback_')[2] if action.startswith(('timeout_readback_', 'transient_readback_')) else ''
   stop_at = {'raw': 1, 'graph': 2, 'first': 2, 'sample': 6, 'final': 7, 'replay': 8, 'control': 9, 'repeat': 10}.get(reset_fault or readback_fault)
   replay_fault = (reset_fault or readback_fault) in ('replay', 'control', 'repeat')
   source_fault = fault.startswith(('source_', 'timeout_source_'))
@@ -132,6 +136,19 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   engine.stream, engine.graph_exec = 7, None
   transfers = InputTransfers(engine, upload, monkeypatch)
   transfers.device_output = device
+  staged_at = []
+  if staged:
+    # Lose the reserve after the CPU has copied or compared all six pinned
+    # inputs, before the first device reset or independent D2H submission.
+    from openpilot.tools.jetson import engine_candidates
+    target, attr = (engine_candidates, 'load_verified_inputs') if reset_fault else (fe_gelu, 'verify_pinned_inputs')
+    original = getattr(target, attr)
+    def stage(*args, **kwargs):
+      result = original(*args, **kwargs)
+      if launches == (stop_at - 1 if reset_fault else stop_at):
+        staged_at.append(launches)
+      return result
+    monkeypatch.setattr(target, attr, stage)
   if readback_fault:
     # The engine's own transfer completed. A second, independent D2H audit
     # must not start after losing the protected RAM or the paced time budget.
@@ -358,7 +375,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     else:
       if phase[-1] == 'postload':
         # RAM recovers before the last benchmark readback.
-        if ((fault.startswith('transient_reset_') and resets == stop_at and launches < resets)
+        if ((fault.startswith('transient_staged_') and staged_at)
+            or (fault.startswith('transient_reset_') and resets == stop_at and launches < resets)
             or (fault.startswith('transient_readback_') and launches == stop_at and not submitted)
             or (fault == 'transient_graph' and engine.graph_exec is not None and 'graph' not in calls)
             or (fault == 'transient_after_first' and calls.count('run') == 1)
@@ -422,6 +440,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     def clock():
       if source_fault:
         return deadline - slots + int(len(source_hash) >= (1 if fault.endswith('before') else 2))
+      if staged:
+        return deadline - slots + int(bool(staged_at))
       if readback_fault:
         return deadline - slots + int(launches >= stop_at)
       if reset_fault:
@@ -553,6 +573,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       assert ('FE plan changed' if fault.endswith('replaced') else 'MemoryError') in row['error']
   elif readback_fault:
     assert not submitted and not transfers.pending
+    if staged:
+      assert staged_at == [stop_at]
     assert launches == resets == stop_at and calls[-1] == 'close'
     if fault.startswith('timeout_'):
       assert row['failed_phase'] == 'fe_paced_budget' and row['paced_remaining_ns'] == slots - 1
@@ -560,9 +582,11 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       assert row['failed_phase'] == ('fe_replay' if replay_fault else 'synthetic_inference') and 'MemoryError' in row['error']
       assert row['inference_checkpoints']['replay' if replay_fault else 'benchmark'] == floor - 1024
   elif reset_fault:
-    assert launches == stop_at - 1 and resets == stop_at
+    assert launches == stop_at - 1 and resets == (stop_at - 1 if staged else stop_at)
     assert calls[-1] == 'close' and ('fe_benchmark_repeats' in row) == replay_fault
-    if replay_fault:
+    if staged:
+      assert staged_at == [stop_at - 1] and 'drain' not in calls
+    elif replay_fault:
       assert calls[-2] == 'drain' and row['fe_benchmark_repeats'] == 6
     warm_reset = reset_fault in ('raw', 'graph')
     if warm_reset:

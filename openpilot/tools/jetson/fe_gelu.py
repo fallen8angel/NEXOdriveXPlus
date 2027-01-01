@@ -307,6 +307,9 @@ def _paired_image_lut():
   return np.frombuffer(pairs.tobytes(), np.uint32)
 
 
+_CAST_INDICES = 16384
+
+
 def _convert_image(value, dest, *, camera=None, checkpoint=None):
   """Use the pinned Jetlink LUT one FE plane at a time for both candidate paths."""
   import numpy as np
@@ -330,14 +333,14 @@ def _convert_image(value, dest, *, camera=None, checkpoint=None):
       src, bits, table = indices, out, _paired_image_lut()
   # np.take expands indices to intp even with out=. Bound the
   # temporary index array to 128 KiB on both arm64 and x86-64.
-  block = 16384
+  block = _CAST_INDICES
   if checkpoint is not None:
     partial = camera + '_cast_offset_ns'
-    checkpoint(partial)
+    checkpoint(partial, 0)
   for start in range(0, src.size, block):
     np.take(table, src[start:start+block], out=bits[start:start+block], mode='wrap')
     if checkpoint is not None:
-      checkpoint(partial)  # Do not advance the ring after a late final block.
+      checkpoint(partial, min(start + block, src.size) * src.itemsize)
   return dest
 
 
@@ -436,15 +439,15 @@ def recurrent_buffers(spec, *, original, image_cast=None, borrow_images=False):
 
     def push(self, value):
       row = self.buf[self.head]
-      if borrow_images and image_cast is None and value.size > 16384:
+      if borrow_images and image_cast is None and value.size > _CAST_INDICES:
         convert(value, row, camera=self.name, checkpoint=self.checkpoint)
       elif borrow_images and image_cast is not None and self.checkpoint is not None:
         # A native cast has no NumPy block checkpoints. Do not start a
         # late plane or advance the ring if the slot expired in the call.
         partial = self.name + '_cast_offset_ns'
-        self.checkpoint(partial)
+        self.checkpoint(partial, 0)
         convert(value, row)
-        self.checkpoint(partial)
+        self.checkpoint(partial, value.nbytes)
       else:
         convert(value, row)
       super().push(row)
@@ -510,6 +513,10 @@ def _tensor_header(name, shape):
   return json.dumps([name, shape]).encode()
 
 
+def _hash_block_bytes(narrow):
+  return (64 if narrow else 256) * 1024
+
+
 def _input_hash(feeds, *, original=False, hash_progress=None):
   """Hash every tensor as supplied to the candidate, before it can be overwritten."""
   import numpy as np
@@ -547,7 +554,7 @@ def _input_hash(feeds, *, original=False, hash_progress=None):
         data = memoryview(value).cast('B')
         start = 0
         while start < len(data):
-          block = (64 if narrow else 256) * 1024
+          block = _hash_block_bytes(narrow)
           part = data[start:start + block]
           digest.update(part)
           start += len(part)
@@ -1314,10 +1321,31 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
   class Finished(Exception):
     pass
 
+  # Only the pinned GPU runner can supply the device audit count. A plain
+  # CPU callable can exercise the schedule but cannot prove GPU execution.
+  readbacks = _readback_counter(run)
+  targeted_reset = getattr(run, 'targeted_reset', False) is True
+  # CPU probes have neither hook. The direct control and Jetlink replay
+  # must both check the sentinel and launch deadline before counting D2H.
+  if targeted_reset != (readbacks is not None):
+    raise ValueError('FE replay has incomplete GPU checks')
+
   link = None
   if jetlink:
+    from jetlink import protocol as P
     from openpilot.tools.jetson.fe_jetlink import Replay
     link = Replay(spec) if image_cast is None else Replay(spec, image_cast=image_cast)
+    # Validate byte positions, not just totals. A duplicate after a skipped
+    # boundary would otherwise leave the same number of timing samples.
+    plane_bytes = int(np.prod(spec.warped_shape[1:]))
+    casts = ()
+    if image_cast is not None:
+      casts = (0, plane_bytes)
+    elif plane_bytes > _CAST_INDICES:
+      # The aligned FE planes use two source bytes per paired LUT index.
+      casts = (*range(0, plane_bytes, 2 * _CAST_INDICES), plane_bytes)
+    boundaries = {'send_offset_ns': (0, P.HEADER_SIZE + spec.infer_req_nbytes),
+                  'img_queue_offset_ns': casts, 'big_img_queue_offset_ns': casts}
 
   def step(feeds, wanted, data, *, stimulus=None):
     nonlocal previous, count, requests, resets, wait_offset
@@ -1364,22 +1392,27 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     hash_start = launched = hashed = finished = last_io = None
     request_times = {}
     last_request = dispatched
-    copies = 0
+    partials = 0
 
-    def checkpoint(key):
-      nonlocal last_request, copies
+    def checkpoint(key, processed=None):
+      nonlocal last_request, partials
       stamp = tick()
       keys = _REQUEST_TIMES
       index = len(request_times)
       # Partial copies and casts never count as a completed step.
       expected = _REQUEST_PARTIAL.get(key, key)
       partial = expected != key
-      # The synchronous loop checks immediately before copying the
-      # request and again before making it visible to the receiver.
-      if key == 'send_copy_offset_ns':
-        copies += 1
-      if index >= len(keys) or expected != keys[index] or copies > 2 or (key == 'send_offset_ns' and copies != 2):
+      required = boundaries.get(expected, ())
+      if index >= len(keys) or expected != keys[index]:
         raise ValueError('Unexpected FE Jetlink request timing')
+      if partial:
+        if partials >= len(required) or type(processed) is not int or processed != required[partials]:
+          raise ValueError('Unexpected FE Jetlink request timing')
+        partials += 1
+      elif partials != len(required) or processed is not None:
+        raise ValueError('Unexpected FE Jetlink request timing')
+      else:
+        partials = 0
       in_time = last_request <= stamp < deadline
       last_request = stamp
       if not partial or not in_time:
@@ -1421,20 +1454,24 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
 
       # A matching final digest alone cannot attest the two camera
       # headers and their intervening bounded deadline checks.
-      plane, remaining = None, 0
+      plane, remaining, block = None, 0, 0
 
       def camera_progress(camera=None, nbytes=0):
-        nonlocal plane, remaining
+        nonlocal plane, remaining, block
         if camera is None:
           if remaining or plane == 'img' or nbytes:
             raise ValueError('Unexpected FE camera hash timing')
           plane = 'big_img' if plane is None else 'img'
           remaining = feeds[plane].nbytes
-        elif camera != plane or type(nbytes) is not int or not 0 < nbytes <= min(remaining, 256 * 1024):
+        elif camera != plane or type(nbytes) is not int or not remaining or nbytes != min(remaining, block):
           raise ValueError('Unexpected FE camera hash timing')
         else:
           remaining -= nbytes
-        return check_hash_time(camera, nbytes)
+        # A late header can require a smaller next block. Matching total
+        # bytes alone cannot establish that this checkpoint was honored.
+        narrow = check_hash_time(camera, nbytes)
+        block = _hash_block_bytes(narrow)
+        return narrow
 
       # The last check still covers the complete six-tensor digest.
       if hashed is not None:
@@ -1595,14 +1632,6 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
       raise Finished
     return actual['outputs']
 
-  # Only the pinned GPU runner can supply the device audit count. A plain
-  # CPU callable can exercise the schedule but cannot prove GPU execution.
-  readbacks = _readback_counter(run)
-  targeted_reset = getattr(run, 'targeted_reset', False) is True
-  # CPU probes have neither hook. The direct control and Jetlink replay
-  # must both check the sentinel and launch deadline before counting D2H.
-  if targeted_reset != (readbacks is not None):
-    raise ValueError('FE replay has incomplete GPU checks')
   before = readbacks() if readbacks is not None else 0
   if type(before) is not int or before < 0:
     raise ValueError('Invalid FE readback count')

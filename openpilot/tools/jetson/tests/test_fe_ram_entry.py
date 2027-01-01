@@ -248,3 +248,47 @@ def test_combined_drop_keeps_next_service_and_trace_observations(case, capsys):
   if case == 'later_max':
     assert '최대 감소 14.5 MiB' in out and '36.765~41.769초' in out
   assert '원인 미확인' in out or not both
+
+
+@pytest.mark.parametrize('case', ['recovered', 'unknown', 'gap', 'again', 'partial', 'delayed', 'late', 'missing', 'stale', 'current', 'boundary'])
+def test_earlier_boot_drop_survives_a_new_suffix(case, capsys):
+  from openpilot.tools.jetson.hud_memory import boot_crossing
+  # The boot loss follows the FE pattern. Later samples and HUD events are synthetic.
+  rows = [dict(jetson_mono_s=t, memavailable_kb=round(ram*1024)) for t, ram in
+          ((31.765, 6880.86), (36.765, 6583.04), (41.769, 6580.16), (46.769, 6656))]
+  rows[0]['hud_anon_kb'], rows[1]['hud_anon_kb'] = 10*1024, 180*1024
+  if case == 'unknown':
+    del rows[-1]['memavailable_kb']
+  elif case == 'gap':
+    rows[-1].update(jetson_mono_s=51.769, memavailable_kb=6536*1024)
+  elif case == 'again':
+    rows.append(dict(jetson_mono_s=51.769, memavailable_kb=6536*1024))
+  elif case == 'partial':
+    rows[2]['memavailable_kb'] = True
+  elif case == 'delayed':
+    rows[2]['jetson_mono_s'] = 44.266
+  elif case in ('late', 'boundary'):
+    for i, row in enumerate(rows):
+      row['jetson_mono_s'] = 80 + 5*i + .001*(case == 'late')
+  elif case == 'missing':
+    del rows[1]['memavailable_kb']
+  elif case == 'stale':
+    rows[0]['jetson_mono_s'] = 29.264
+  elif case == 'current':
+    rows.pop()
+  end = rows[-1]['jetson_mono_s']
+  info = check.history_summary(reply(rows), .1)
+  check.print_history(info)
+  event = dict(kind='panel_content_changed', at_mono=rows[1]['jetson_mono_s']+1, clock_generation=0, mode='vehicle')
+  trace = dict(updated=end, version=2, clock_generation=0, panel_gap_count=0, encoder_expired_count=0, events=[event])
+  check.print_boot_modes(info, trace, .1)
+  out = capsys.readouterr().out
+  historical = bool(boot_crossing(rows, end)) and case != 'current'
+  assert ('부팅 일반 이력' in out) == historical
+  assert out.count('HUD 전체 anon 10.0 → 180.0 (+170.0)') == int(historical or case == 'current')
+  full = case not in ('missing', 'stale', 'partial', 'delayed', 'late')
+  assert out.count('300.7 MiB') == out.count('패널 전송 · 차량') == int(full)
+  assert bool(info['crossing']) == (case in ('again', 'current'))
+  assert info['tail'] == int(case not in ('unknown', 'gap', 'again', 'current'))
+  if case == 'again':
+    assert info['crossing'][:2] == (46.769, 51.769) and info['shortfall_mib'] == 120

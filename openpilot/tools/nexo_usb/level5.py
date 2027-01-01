@@ -6916,7 +6916,7 @@ def bulk_target(net, ids, *, claimed=False):
                 'Changed NCM data driver')
       elif cls == 255:
         require(number(peer / 'bInterfaceSubClass') == 0x42 and number(peer / 'bInterfaceProtocol') == 1
-                and number(peer / 'bNumEndpoints') == 2, 'Changed ADB interface')
+                and number(peer / 'bAlternateSetting') == 0 and number(peer / 'bNumEndpoints') == 2, 'Changed ADB interface')
       # IN and OUT may share a number, but never the full endpoint address.
       active = []
       for ep in peer.glob('ep_*'):

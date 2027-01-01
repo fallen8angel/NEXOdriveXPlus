@@ -166,7 +166,7 @@ def test_agnos_companion_endpoint_attributes(agnos_host, claimed, slot, ep, attr
 @pytest.mark.parametrize('slot,field,value', [(0, 'bInterfaceProtocol', '01'), (0, 'bAlternateSetting', ' 1'), (0, 'bNumEndpoints', '00'),
                                               (1, 'bInterfaceSubClass', '01'), (1, 'bInterfaceProtocol', '00'),
                                               (1, 'bAlternateSetting', ' 0'), (1, 'bNumEndpoints', '00'),
-                                              (2, 'bNumEndpoints', '01'), (3, 'bNumEndpoints', '00')])
+                                              (2, 'bAlternateSetting', ' 1'), (2, 'bNumEndpoints', '01'), (3, 'bNumEndpoints', '00')])
 def test_agnos_requires_active_descriptors_with_visible_endpoints(agnos_host, claimed, slot, field, value):
   net, ai = agnos_host
   ids = (0x04d8, 0x1234)
