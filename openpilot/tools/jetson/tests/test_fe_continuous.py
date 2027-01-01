@@ -1776,6 +1776,7 @@ def test_camera_conversion_deadline_frame_498(small_spec, monkeypatch, camera, d
   if delay > 0:
     assert result['cast_peak_ns'] == delay and result['cast_peak_camera'] == (1 if camera == 'img' else 2)
     assert result['cast_peak_bytes'] == converted - prior
+    assert result['cast_peak_thread_ns'] == (16384 if last else 32768) * 5
   assert result['request_thread_ns'] == converted * 5 and 'hash_thread_ns' not in result
   assert result[camera + '_cast_offset_ns'] == delay + (2_000_000 if last else 0)
   assert camera + '_queue_offset_ns' not in result and 'hash_start_offset_ns' not in result

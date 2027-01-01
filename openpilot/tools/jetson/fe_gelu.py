@@ -478,8 +478,10 @@ def recurrent_buffers(spec, *, original, image_cast=None, borrow_images=False):
       feeds[name] = self.views[0]
 
     def reset(self):
-      super().reset()
-      self.storage[5].fill(0)
+      # Clear the five reversed rows and their mirror in one contiguous
+      # pass. All-zero bytes are positive FP16 zero, including the tail.
+      self.storage.view(np.uint8).fill(0)
+      self.head = 0
       self.feeds[self.name] = self.views[0]
 
     def push(self, value):
@@ -1166,7 +1168,7 @@ _REQUEST_TIMES = ('send_start_offset_ns', 'client_start_offset_ns', 'send_offset
 TIMING_FAILURE_KEYS = ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
                        'copy_begin_offset_ns', 'copy_end_offset_ns', 'copy_thread_ns', 'compare_thread_ns', 'terminal_offset_ns',
                        *_REQUEST_TIMES, 'request_thread_ns', 'hash_thread_ns', 'send_copy_offset_ns', 'img_cast_offset_ns', 'big_img_cast_offset_ns',
-                       'cast_peak_ns', 'cast_peak_camera', 'cast_peak_bytes', 'hash_peak_ns', 'hash_peak_camera', 'hash_peak_bytes',
+                       'cast_peak_ns', 'cast_peak_thread_ns', 'cast_peak_camera', 'cast_peak_bytes', 'hash_peak_ns', 'hash_peak_camera', 'hash_peak_bytes',
                        'hash_start_offset_ns', 'big_img_hash_offset_ns', 'img_hash_offset_ns', 'camera_hashed_bytes', 'hash_offset_ns',
                        'reset_offset_ns', 'reset_progress_offset_ns', 'reset_submitted',
                        'launch_offset_ns', 'engine_done_offset_ns', 'readback_start_offset_ns',
@@ -1434,11 +1436,11 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     hash_start = launched = hashed = finished = last_io = None
     request_times = {}
     last_request = dispatched
-    copy_cpu = None
+    copy_cpu = cast_cpu = None
     partials = 0
 
     def checkpoint(key, processed=None):
-      nonlocal last_request, partials, copy_interval, cast_peak, copy_cpu
+      nonlocal last_request, partials, copy_interval, cast_peak, copy_cpu, cast_cpu
       stamp = tick()
       keys = _REQUEST_TIMES
       index = len(request_times)
@@ -1460,10 +1462,14 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
             copy_cpu = thread_time_ns()
           elif stamp >= last_request:
             copy_interval = last_request - slot, stamp - slot, thread_time_ns() - copy_cpu
-        elif processed and stamp >= last_request:
+        else:
+          # Pair CPU with the longest elapsed block, not the busiest
+          # block or the full queue. Each camera starts at byte zero.
+          cpu = thread_time_ns()
           elapsed = stamp - last_request
-          if cast_peak is None or elapsed > cast_peak[0]:
-            cast_peak = (elapsed, 1 if key == 'img_cast_offset_ns' else 2, processed)
+          if processed and elapsed >= 0 and (cast_peak is None or elapsed > cast_peak[0]):
+            cast_peak = (elapsed, 1 if key == 'img_cast_offset_ns' else 2, processed, cpu - cast_cpu)
+          cast_cpu = cpu
         partials += 1
       elif partials != len(required) or processed is not None:
         raise ValueError('Unexpected FE Jetlink request timing')
@@ -1726,7 +1732,9 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
         result['copy_begin_offset_ns'], result['copy_end_offset_ns'], result['copy_thread_ns'] = copy_interval
       for kind, peak in (('cast', cast_peak), ('hash', hash_peak)):
         if peak is not None:
-          result[kind + '_peak_ns'], result[kind + '_peak_camera'], result[kind + '_peak_bytes'] = peak
+          result[kind + '_peak_ns'], result[kind + '_peak_camera'], result[kind + '_peak_bytes'] = peak[:3]
+      if cast_peak is not None:
+        result['cast_peak_thread_ns'] = cast_peak[3]
   if link is not None:
     result.update(jetlink_frames=link.completed, jetlink_resets=link.resets)
   if 'io_readbacks' not in result:

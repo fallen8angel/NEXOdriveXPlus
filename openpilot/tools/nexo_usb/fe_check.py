@@ -578,7 +578,7 @@ def service_pairs(pair, *, show_final=False):
           and all(f'{role}_{key}_kb' not in pair[0] for key in ('anon', 'total_rss'))):
         result[f'{label} {field}'] = None, values[1]
         break
-  for name in ('AnonPages', 'Shmem', 'SUnreclaim', 'CmaFree', 'NvMapMemUsed'):
+  for name in ('AnonPages', 'Shmem', 'SUnreclaim', 'CmaFree', 'NvMapMemUsed', 'MemFree', 'Active(file)', 'Inactive(file)', 'SReclaimable'):
     values = tuple(r.get(name.lower() + '_kb') for r in pair)
     if all(type(v) is int and 0 <= v <= 16 << 20 for v in values):
       result['시스템 ' + name] = values
@@ -670,8 +670,12 @@ def boot_peak(peak, pair, side, end):
   if center and detail:
     left, right = center[:2]
     start, stop = detail[:2]
-    if (side == 'before' and right-5 <= start < stop <= left) or (side == 'after' and right <= start < stop <= right+5):
-      return detail
+    # A shared endpoint comes from one passive sample. Do not combine
+    # conflicting RAM or process charges at the same monotonic instant.
+    if side == 'before' and right-5 <= start < stop <= left:
+      return detail if stop < left or peak[1] == pair[0] else None
+    if side == 'after' and right <= start < stop <= right+5:
+      return detail if start > right or peak[0] == pair[1] else None
   return None
 
 

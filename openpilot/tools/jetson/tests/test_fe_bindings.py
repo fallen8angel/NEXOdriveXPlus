@@ -71,6 +71,8 @@ def fe_engine():
   *(f'{kind}_staged_{op}_{step}' for kind in ('transient', 'timeout') for op in ('reset', 'readback')
     for step in ('replay', 'control', 'repeat')),
   *(f'{kind}_staged_readback_{step}' for kind in ('transient', 'timeout') for step in ('raw', 'graph', 'first', 'sample', 'final')),
+  *(f'{kind}_synced_readback_{step}' for kind in ('transient', 'timeout')
+    for step in ('raw', 'graph', 'first', 'sample', 'final', 'replay', 'control', 'repeat')),
   *(f'{kind}_partial{sent}_readback_{step}' for kind in ('transient', 'timeout') for sent in (1, 6, 7)
     for step in ('raw', 'graph', 'first', 'sample', 'final', 'replay', 'control', 'repeat')),
   *(f'{kind}_partial{sent}_reset_{step}' for kind in ('transient', 'timeout') for sent in (1, 6)
@@ -121,7 +123,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   # Run a plain warmup, optionally a captured graph, then 3+2 benchmarks and a final replay.
   staged = '_staged_' in fault
   partial = {'partial1': 1, 'partial6': 6, 'partial7': 7}.get(fault.partition('_')[2].partition('_')[0], 0)
-  action = fault.replace('_staged_', '_').replace(f'_partial{partial}_', '_')
+  synced = '_synced_' in fault
+  action = fault.replace('_staged_', '_').replace('_synced_', '_').replace(f'_partial{partial}_', '_')
   reset_fault = action.partition('_reset_')[2] if action.startswith(('timeout_reset_', 'transient_reset_')) else ''
   readback_fault = action.partition('_readback_')[2] if action.startswith(('timeout_readback_', 'transient_readback_')) else ''
   stop_at = {'raw': 1, 'graph': 2, 'first': 2, 'sample': 6, 'final': 7, 'replay': 8, 'control': 9, 'repeat': 10}.get(reset_fault or readback_fault)
@@ -175,6 +178,21 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
         submitted.append(args[1])
       copy(*args)
     transfers.memcpy_d2h_async = readback
+    if synced:
+      # The wait itself can consume the time budget. A RAM dip after
+      # completion may recover during the full pinned-input comparison.
+      synchronize = transfers.stream_sync
+      def finish(stream):
+        synchronize(stream)
+        if launches == stop_at:
+          calls.append('synced')
+      transfers.stream_sync = finish
+      check_pinned = fe_gelu.verify_pinned_inputs
+      def compare_pinned(*args):
+        check_pinned(*args)
+        if calls[-1] == 'synced':
+          calls.append('compared')
+      monkeypatch.setattr(fe_gelu, 'verify_pinned_inputs', compare_pinned)
     if partial:
       # A failed guard must drain every pending copy, including a full
       # set of seven if the output enqueue crossed the RAM floor.
@@ -408,6 +426,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
         # A dip at the final enqueue recovers as soon as stream_sync drains it.
         if ((fault.startswith('transient_partial') and len(submitted) == partial and (partial != 7 or transfers.pending))
             or (fault.startswith('transient_staged_') and staged_at)
+            or (fault.startswith('transient_synced_') and calls[-1:] == ['synced'])
             or (fault.startswith('transient_reset_') and resets == stop_at and launches < resets)
             or (fault.startswith('transient_readback_') and launches == stop_at and not submitted)
             or (fault == 'transient_graph' and engine.graph_exec is not None and 'graph' not in calls)
@@ -478,6 +497,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
         if partial == 7 and len(submitted) >= partial and len(transfers.pending) == partial:
           calls.append('deadline')
         return deadline - slots + int(len(submitted) >= partial)
+      if synced:
+        return deadline - slots + int('synced' in calls)
       if readback_fault:
         return deadline - slots + int(launches >= stop_at)
       if reset_fault:
@@ -611,7 +632,9 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       assert row['failed_phase'] == 'gpu_synthetic_passed'
       assert ('FE plan changed' if fault.endswith('replaced') else 'MemoryError') in row['error']
   elif readback_fault:
-    assert len(submitted) == partial and not transfers.pending
+    assert len(submitted) == (7 if synced else partial) and not transfers.pending
+    if synced:
+      assert calls[-2:] == ['synced', 'close'] and 'compared' not in calls
     if partial:
       assert calls[-2:] == ['drain', 'close']
       if partial == 7 and fault.startswith('timeout_'):

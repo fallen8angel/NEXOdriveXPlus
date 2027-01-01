@@ -602,6 +602,29 @@ def test_agnos_rechecks_bindings_after_descriptor_scan(monkeypatch, agnos_host, 
   assert calls == [('claim', 3), *ready, ('release', 3), 'close']
 
 
+@pytest.mark.parametrize('claimed', [False, True])
+@pytest.mark.parametrize('field,value', [('bAlternateSetting', ' 0'), ('bNumEndpoints', '00')])
+def test_agnos_data_must_stay_active_through_scan(monkeypatch, agnos_host, claimed, field, value):
+  net, ai = agnos_host
+  data = net.with_name('1-4:1.1')
+  if claimed:
+    usbfs = net.parent.parent / 'usbfs'
+    usbfs.mkdir()
+    (ai / 'driver').symlink_to(usbfs)
+  original = type(net).read_text
+
+  def read_text(path, *args, **kwargs):
+    result = original(path, *args, **kwargs)
+    if path == ai.parent / 'devnum':
+      # The cdc_ncm binding and both endpoint directories can still be visible.
+      files(data, **{field: value})
+    return result
+
+  monkeypatch.setattr(type(net), 'read_text', read_text)
+  with pytest.raises(ValueError, match='NCM'):
+    bench.bulk_target(net, (0x04d8, 0x1234), claimed=claimed)
+
+
 @pytest.mark.parametrize('fault', ['ok', 'unbound', 'ncm', 'index', 'mapping'])
 def test_bulk_rechecks_claim_before_return(monkeypatch, agnos_host, fault):
   net, ai = agnos_host
@@ -718,6 +741,36 @@ def test_bulk_send_cost_and_deadline(monkeypatch, delay):
     assert called == [2]
     assert stream.auth_ns == (15_788_958 if delay == 'tag' else 0)
     assert stream.writev_ns == (127_192_780 if delay == 'write' else 1)
+
+
+@pytest.mark.parametrize('split', [False, True])
+@pytest.mark.parametrize('offset', [-1, 0, 1])
+def test_bulk_read_keeps_original_deadline_across_dispatch_and_fragments(monkeypatch, split, offset):
+  stream = bench.bulk_ffs(1, 2)
+  stream.frame_until = 50_000_000
+  now = [0]
+  key, kind, payload = bytes(32), wire.Msg.INFER_RESP, b'ok'
+  body = bench.usb_tag(key, kind, 498, payload) + payload
+  header = wire.pack_header(kind, 498, len(body))
+  pending = [header, body] if split else [header + body]
+
+  def read(fd, bufs):
+    assert fd == 1
+    part = pending.pop(0)
+    bufs[0][:len(part)] = part
+    now[0] = stream.frame_until + offset
+    return len(part)
+
+  monkeypatch.setattr(bench.os, 'readv', read)
+  monkeypatch.setattr(bench, 'time', SimpleNamespace(perf_counter_ns=lambda: now[0]))
+  monkeypatch.setattr('openpilot.tools.jetson.transport.base.time', SimpleNamespace(monotonic=lambda: now[0]*1e-9))
+  timeout = bench.bulk_remaining(stream.frame_until)
+  # Deschedule after computing the relative timeout but before recv starts.
+  now[0] = 30_000_000 if split else stream.frame_until + offset
+  error = nullcontext() if offset < 0 else pytest.raises(ValueError, match='Bulk deadline')
+  with error:
+    assert bench.usb_receive(stream, key, kind, 498, len(payload), timeout=timeout) == payload
+  assert len(pending) == int(offset >= 0)
 
 
 def test_short_write_fails_closed(monkeypatch):

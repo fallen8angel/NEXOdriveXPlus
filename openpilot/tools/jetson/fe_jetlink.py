@@ -129,6 +129,7 @@ class Replay:
     self._queues = queues
     self._packed_layout = deepcopy(queues._packed_layout)
     self._cameras = queues.img_q, queues.big_img_q
+    self._windows = tuple((q, q.name, q.storage, q.views) for q in self._cameras)
     self._pending_resets = set()
     self._steps = 0
     self._feedback = None
@@ -196,6 +197,12 @@ class Replay:
     for name, (ring, buf, capacity) in self._rings.items():
       if (getattr(queues, name, None) is not ring or ring.buf is not buf
           or type(ring.n) is not int or ring.n != capacity or type(ring.head) is not int or ring.head != self._steps % capacity):
+        raise LinkError('Changed FE Jetlink queue history')
+    # The mirrored sixth row is outside ring.buf. A replacement can
+    # otherwise survive a reset and only surface at the next wrap.
+    for ring, name, storage, views in self._windows:
+      if (ring.storage is not storage or ring.views is not views or ring.name != name
+          or ring.feeds is not self.inputs or self.inputs.get(name) is not views[ring.head]):
         raise LinkError('Changed FE Jetlink queue history')
     # The most recent feature row will only enter a later stride-4
     # gather. A desire maximum may never expose the individual row.

@@ -1674,7 +1674,7 @@ def read_performance_history(path=Path('/dev/shm/nexo-jetson/performance-history
               'hud_anon_kb', 'boot_anon_kb', 'xorg_anon_kb', 'link_anon_kb',
               'hud_total_rss_kb', 'boot_total_rss_kb', 'xorg_total_rss_kb', 'link_total_rss_kb')
     role_fields = tuple(f'hud_{role}_{key}' for role in ('renderer', 'encoder') for key in ('pid', 'ticks', 'anon_kb', 'file_kb'))
-    counter_fields = ('cmafree_kb', 'nvmapmemused_kb', *role_fields)
+    counter_fields = ('cmafree_kb', 'nvmapmemused_kb', 'memfree_kb', 'active(file)_kb', 'inactive(file)_kb', 'sreclaimable_kb', *role_fields)
     def counter_values(row):
       return {k: row[k] for k in counter_fields if type(row.get(k)) is int and 0 <= row[k] <= 16 << 20}
     rows = value.get('samples', [])

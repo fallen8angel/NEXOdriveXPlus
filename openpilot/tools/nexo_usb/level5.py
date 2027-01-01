@@ -6975,6 +6975,10 @@ def bulk_target(net, ids, *, claimed=False):
   require(target.is_dir() and samestat(identity, target.lstat())
           and net.resolve(strict=True) == ncm and bound(ncm / 'driver', ncm_driver)
           and (data_driver is None or bound(data_driver, ncm_driver)) and ai_binding(), 'USB binding changed during scan')
+  if data_driver is not None:
+    # cdc_ncm can stay bound while the data interface switches to its idle alternate.
+    require(number(data_driver.parent / 'bAlternateSetting') == 1 and number(data_driver.parent / 'bNumEndpoints') == 2,
+            'NCM data interface changed during scan')
   return (bus, address, config, interface, in_addr, out_addr, *companions)
 
 
@@ -7130,6 +7134,9 @@ def bulk_ffs(reader, writer):
       return self.read_chunk
 
     def _read_into(self, dest, timeout):
+      # A delayed recv can start its relative timeout after the frame budget has expired.
+      if self.frame_until is not None:
+        bulk_remaining(self.frame_until)
       n = os.readv(reader, [dest])
       require(n > 0, 'Bulk disconnected')
       return n

@@ -563,3 +563,36 @@ def test_replaced_transport_view_cannot_overwrite_source(vendor):
   with pytest.raises(module.LinkError, match='input layout'):
     link.exchange(image, np.zeros(spec.packed_nelem, np.float32), True, lambda _: pytest.fail('engine called'))
   assert not image.any() and not link.client.seq and link.client.dead
+
+
+@pytest.mark.parametrize('camera', ['img', 'big_img'])
+@pytest.mark.parametrize('fault', ['storage', 'windows', 'current', 'feeds'])
+def test_reset_must_not_hide_replaced_camera_window(vendor, camera, fault):
+  module, spec = vendor
+  link = module.Replay(spec)
+  ring = next(q for q in link._cameras if q.name == camera)
+  # The initial windows are all zero. Reset would quietly reselect the
+  # expected destination or retain a detached mirror with identical values.
+  if fault == 'storage':
+    ring.storage = ring.storage.copy()
+  elif fault == 'windows':
+    ring.views = tuple(v.view() for v in ring.views)
+  elif fault == 'current':
+    link.inputs[camera] = link.inputs[camera].view()
+  else:
+    ring.feeds = link.inputs.copy()
+  with pytest.raises(module.LinkError, match='queue history'):
+    link.exchange(np.zeros(spec.warped_shape, np.uint8), np.zeros(spec.packed_nelem, np.float32), True,
+                  lambda _: dict(outputs=np.zeros((1, 2576), np.float16)))
+  assert link.client.dead and not link.client.seq and not link.completed
+
+
+def test_reset_clears_both_camera_histories_and_wrap_mirrors(vendor):
+  module, spec = vendor
+  link = module.Replay(spec)
+  for ring in link._cameras:
+    ring.storage.view(np.uint16).fill(0x8000)
+    ring.storage[5].view(np.uint16).fill(0x7e01)
+    type(ring).reset(ring)
+    assert not ring.storage.view(np.uint16).any()
+    assert ring.head == 0 and link.inputs[ring.name] is ring.views[0]

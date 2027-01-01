@@ -300,3 +300,52 @@ def test_passive_window_checks_unrounded_monotonic_time(monkeypatch, delta, acce
   history._observe_boot(pair, current, window)
   peaks = history.boot_peaks(window, [row(31.5, 6800), row(32., 6600)])
   assert ('after' in peaks) == accepted
+
+
+@pytest.mark.parametrize('side', ['before', 'after'])
+@pytest.mark.parametrize('fault', ['ok', 'ram', 'pid', 'anon'])
+def test_peak_sharing_an_endpoint_must_use_the_same_observation(side, fault):
+  # The collector stores the very same sample in the pair and its window.
+  pair = [dict(row(t, ram), hud_renderer_pid=19, hud_anon_kb=1200)
+          for t, ram in ((33.5, 6700), (34., 6600))]
+  shared = dict(pair[int(side == 'after')])
+  if fault != 'ok':
+    shared[dict(ram='memavailable_kb', pid='hud_renderer_pid', anon='hud_anon_kb')[fault]] += 1
+  peak = [row(33., 6820), shared] if side == 'before' else [shared, row(34.5, 6540)]
+  assert bool(check.boot_peak(peak, pair, side, 40.)) == (fault == 'ok')
+  assert check.boot_detail(pair, 40.)[:2] == (33.5, 34.)
+
+
+@pytest.mark.parametrize('invalid', [False, True])
+def test_file_cache_pressure_is_separate_from_available_ram(monkeypatch, tmp_path, invalid):
+  # The sub-second timing and all charges are synthetic. No added procfs poll.
+  reads = []
+  def memory(fields):
+    reads.append(fields)
+    i = len(reads) - 1
+    fields_kb = {'MemAvailable': (6800 - 260*i)*1024, 'AnonPages': 420*1024,
+                 'MemFree': (6380 - 180*i)*1024, 'Active(file)': (110 - 20*i)*1024,
+                 'Inactive(file)': (242 - 60*i)*1024, 'SReclaimable': 52*1024}
+    if i and invalid:
+      fields_kb['Active(file)'] = -1
+    return {key+'_bytes': fields_kb[key]*1024 for key in fields if key in fields_kb}
+
+  monkeypatch.setattr(history, 'boot_processes', dict)
+  monkeypatch.setattr(history, 'service_counters', dict)
+  monkeypatch.setattr(nexo_n16_diagnostics, 'meminfo_bytes', memory)
+  # A stable time during each read, including all optional counters.
+  pair = []
+  for t in (31.5, 32.):
+    monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic=lambda t=t: t))
+    pair.append(history.boot_point())
+  path = tmp_path/'history'
+  path.write_text(json.dumps(dict(read_only=True, schema_version=1, updated=manage.time.monotonic(),
+                                  samples=[row(35., 6540.)], boot_pair=pair)))
+  info = check.history_summary(manage.read_performance_history(path), .1)
+  assert len(reads) == 2 and info['tail'] == info['above'] == 0
+  start, end, high, low, metrics = info['boot_detail']
+  assert (start, end, high, low) == (31.5, 32., 6800*1024, 6540*1024)
+  assert metrics['시스템 MemFree'] == (6380*1024, 6200*1024)
+  assert metrics['시스템 Inactive(file)'] == (242*1024, 182*1024)
+  assert metrics['시스템 SReclaimable'] == (52*1024, 52*1024)
+  assert metrics.get('시스템 Active(file)') == (None if invalid else (110*1024, 90*1024))

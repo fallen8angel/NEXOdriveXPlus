@@ -1158,3 +1158,71 @@ def test_neutral_tile_batches_are_bounded(width, bad):
   else:
     assert len(scaler.convert(source, width * 4 * 1920)) == width * 1920 * 3 // 2
   assert calls == [64] * 30
+
+
+def warning_fixture():
+  """Regenerate hud_warnings.bin with the FE font, Pillow 13.0.0, little endian."""
+  import struct
+  import sys
+  import zlib
+  assert not encoder._compact_warnings and sys.byteorder == 'little'
+  parts = []
+  for width in (462, 464):
+    for offline in (False, True):
+      tile = encoder._WarningTiles(encoder._waiting_rows(width, 1920, True, False, offline))
+      parts.append(zlib.compress(tile.offsets.tobytes(), 9) + tile.pixels)
+  return struct.pack('<4I', *map(len, parts)) + b''.join(parts)
+
+
+@pytest.mark.parametrize('width', [462, 464])
+@pytest.mark.parametrize('offline', [False, True])
+@pytest.mark.parametrize('mirror', [False, True])
+def test_native_warning_matches_every_original_pixel_without_live_font(monkeypatch, width, offline, mirror):
+  import sys
+  if sys.byteorder != 'little':
+    pytest.skip('FE tile cache is for little-endian hosts only')
+  monkeypatch.setenv('NEXO_PANEL_OWNER', '1')
+  monkeypatch.setattr(encoder, '_compact_warnings', False)
+  original = encoder.waiting_frame(width, 1920, True, mirror, offline)
+  encoder._waiting_rows.cache_clear()
+  encoder.waiting_frame.cache_clear()
+  monkeypatch.setattr(encoder, '_compact_warnings', True)
+  monkeypatch.setattr(ImageFont, 'truetype', lambda *a, **kw: pytest.fail('live warning font load'))
+  actual = encoder.waiting_frame(width, 1920, True, mirror, offline)
+  assert actual == original
+  assert isinstance(encoder._neutral_rows(width, 1920, offline), encoder._WarningTiles)
+
+
+@pytest.mark.parametrize('failure', ['missing', 'short', 'corrupt', 'extra', 'wrong_font', 'no_owner'])
+def test_static_warning_rejects_mismatched_pixels_and_keeps_live_fallback(tmp_path, monkeypatch, failure):
+  monkeypatch.setattr(encoder, '_compact_warnings', False)
+  original = encoder.waiting_frame(462, 1920, True, False, True)
+  encoder._waiting_rows.cache_clear()
+  encoder.waiting_frame.cache_clear()
+  monkeypatch.setattr(encoder, '_compact_warnings', True)
+  monkeypatch.setenv('NEXO_PANEL_OWNER', '1')
+  data = encoder._WARNING_FILE.read_bytes()
+  path = tmp_path/'warnings'
+  if failure == 'short':
+    data = data[:-1]
+  if failure == 'corrupt':
+    data = data[:500] + bytes([data[500] ^ 1]) + data[501:]
+  if failure == 'extra':
+    data += b'x'
+  if failure == 'no_owner':
+    monkeypatch.delenv('NEXO_PANEL_OWNER')
+  if failure != 'missing':
+    path.write_bytes(data)
+  monkeypatch.setattr(encoder, '_WARNING_FILE', path)
+  archive = encoder._warning_archive
+  archive.cache_clear()
+  if failure == 'wrong_font':
+    font = tmp_path/'font'
+    with font.open('wb') as file:
+      file.truncate(11409572)
+    monkeypatch.setattr(encoder, '_warning_archive', lambda _: archive(font))
+  monkeypatch.setattr(encoder._WarningTiles, 'from_archive', lambda *a: pytest.fail('unverified warning'))
+  try:
+    assert encoder.waiting_frame(462, 1920, True, False, True) == original
+  finally:
+    archive.cache_clear()

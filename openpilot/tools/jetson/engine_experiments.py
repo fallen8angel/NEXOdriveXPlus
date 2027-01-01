@@ -872,8 +872,9 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         # verify_device_inputs drains earlier submissions on an interrupted audit.
         def check(key, submitted=None):
           # Each input enqueue is followed by the next ready check. Sample
-          # the output enqueue too, before stream_sync can hide a brief dip.
-          if (key in ('engine_done_offset_ns', 'readback_start_offset_ns', 'readback_ready_offset_ns')
+          # the output enqueue and the return from stream_sync separately.
+          # The wait can exhaust the budget before the pinned-input audit.
+          if (key in ('engine_done_offset_ns', 'readback_start_offset_ns', 'readback_ready_offset_ns', 'readback_sync_offset_ns')
               or (key == 'readback_submit_offset_ns' and submitted == 7)):
             check_synthetic_room(step)
         return check

@@ -24,7 +24,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
 # The detached archive loads the continuous driver under the same pinned package as fe_study.
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink',
          *('nexo_usb/fe_continuous.py' if name == 'fe_continuous' else f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'c99fd9893451ae99668dc8dee602dacf73a5de9b99b18ade0cdc3d620ee38330'
+PAYLOAD_SHA = '4a25cd5e62c7dac906ef8098ca25ac26efb606e6facb963c49b39c887f08f97c'
 
 
 class Stop(RuntimeError):
@@ -710,7 +710,8 @@ def validate_paced(reply, *, paced=True):
                                      'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
                                      'img_gather_offset_ns', 'big_img_gather_offset_ns', 'queue_end_offset_ns',
                                      'hash_start_offset_ns', 'big_img_hash_offset_ns', 'img_hash_offset_ns', 'camera_hashed_bytes',
-                                     'cast_peak_ns', 'cast_peak_camera', 'cast_peak_bytes', 'hash_peak_ns', 'hash_peak_camera', 'hash_peak_bytes',
+                                     'cast_peak_ns', 'cast_peak_thread_ns', 'cast_peak_camera', 'cast_peak_bytes',
+                                     'hash_peak_ns', 'hash_peak_camera', 'hash_peak_bytes',
                                      'hash_offset_ns', 'reset_offset_ns', 'reset_progress_offset_ns', 'reset_submitted', 'launch_offset_ns',
                                      'engine_done_offset_ns', 'readback_start_offset_ns', 'readback_ready_offset_ns',
                                      'readback_submit_offset_ns', 'readback_submitted', 'readback_sync_offset_ns',
@@ -969,6 +970,9 @@ def summarize(reply, run, *, paced=False, wait_memory=False):
                 and type(end) is int and 0 < end <= size):
               name = 'img' if camera == 1 else 'big_img'
               print(f'최장 {stage} 구간 · {name} · {end}바이트 지점 · {duration / 1e6:.6f}ms')
+              cpu = metrics.get('cast_peak_thread_ns')
+              if prefix == 'cast' and type(cpu) is int and 0 <= cpu < 1 << 63:
+                print('최장 변환 구간 현재 스레드 CPU 사용 시간', f'{cpu / 1e6:.6f}ms')
           hashed = metrics.get('camera_hashed_bytes')
           if type(hashed) is int and 0 < hashed <= 2 * 12 * 128 * 256 * 2:
             print('두 카메라 지문 계산에 반영한 바이트', hashed)

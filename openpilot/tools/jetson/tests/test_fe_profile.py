@@ -333,7 +333,7 @@ def test_gpu_slots_and_individual_gaps_separate_from_panel_status(gap, remaining
   ('jetlink_frames', None), ('jetlink_frames', 8512), ('jetlink_frames', 8513.), ('jetlink_frames', 9001),
   ('jetlink_resets', None), ('jetlink_resets', 60), ('jetlink_resets', 61.),
   ('img_cast_offset_ns', 1), ('big_img_cast_offset_ns', 1),
-  ('cast_peak_ns', 0), ('cast_peak_bytes', 32768), ('cast_peak_camera', 1),
+  ('cast_peak_ns', 0), ('cast_peak_thread_ns', 0), ('cast_peak_bytes', 32768), ('cast_peak_camera', 1),
   ('hash_peak_ns', 0), ('hash_peak_bytes', 262144), ('hash_peak_camera', 2),
   ('copy_begin_offset_ns', 0), ('copy_end_offset_ns', 1),
   ('send_start_offset_ns', 1), ('client_start_offset_ns', 1), ('send_copy_offset_ns', 1), ('send_offset_ns', 1),
@@ -420,7 +420,7 @@ def test_failure_offsets_survive_worker_summary_and_block_a_stale_pass(capsys, b
 
 @pytest.mark.parametrize('bad', [None, True, 0, -1, 3, 4.0])
 def test_terminal_separates_cast_delay_from_camera_hash(capsys, bad):
-  reply = paced_reply(late=1, timing_failure_frame=62, cast_peak_ns=44_660_425, cast_peak_camera=2, cast_peak_bytes=196608,
+  reply = paced_reply(late=1, timing_failure_frame=62, cast_peak_ns=44_660_425, cast_peak_thread_ns=25_000, cast_peak_camera=2, cast_peak_bytes=196608,
                       hash_peak_ns=2_958_835, hash_peak_camera=1, hash_peak_bytes=786432)
   if bad is not None:
     reply['paced']['cast_peak_camera'] = bad
@@ -429,6 +429,7 @@ def test_terminal_separates_cast_delay_from_camera_hash(capsys, bad):
     fe_bench.summarize(json.loads(json.dumps(reply)), True, paced=True)
   text = capsys.readouterr().out
   assert ('최장 변환 구간 · big_img · 196608바이트 지점 · 44.660425ms' in text) == (bad is None)
+  assert ('최장 변환 구간 현재 스레드 CPU 사용 시간 0.025000ms' in text) == (bad is None)
   assert ('최장 지문 구간 · img · 786432바이트 지점 · 2.958835ms' in text) == (bad is None)
   assert '9,001회 통과' not in text
 

@@ -32,7 +32,9 @@ def boot_point(*, charges=None):
   stamp = time.monotonic()
   if not 0 <= stamp <= 90:
     return None
-  optional = ('Shmem', 'SUnreclaim', 'CmaFree', 'NvMapMemUsed')
+  # Preserve the file LRUs and reclaimable slab from this same read.
+  # They can move independently of AnonPages and are never reserve credit.
+  optional = ('Shmem', 'SUnreclaim', 'CmaFree', 'NvMapMemUsed', 'MemFree', 'Active(file)', 'Inactive(file)', 'SReclaimable')
   values = meminfo_bytes(fields=('MemAvailable', 'AnonPages', *optional))
   memory = {}
   for key in ('MemAvailable', 'AnonPages'):
