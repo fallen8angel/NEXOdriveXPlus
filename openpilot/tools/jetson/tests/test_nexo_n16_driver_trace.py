@@ -1,4 +1,5 @@
 """Synthetic replay. No CUDA initialization, SSH or device configuration."""
+import gc
 from pathlib import Path
 from types import SimpleNamespace
 import pytest
@@ -10,8 +11,18 @@ from openpilot.tools.jetson.tests.test_nexo_n16_tactic_trace import make_vendor,
 from openpilot.tools.jetson.tests.test_nexo_n16_lean_builder import OPT3
 
 
-def test_window_attribution_and_cuda_sampling(monkeypatch):
+@pytest.fixture
+def driver_counts():
   shared = trace.counters(True)
+  yield shared
+  # The local monitor and allocator classes capture the synchronized array.
+  # Collect their cycles while this fixture still owns its lock, outside
+  # registration of the next spawn semaphore in the resource tracker.
+  gc.collect()
+
+
+def test_window_attribution_and_cuda_sampling(monkeypatch, driver_counts):
+  shared = driver_counts
   vendor = make_vendor()
   clock = [1_000_000_000]
   monkeypatch.setattr(driver.time, 'monotonic_ns', lambda: clock[0])
@@ -41,8 +52,8 @@ def test_window_attribution_and_cuda_sampling(monkeypatch):
   assert not trace.driver_enabled(trace.counters())
 
 
-def test_unsupported_query_keeps_pointer_and_marks_missing():
-  shared = trace.counters(True)
+def test_unsupported_query_keeps_pointer_and_marks_missing(driver_counts):
+  shared = driver_counts
   a = trace.instrument(make_vendor(), shared, SimpleNamespace(malloc=lambda _: 256, free=lambda _: None))
   assert a.allocate(10, 256, 0) == 256 and a.deallocate(256)
   counts = trace.read_counts(shared)
