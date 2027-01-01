@@ -386,8 +386,14 @@ def _convert_image(value, dest, *, camera=None, checkpoint=None):
     partial = camera + '_cast_offset_ns'
     if checkpoint(partial, 0):
       block = _SHORT_CAST_INDICES
+  # The paired LUT is an immutable ndarray. Bind its method once per
+  # camera, keeping every block boundary and the unpaired fallback.
+  paired_take = table.take if table is not _U8_TO_F16_BITS else None
   for start in range(0, src.size, block):
-    np.take(table, src[start:start+block], out=bits[start:start+block], mode='wrap')
+    if paired_take is None:
+      np.take(table, src[start:start+block], out=bits[start:start+block], mode='wrap')
+    else:
+      paired_take(src[start:start+block], out=bits[start:start+block], mode='wrap')
     if checkpoint is not None:
       checkpoint(partial, min(start + block, src.size) * src.itemsize)
   return dest
@@ -1241,6 +1247,7 @@ PACED_FRAMES = 9001
 PERIOD_NS = 50_000_000
 _REQUEST_PARTIAL = {'send_copy_offset_ns': 'send_offset_ns',
                     'img_cast_offset_ns': 'img_queue_offset_ns', 'big_img_cast_offset_ns': 'big_img_queue_offset_ns'}
+_PREPARE_TIMES = ('stimulus_offset_ns', 'history_read_offset_ns', 'stimulus_hash_offset_ns')
 _REQUEST_TIMES = ('send_start_offset_ns', 'client_start_offset_ns', 'send_offset_ns', 'request_header_offset_ns',
                   'input_first_plane_offset_ns', 'input_image_checked_offset_ns', 'input_checked_offset_ns',
                   'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
@@ -1249,7 +1256,7 @@ _REPLY_TIMES = ('reply_copy_offset_ns', 'reply_copied_offset_ns', 'reply_decode_
 TIMING_FAILURE_KEYS = ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
                        'copy_begin_offset_ns', 'copy_image_offset_ns', 'copy_second_offset_ns', 'copy_state_offset_ns', 'copy_end_offset_ns',
                        'copy_thread_ns', 'compare_thread_ns', 'terminal_offset_ns',
-                       *_REQUEST_TIMES, *_REPLY_TIMES, 'request_thread_ns', 'hash_thread_ns',
+                       *_PREPARE_TIMES, *_REQUEST_TIMES, *_REPLY_TIMES, 'request_thread_ns', 'hash_thread_ns',
                        'send_copy_offset_ns', 'img_cast_offset_ns', 'big_img_cast_offset_ns',
                        'cast_peak_ns', 'cast_peak_thread_ns', 'cast_peak_camera', 'cast_peak_bytes',
                        'hash_peak_ns', 'hash_peak_thread_ns', 'hash_peak_camera', 'hash_peak_bytes',
@@ -1413,7 +1420,7 @@ def _readback_steps(inputs):
   return tuple(steps)
 
 
-def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetlink, image_cast=None):
+def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetlink, image_cast=None, independent=False):
   """Share the slot clock, engine checks and output comparison across independent history protocols."""
   import numpy as np
 
@@ -1426,6 +1433,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
   digest = hashlib.sha256()
   result = dict(physical_hud_verified=False, vehicle_fallback_verified=False, late=0, max_slot_ns=0, max_work_ns=0, max_gap_ns=0)
   previous = wait_offset = copy_interval = cast_peak = hash_peak = None
+  prepared = {}
   copy_marks = {}
   reply_stamps = []
   wait_until = _slot_waiter(clock, sleep)
@@ -1476,11 +1484,25 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     boundaries = {'send_offset_ns': (0, body, body + plane_bytes, body + spec.warped_nbytes, P.HEADER_SIZE + spec.infer_req_nbytes),
                   'img_queue_offset_ns': casts, 'big_img_queue_offset_ns': casts}
 
+  def prepare(key):
+    # No slot wait has happened yet. Charge everything since the preceding
+    # comparison, even when a file read straddles the next scheduled start.
+    i = len(prepared)
+    if i >= len(_PREPARE_TIMES) or key != _PREPARE_TIMES[i]:
+      raise ValueError('Unexpected FE input preparation order')
+    stamp = tick()
+    slot = start + count * PERIOD_NS
+    origin = start if previous is None else previous
+    last = origin if i == 0 else slot + prepared[_PREPARE_TIMES[i - 1]]
+    prepared[key] = stamp - slot
+    if stamp < last or stamp - origin >= PERIOD_NS:
+      result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=max(0, min(stamp, slot) - origin))
+      raise Finished
+
   def step(feeds, wanted, data, *, stimulus=None):
     nonlocal previous, count, requests, resets, wait_offset, copy_interval, cast_peak, hash_peak
-    wait_offset = copy_interval = cast_peak = hash_peak = None
-    copy_marks.clear()
-    reply_stamps.clear()
+    if independent and len(prepared) != len(_PREPARE_TIMES):
+      raise ValueError('Missing FE input preparation checkpoint')
     # One bounded status read per second in the worker, counted against the
     # same budget as queue preparation. The safety supervisor never waits for it.
     observed = None
@@ -1497,6 +1519,8 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     # Only account for a partial frame once dispatch has succeeded.
     # A backward sample can otherwise disappear inside the next sleep.
     earliest = start if previous is None else previous
+    if independent:
+      earliest = slot + prepared[_PREPARE_TIMES[-1]]
     if now < earliest or (observed is not None and not earliest <= observed <= now):
       result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot)
       raise Finished
@@ -1853,6 +1877,11 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
         result['launch_offset_ns'] = launched - slot
     if count == PACED_FRAMES or result['late'] or result['outputs']['different_values']:
       raise Finished
+    # Preparation can fail before the next step is called. Retire this frame's marks here.
+    prepared.clear()
+    wait_offset = copy_interval = cast_peak = hash_peak = None
+    copy_marks.clear()
+    reply_stamps.clear()
     return actual['outputs']
 
   before = readbacks() if readbacks is not None else 0
@@ -1861,9 +1890,13 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
   # Include first-frame input generation in the same 50 ms budget as subsequent slots.
   start = tick()
   try:
-    drive(step)
+    if independent:
+      drive(step, prepare)
+    else:
+      drive(step)
   except Finished:
     if result['late']:
+      result.update(prepared)
       if wait_offset is not None:
         result['wait_offset_ns'] = wait_offset
       # Export only the failed frame. A later stage can cross the deadline

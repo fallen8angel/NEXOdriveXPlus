@@ -1759,6 +1759,21 @@ def test_counter_cannot_replace_paced_gpu_evidence(small_spec, monkeypatch, faul
     bench.paced_continuous(small_spec, reference, run, plan_sha256='1' * 64, deadline_ns=960 * 10**9)
 
 
+def _observe_camera_lookup(monkeypatch, observe):
+  class Table(np.ndarray):
+    def take(self, indices, **kw):
+      return observe(self.view(np.ndarray), indices, **kw)
+
+  table = fe._paired_image_lut().view(Table)
+  monkeypatch.setattr(fe, '_paired_image_lut', lambda: table)
+
+  def fallback(table, indices, **kw):
+    assert not isinstance(table, Table), 'paired LUT used per-block dispatch'
+    return observe(table, indices, **kw)
+
+  monkeypatch.setattr(np, 'take', fallback)
+
+
 def test_paired_camera_conversion_exhaustive_and_unaligned(monkeypatch):
   pytest.importorskip('jetlink')
   src = np.arange(65536, dtype=np.uint16).view(np.uint8)
@@ -1768,7 +1783,7 @@ def test_paired_camera_conversion_exhaustive_and_unaligned(monkeypatch):
     sizes.append((table.size, indices.size))
     return take(table, indices, **kw)
 
-  monkeypatch.setattr(np, 'take', record)
+  _observe_camera_lookup(monkeypatch, record)
   for sample, offset in ((src, 0), (src[1:-1], 0), (src[:-1], 0), (src, 1)):
     sizes.clear()
     result = np.empty(sample.size + offset, np.float16)[offset:]
@@ -1808,7 +1823,7 @@ def test_camera_conversion_deadline_frame_498(small_spec, monkeypatch, camera, d
       converted += indices.nbytes
     return out
 
-  monkeypatch.setattr(np, 'take', timed_take)
+  _observe_camera_lookup(monkeypatch, timed_take)
 
   def wait(seconds):
     nonlocal now
@@ -2643,3 +2658,74 @@ def test_original_history_uses_separate_readonly_uint8_windows(small_spec):
 def test_original_windows_never_apply_candidate_cast(small_spec):
   with pytest.raises(ValueError):
     fe.recurrent_buffers(small_spec, original=True, image_cast=object(), borrow_images=True)
+
+
+@pytest.mark.parametrize('frame', [1, 149])
+@pytest.mark.parametrize('stage', ['stimulus', 'history_read', 'stimulus_hash'])
+@pytest.mark.parametrize('fault', ['expired', 'reversed', 'in_time'])
+def test_independent_prepare_boundary(tmp_path, small_spec, monkeypatch, stage, fault, frame):
+  """A late image or reference must not be concealed by a later clock sample."""
+  from openpilot.tools.jetson import engine_experiments
+  monkeypatch.setattr(fe, 'PACED_FRAMES', frame)
+  saved = bench._capture(small_spec, frame, _zero)
+  generate, read, original = bench._stimuli, bench._FileRows.__getitem__, bench._stimulus_hash
+  now, calls, seen = 1, 0, []
+  keys = ['stimulus', 'history_read', 'stimulus_hash']
+
+  def mark(key):
+    nonlocal now
+    if calls == frame - 1:
+      seen.append(key)
+      if key == stage:
+        now += dict(expired=fe.PERIOD_NS, reversed=-1, in_time=fe.PERIOD_NS - 2)[fault]
+      elif stage in seen and fault == 'reversed':
+        now += 1
+
+  def stimuli(*args):
+    for item in generate(*args):
+      mark('stimulus')
+      yield item
+
+  def row(self, index):
+    item = read(self, index)
+    mark('history_read')
+    return item
+
+  def fingerprint(*args):
+    result = original(*args)
+    mark('stimulus_hash')
+    return result
+
+  def wait(seconds):
+    nonlocal now
+    now += round(seconds * 1e9)
+
+  def run(feeds, *, expected, before_launch):
+    nonlocal calls, now
+    simulate_reset(before_launch, feeds)
+    before_launch()
+    simulate_readback(before_launch.readback_checkpoint, feeds)
+    calls += 1
+    now += 1
+    return _zero(feeds)
+
+  run.targeted_reset = True
+  run.io_readbacks = lambda: calls
+  monkeypatch.setattr(bench, '_stimuli', stimuli)
+  monkeypatch.setattr(bench._FileRows, '__getitem__', row)
+  monkeypatch.setattr(bench, '_stimulus_hash', fingerprint)
+  monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  with (tmp_path/'rows').open('w+b') as stream:
+    stream.writelines(saved.rows)
+    rows = bench._FileRows(SimpleNamespace(stream=stream, check_room=lambda: None))
+    ref = saved._replace(rows=rows)
+    r = bench.paced_continuous(small_spec, ref, run, plan_sha256='e'*64, deadline_ns=960 * 10**9, sleep=wait)
+  if fault == 'in_time':
+    assert calls == frame and seen == keys and r['continuous_checks_passed']
+    assert r['max_work_ns'] == fe.PERIOD_NS - 1
+  else:
+    assert calls == r['io_readbacks'] == r['jetlink_frames'] == frame - 1
+    assert seen == keys[:keys.index(stage)+1]
+    assert r['late'] == 1 and r['timing_failure_frame'] == frame and not r['continuous_checks_passed']
+    assert stage + '_offset_ns' in r and 'dispatch_offset_ns' not in r
+    assert not any(k in r for k in ('copy_begin_offset_ns', 'cast_peak_ns', 'hash_peak_ns', 'wait_offset_ns'))

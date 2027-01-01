@@ -989,8 +989,9 @@ def test_unusable_bulk_session_never_retries(monkeypatch, fault):
 
 @pytest.mark.parametrize('fault', ['slot', 'first', 'duplicate', 'digest', 'mode', 'mixed', 'peak', 'stage', 'dispatch',
                                    'partial', 'wake', 'verify', 'overlap', 'auth', 'send_sum',
+                                   'local_service_first', 'local_service_worst', 'local_service_verify_peak', 'local_service_post_write_peak',
                                    'peak_missing', 'peak_verify', 'peak_post_write', 'peak_duplicate', 'peak_frame',
-                                   'first_exact', 'steady_exact', 'early_end', 'late_end', 'last_mismatch', 'service_peak',
+                                   'first_cutoff', 'steady_cutoff', 'first_exact', 'steady_exact', 'early_end', 'late_end', 'last_mismatch', 'service_peak',
                                    'late_last', 'late_last_mismatch', 'late_service_exact', 'late_service_over',
                                    'late_service_missing', 'late_service_spurious', 'service_exceeds_total',
                                    'late_last_high', 'late_last_low', 'late_last_repeat', 'late_last_omitted',
@@ -1021,6 +1022,21 @@ def test_bulk_evidence_cannot_mask_misses(fault):
     bench.verify_bulk(path, data, control, 9000)
     assert path['first_deadline_met'] is (not first) and path['steady_deadlines_met'] is first
     return
+  if fault in ('first_cutoff', 'steady_cutoff'):
+    # The exchange must finish strictly before the same cutoff enforced
+    # by the worker. Only the final nanosecond changes between the cases.
+    first = fault == 'first_cutoff'
+    event_row = data['trace']['first' if first else 'worst']
+    cutoff = bench.OUTAGE_MS * 1_000_000
+    for total in (cutoff - 1, cutoff):
+      event_row.update(total_ns=total, exchange_ns=total-300, read_ns=total-501_000)
+      if first:
+        data.update(first_ms=total*1e-6, first_missed=True)
+      else:
+        data.update(misses=1, skipped=4, steady_elapsed_s=450.21, steady_slot_hz=round(180000/9004, 4))
+        data['worst_ms']['total'] = total*1e-6
+      if total < cutoff:
+        bench.verify_bulk(path, data, control, 9000)
   if fault == 'early_end':
     data['steady_elapsed_s'] = 450.
   if fault == 'late_end':
@@ -1028,6 +1044,17 @@ def test_bulk_evidence_cannot_mask_misses(fault):
   if fault == 'last_mismatch':
     data['trace']['worst']['frame'] = 9000
     data['steady_elapsed_s'] = 450.009999999
+  if fault.startswith('local_service_'):
+    # Keep the exchange and all peak counters consistent. The Jetson
+    # cannot use the client's dispatch or post-receipt validation time.
+    rec = data['trace'][fault.removeprefix('local_service_')]
+    rec['service_ns'] = rec['write_ns'] + rec['read_ns']
+    if rec['frame']:
+      path['service_ms'][2] = rec['service_ns'] * 1e-6
+    bench.verify_bulk(path, data, control, 9000)
+    rec['service_ns'] += 1
+    if rec['frame']:
+      path['service_ms'][2] = rec['service_ns'] * 1e-6
   if fault == 'service_exceeds_total':
     path['service_ms'][2] = 10.000001
   if fault == 'service_peak':
@@ -2156,13 +2183,15 @@ def test_bulk_watchdog_between_slots(monkeypatch, case):
       assert exchange.stage == 'dispatch'
 
 
-@pytest.mark.parametrize('case', ['next_reset', 'first_photo', 'late_reset', 'late_guard', 'invalid_service'])
+@pytest.mark.parametrize('case', ['next_reset', 'first_photo', 'late_reset', 'late_guard', 'invalid_service',
+                                  'masked_service_reset', 'masked_service_first', 'masked_service_steady'])
 def test_bulk_reset_watchdog(monkeypatch, planes, case):
   # The next guard can cross the old reset's deadline while remaining well
   # within its own slot. Exercise both the reset loop and its exit to frame 0.
   now, sent = [0], []
   resets = bench.PANEL_WARMUPS
-  slow = 1 if case == 'next_reset' else resets
+  slow = {'next_reset': 1, 'masked_service_first': resets+1, 'masked_service_steady': resets+2}.get(case, resets)
+  masked = case.startswith('masked_service_')
   images = hashlib.sha256()
   output = np.zeros(2576, np.float16)
 
@@ -2182,8 +2211,16 @@ def test_bulk_reset_watchdog(monkeypatch, planes, case):
       return images.digest()
     delay = (250 if case == 'late_reset' else 237) if seq == slow else 1
     now[0] += delay*1_000_000
-    service = 238_000_000 if case == 'invalid_service' and seq == slow else 1_000_000
+    service = 238_000_000 if (masked or case == 'invalid_service') and seq == slow else 1_000_000
     return bench.bridge_reply(output, service, 0)
+
+  decode = bench.bridge_values
+  def verify(reply):
+    if masked and len(sent) == slow:
+      now[0] += 2_000_000  # Decode after receipt cannot cover a 1 ms service discrepancy.
+    return decode(reply)
+
+  monkeypatch.setattr(bench, 'bridge_values', verify)
 
   def guard():
     if len(sent) == slow and case != 'invalid_service':
@@ -2205,7 +2242,7 @@ def test_bulk_reset_watchdog(monkeypatch, planes, case):
   else:
     reason = {'late_reset': 'Bulk deadline exceeded', 'late_guard': 'Abandoned bulk session',
               'invalid_service': 'Bulk transaction exceeded budget'}
-    with pytest.raises(RuntimeError, match=reason[case]):
+    with pytest.raises(RuntimeError, match=reason['invalid_service' if masked else case]):
       bench.bulk_stream(None, bytes(32), planes, guard, [output.tobytes()]*2, {})
     assert sent == list(range(1, slow+1))
 

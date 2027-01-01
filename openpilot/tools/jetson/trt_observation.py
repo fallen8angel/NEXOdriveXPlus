@@ -373,6 +373,9 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
           pending -= size
         device_ptr = _reserve_release(cleanup, self.cleanup_errors, cuda.free, fe_ranges=ranges)(cuda.malloc, size)
         if fe_spec is not None:
+          # Both CUDA allocations consume unified RAM. Recheck what remains
+          # before binding a new pointer or exposing its host view.
+          _reserve_fe_step(pending, on_fe_load)
           # TensorRT stores only the device address. Confirm it before
           # pinning the matching host buffer, then recheck all seven at warmup.
           registered = (self.context.get_tensor_address(name)
@@ -383,6 +386,8 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
           _reserve_fe_step(pending, on_fe_load)
           pending -= size
         host_ptr = _reserve_release(cleanup, self.cleanup_errors, cuda.host_free, fe_ranges=ranges)(cuda.host_alloc, size)
+        if fe_spec is not None:
+          _reserve_fe_step(pending, on_fe_load)
         self.bindings[name] = vendor.Binding(name, shape, dtype, size, int(device_ptr), int(host_ptr),
           vendor._np_from_ptr(int(host_ptr), shape, dtype), self.engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT)
         if fe_spec is None and self.context.set_tensor_address(name, int(device_ptr)) is False:
@@ -395,6 +400,8 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
           raise ValueError('Unexpected FE reset mask size')
         _reserve_fe_step(pending, on_fe_load)
         address = int(_reserve_release(cleanup, self.cleanup_errors, cuda.host_free, fe_ranges=ranges)(cuda.host_alloc, pending))
+        # No next allocation follows the audit mask, but the reserve still applies.
+        _reserve_fe_step(0, on_fe_load)
         self._fe_reset_ptr = address
         self.fe_reset_mask = vendor._np_from_ptr(address, features.shape, np.uint16)
       # Reserve one graph release across all failed capture attempts.

@@ -7622,6 +7622,11 @@ def bulk_stream(control, secret, planes, check, reference, journal):
       validating = time.perf_counter_ns()
       values, service, reserved = bridge_values(reply)
       require(reserved == 0, 'Unexpected bulk metadata')
+      # Compare durations, never timestamps across hosts. Remote service
+      # cannot include dispatch or local verification after the reply.
+      entered, written, received, write_cpu, read_cpu, finish_cpu, write_q, read_q, finish_q = exchange.timing
+      require(sent <= entered <= written <= received <= validating < until and service <= received-entered,
+              'Bulk transaction exceeded budget')
       raw = memoryview(reply)[12:]
       if i < 0:
         warm_digest = hashlib.sha256(raw).hexdigest()
@@ -7634,7 +7639,7 @@ def bulk_stream(control, secret, planes, check, reference, journal):
       # Close each authenticated reset under its own deadline before the next guard.
       end = time.perf_counter_ns()
       end_cpu = time.thread_time_ns()
-      require(end <= until and service <= end-sent, 'Bulk transaction exceeded budget')
+      require(validating <= end < until, 'Bulk transaction exceeded budget')
       exchange.verified(end)
       total = end-released
       if i < 0:
@@ -7646,7 +7651,6 @@ def bulk_stream(control, secret, planes, check, reference, journal):
       # or output check. Retain their steady peaks without changing slot timing.
       if (worst is None or total > worst['total_ns'] or end-validating > verify_peak['verify_ns']
           or exchange.after_write_ns > post_write_peak['post_write_ns']):
-        entered, written, received, write_cpu, read_cpu, finish_cpu, write_q, read_q, finish_q = exchange.timing
         end_q = home_runqueue_ns(queue_fd) if queue_fd is not None else None
         rec = dict(frame=i, wake_ns=awake-released, guard_ns=checked-awake, pack_ns=sent-checked,
                    wait_entry_late_ns=max(0, wait_entry-released), final_wake_late_ns=awake-max(wait_entry, released),
@@ -7720,9 +7724,9 @@ def verify_bulk(row, data, control, count):
               'wait_entry_late_ns', 'final_wake_late_ns', 'post_write_ns', 'verify_ns', 'finish_cpu_ns'}
   for rec in (first, *steady):
     require(type(rec) is dict and required <= rec.keys(), 'Missing bulk stage evidence')
-    require(all(type(v) is int and v >= 0 for v in rec.values()) and 0 < rec['service_ns'] <= rec['exchange_ns']
+    require(all(type(v) is int and v >= 0 for v in rec.values()) and 0 < rec['service_ns'] <= rec['write_ns'] + rec['read_ns']
             and rec['total_ns'] == sum(rec[k] for k in ('wake_ns', 'guard_ns', 'pack_ns', 'exchange_ns'))
-            and rec['total_ns'] <= OUTAGE_MS*1_000_000, 'Invalid bulk timing')
+            and rec['total_ns'] < OUTAGE_MS*1_000_000, 'Invalid bulk timing')
     if 'auth_ns' in rec or 'writev_ns' in rec:
       require('auth_ns' in rec and 'writev_ns' in rec and rec['auth_ns']+rec['writev_ns'] <= rec.get('write_ns', -1),
               'Invalid bulk send timing')

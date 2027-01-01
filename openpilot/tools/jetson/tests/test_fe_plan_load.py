@@ -342,6 +342,9 @@ def test_fe_load_checkpoints_before_next_allocation(runtime, blocked):  # noqa: 
 
 
 @pytest.mark.parametrize('fault', ('ok', 'timeout_bind', 'timeout_mask', 'low_context', 'low_buffers', 'stream_pressure', 'lost_sample', 'negative', 'missing',
+                                    *(f'allocated_{kind}_{count}_{issue}' for kind, count in (
+                                      ('malloc', 1), ('malloc', 7), ('host', 1), ('host', 7), ('host', 8))
+                                      for issue in ('low', 'short', 'missing', 'timeout', 'exact')),
                                     'aux_missing', 'aux_active', 'aux_negative', 'aux_boolean', 'aux_float',
                                     'boolean', 'duplicate', 'oversize', 'dtype', 'direction', 'late_pressure', 'low_reset', 'low_output', 'reset_alloc',
                                     'sampled_layout', 'sampled_stream', 'sampled_device', 'sampled_host', 'sampled_mask', 'sampled_lost', 'sampled_exact',
@@ -496,7 +499,47 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
     monkeypatch.setattr('openpilot.tools.jetson.engine_experiments._host_memory',
                         lambda: dict(MemTotal_bytes=8 << 30, MemAvailable_bytes=available()))
   checked = trt_observation.engine_class(r.vendor, fe_spec=spec)
-  if fault in ('timeout_bind', 'timeout_mask'):
+  if fault.startswith('allocated_'):
+    # Simulate a dip that is already gone after registration or host view
+    # creation. The last host allocation is the independent FE audit mask.
+    import ctypes
+    from openpilot.tools.jetson import engine_experiments
+    _, kind, index, issue = fault.split('_')
+    occurrence = int(index)
+    event = 'malloc' if kind == 'malloc' else 'host_alloc'
+    original_view = r.vendor._np_from_ptr
+    def view(*args):
+      r.events.append('view')
+      return original_view(*args)
+    monkeypatch.setattr(r.vendor, '_np_from_ptr', view)
+    def at_boundary():
+      return r.events[-1:] == [event] and r.events.count(event) == occurrence
+    def free():
+      if not at_boundary():
+        return dict(MemAvailable_bytes=3 << 30)
+      pending = buffers - sum(ctypes.sizeof(item[1]) for key, item in r.live.items() if key != 'stream')
+      if issue == 'missing':
+        return {}
+      return dict(MemAvailable_bytes=floor - 1024 if issue == 'low' else floor + pending - int(issue == 'short'))
+    monkeypatch.setattr(engine_experiments, 'fe_host_memory', free)
+    def observe(step):
+      r.events.append(step)
+    def budget():
+      if issue == 'timeout' and r.events.count(event) >= occurrence:
+        raise TimeoutError('insufficient replay budget')
+    observe.check_budget = budget
+    if issue == 'exact':
+      checked(r.plan, expected_plan_sha256=plan, on_fe_load=observe).close()
+      assert r.events.count('bind') == 7 and r.events.count('view') == 8
+    else:
+      with pytest.raises(TimeoutError if issue == 'timeout' else MemoryError):
+        checked(r.plan, expected_plan_sha256=plan, on_fe_load=observe).close()
+      assert r.events.count(event) == occurrence
+      assert r.events.count('bind' if kind == 'malloc' else 'view') == occurrence - 1
+    assert r.events.count('malloc') == r.events.count('free')
+    assert r.events.count('host_alloc') == r.events.count('host_free')
+    assert r.events.count('stream_create') == r.events.count('stream_destroy') == 1
+  elif fault in ('timeout_bind', 'timeout_mask'):
     def observe(step):
       r.events.append(step)
     def budget():

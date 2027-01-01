@@ -456,11 +456,15 @@ def defer_latin(renderer, rl):
       packed[index] = encoder.compress(scratch[:count]) + encoder.flush()
       del pixels  # Drop the borrowed image view before any UnloadImage call.
   # Only release memory once every non-fallback image has a recoverable copy.
+  try:
+    old = rl.ffi.new('Image *')
+  except MemoryError:
+    return  # Keep the entire font intact if the ownership transfer cannot start.
   renderer._fe_latin = font
   renderer._fe_packed_latin = packed
   for index in packed:
     image = font.glyphs[index].image
-    old = rl.ffi.new('Image *', image)
+    old[0] = image
     image.data = rl.ffi.NULL
     rl.rl.UnloadImage(old[0])
 

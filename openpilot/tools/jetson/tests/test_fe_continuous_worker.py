@@ -262,7 +262,7 @@ def test_history_write_stops_at_exact_replay_reserve(tmp_path, small_spec, monke
   cpu = SimpleNamespace(session=SimpleNamespace(get_providers=lambda: ['CPUExecutionProvider'], get_session_options=lambda: options),
                         run=lambda _: spend('cpu') or {'outputs': output}, fp16_images=set(), close=lambda: spend('close'),
                         evidence=dict(version='1.23.2', graph_optimization='disabled'))
-  def records(spec, frames, run):
+  def records(spec, frames, run, *, check_budget):
     spend('input')
     run({})
     spend('output')
@@ -462,3 +462,57 @@ def test_history_rechecks_after_session_queries(tmp_path, monkeypatch, phase, fa
       with pytest.raises(MemoryError if fault == 'low_ram' else fe.ContinuousBudgetError):
         run(1)
       assert not calls
+
+
+@pytest.mark.parametrize('phase', ['stimulus', 'fingerprint', 'queue'])
+@pytest.mark.parametrize('stamp', [0, 100])
+def test_history_input_budget_boundary(tmp_path, small_spec, monkeypatch, phase, stamp):  # noqa: F811
+  # Losing the replay reserve (or a backward tick) must stop the CPU child
+  # before the next input operation, without saving a partial row.
+  now, seen = 1, []
+  phases = ['stimulus', 'fingerprint', 'queue', 'normalize']
+
+  def mark(name):
+    nonlocal now
+    seen.append(name)
+    now = stamp if phase == name else 1
+
+  generate, raw, buffers, normalize = history._stimuli, history._stimulus_hash, fe.recurrent_buffers, fe._input_hash
+
+  def stimuli(*args):
+    for item in generate(*args):
+      mark('stimulus')
+      yield item
+
+  def measured(name, call):
+    def wrapped(*args, **kwargs):
+      result = call(*args, **kwargs)
+      mark(name)
+      return result
+    return wrapped
+
+  def recurrent(*args, **kwargs):
+    source, inputs = buffers(*args, **kwargs)
+    return SimpleNamespace(step_into=measured('queue', source.step_into)), inputs
+
+  monkeypatch.setattr(history, '_stimuli', stimuli)
+  monkeypatch.setattr(history, '_stimulus_hash', measured('fingerprint', raw))
+  monkeypatch.setattr(fe, 'recurrent_buffers', recurrent)
+  monkeypatch.setattr(fe, '_input_hash', measured('normalize', normalize))
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 1)
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  options = SimpleNamespace(intra_op_num_threads=1, inter_op_num_threads=1, graph_optimization_level=0,
+                            enable_cpu_mem_arena=False, enable_mem_pattern=False)
+  cpu = SimpleNamespace(session=SimpleNamespace(get_providers=lambda: ['CPUExecutionProvider'], get_session_options=lambda: options),
+                        run=lambda _: pytest.fail('expired input reached CPU'), fp16_images=set(), close=lambda: seen.append('close'),
+                        evidence=dict(version='1.23.2', graph_optimization='disabled'))
+  monkeypatch.setattr(history, 'CPUReference', lambda *a, **kw: cpu)
+  monkeypatch.setattr(history, 'digest', lambda _: history.MODEL_SHA)
+  monkeypatch.setattr(experiments, '_host_memory', lambda: {'MemAvailable_bytes': 2 << 30})
+  baseline = ({}, small_spec, proof()['cpu_replay']['reference'], ())
+  with closing(history.ContinuousHistory(tmp_path, fe.PERIOD_NS + 100)) as saved:
+    monkeypatch.setattr(history, 'os', SimpleNamespace(getpid=lambda: saved.owner + 1, getppid=lambda: saved.owner))
+    with pytest.raises(fe.ContinuousBudgetError):
+      saved.write(tmp_path, baseline)
+    assert saved.rows_written == saved.stream.tell() == 0
+    assert seen == phases[:phases.index(phase)+1] + ['close']

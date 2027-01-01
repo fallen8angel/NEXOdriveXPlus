@@ -9,6 +9,11 @@ import pytest
 from openpilot.tools.jetson import hud_font as atlas
 
 
+class ImageSlot(list):
+  def __setitem__(self, key, value):
+    super().__setitem__(key, copy(value))
+
+
 @pytest.fixture
 def masks():
   class Renderer:
@@ -25,7 +30,7 @@ def masks():
             NS(image=NS(width=2, height=1, format=1, data=bytes([i, 255-i]))) for i, char in enumerate('가힣쏘')}
   renderer._fe_hangul = renderer._korean_font = NS(glyphs=glyphs)
   freed = []
-  ffi = NS(new=lambda kind, value: [copy(value)], buffer=lambda pixels, size: pixels)
+  ffi = NS(new=lambda kind, value=None: ImageSlot([copy(value)]), buffer=lambda pixels, size: pixels)
   lib = NS(MemAlloc=bytearray, MemFree=freed.append, UnloadImage=lambda image: freed.append(image.data))
   rl = NS(ffi=ffi, rl=lib, PixelFormat=NS(PIXELFORMAT_UNCOMPRESSED_GRAYSCALE=1, PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA=2))
   return module, renderer, rl, freed
@@ -177,7 +182,7 @@ def test_mask_rows_and_partial_failure_reuse(masks):
   assert len(reads) == 3
 
 
-@pytest.mark.parametrize('fault', ['none', 'hook', 'shared', 'late_glyph', 'nonwhite', 'allocation', 'copy', 'corrupt', 'wrong_size',
+@pytest.mark.parametrize('fault', ['none', 'hook', 'shared', 'slot_oom', 'late_glyph', 'nonwhite', 'allocation', 'copy', 'corrupt', 'wrong_size',
                                    'trailing', 'second_stream'])
 def test_latin_images_keep_fallback_and_restore_only_used_glyphs(masks, fault):
   module, renderer, rl, freed = masks
@@ -195,10 +200,23 @@ def test_latin_images_keep_fallback_and_restore_only_used_glyphs(masks, fault):
     glyphs[-1].value = 0
   if fault == 'nonwhite':
     pixels[-1] = glyphs[-1].image.data = b'\xffx\xfey'
+
+  slots = []
+  new = rl.ffi.new
+  def allocate(kind, value=None):
+    if fault == 'slot_oom':
+      raise MemoryError
+    slots.append(kind)
+    return new(kind, value)
+  rl.ffi.new = allocate
   atlas.defer_latin(renderer, rl)
-  if fault in ('hook', 'shared', 'late_glyph', 'nonwhite'):
+  rl.ffi.new = new
+  if fault in ('hook', 'shared', 'slot_oom', 'late_glyph', 'nonwhite'):
     assert not freed and [g.image.data for g in glyphs] == pixels
+    assert not hasattr(renderer, '_fe_packed_latin') and not hasattr(renderer, '_fe_latin')
     return
+  assert slots == ['Image *']
+  assert freed == pixels[:31] + pixels[32:]
   assert len(freed) == len(renderer._fe_packed_latin) == 94
   assert glyphs[31].image.data == pixels[31]  # '?'
   index = ord('7') - 32
@@ -249,9 +267,6 @@ def test_hangul_lru_retains_current_word_and_rechecks_evicted_pixels(masks, monk
     reads.append(char)
     return None if fault == 'late_read' and len(reads) == 3 else b'ab'
   monkeypatch.setattr(atlas, '_read_mask', read)
-  class ImageSlot(list):
-    def __setitem__(self, key, value):
-      super().__setitem__(key, copy(value))
   def allocate(kind, value=None):
     if value is None and fault == 'trim_oom':
       raise MemoryError

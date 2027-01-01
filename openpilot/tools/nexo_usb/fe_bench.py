@@ -24,7 +24,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
 # The detached archive loads the continuous driver under the same pinned package as fe_study.
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink',
          *('nexo_usb/fe_continuous.py' if name == 'fe_continuous' else f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '374b384ec801c556b0a194b4ac3ff65750beb71bb98001dcb7304193eac0ebad'
+PAYLOAD_SHA = '55d01a7c0a80d6ff78c35292f29121017f87b674fbe0e13e4afeb1c1e6c60633'
 
 
 class Stop(RuntimeError):
@@ -704,7 +704,8 @@ def validate_paced(reply, *, paced=True):
       or type(metrics.get('jetlink_resets')) is not int or metrics['jetlink_resets'] != (1 if continuous else 61)
       or type(metrics.get('io_readbacks')) is not int or metrics['io_readbacks'] != 9001
       or type(metrics.get('late')) is not int or metrics['late'] != 0
-      or any(k in metrics for k in ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
+      or any(k in metrics for k in ('stimulus_offset_ns', 'history_read_offset_ns', 'stimulus_hash_offset_ns',
+                                    'timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
                                      'copy_begin_offset_ns', 'copy_image_offset_ns', 'copy_second_offset_ns', 'copy_state_offset_ns', 'copy_end_offset_ns',
                                      'copy_thread_ns', 'compare_thread_ns', 'terminal_offset_ns',
                                      'request_thread_ns', 'hash_thread_ns', 'send_copy_offset_ns', 'img_cast_offset_ns', 'big_img_cast_offset_ns',
@@ -988,7 +989,9 @@ def summarize(reply, run, *, paced=False, wait_memory=False):
           if (recheck_ns is not None and type(setup) is int and recheck_ns <= setup <= 50_000_000
               and 50_000_000 <= setup + dispatch < 1 << 63):
             print('요청 시작 전 시한 소진 · 입력 준비 포함', f'{(setup + dispatch) / 1e6:.6f}ms')
-          for key, title in (('ready_offset_ns', '입력 준비 후'), ('wait_offset_ns', '대기 직전 재확인'),
+          for key, title in (('stimulus_offset_ns', '독립 입력 생성 후'), ('history_read_offset_ns', 'CPU 원본 이력 읽기 후'),
+                             ('stimulus_hash_offset_ns', '독립 입력 지문 계산 후'),
+                             ('ready_offset_ns', '입력 준비 후'), ('wait_offset_ns', '대기 직전 재확인'),
                              ('dispatch_offset_ns', '요청 시작'), ('send_start_offset_ns', '상태 복사 후 송신 직전'),
                              ('client_start_offset_ns', '입력 이력 확인 후 Jetlink 호출 직전'),
                              ('copy_begin_offset_ns', '로컬 수신 버퍼 복사 직전'), ('copy_image_offset_ns', '카메라 바이트 복사 직전'),

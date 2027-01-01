@@ -349,6 +349,7 @@ def test_gpu_slots_and_individual_gaps_separate_from_panel_status(gap, remaining
   ('reply_copy_offset_ns', 1), ('reply_copied_offset_ns', 1), ('reply_decode_offset_ns', 1),
   ('hash_start_offset_ns', 1), ('finished_offset_ns', 1), ('hash_offset_ns', 0), ('reset_offset_ns', 0), ('launch_offset_ns', 1), ('returned_offset_ns', 1),
   ('copy_thread_ns', 0), ('compare_thread_ns', 0), ('terminal_offset_ns', 1), ('audited_offset_ns', 1), ('compared_offset_ns', 1),
+  ('stimulus_offset_ns', -1), ('history_read_offset_ns', 0), ('stimulus_hash_offset_ns', 1),
   ('timing_failure_frame', 1), ('ready_offset_ns', -123), ('wait_offset_ns', -1), ('dispatch_offset_ns', 0), ('end_offset_ns', 1),
   ('max_gap_ns', None), ('max_gap_ns', True), ('max_gap_ns', 0), ('max_gap_ns', 100_000_000),
   ('max_gap_ns', 49_998_666), ('max_gap_ns', 62_000_000),
@@ -371,7 +372,8 @@ def test_cli_rechecks_paced_evidence_after_transport(key, value, capsys):
   assert '9,001회 통과' not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize('boundary', ['wait_offset_ns', 'dispatch_offset_ns', 'send_start_offset_ns', 'client_start_offset_ns',
+@pytest.mark.parametrize('boundary', ['stimulus_offset_ns', 'history_read_offset_ns', 'stimulus_hash_offset_ns',
+                                      'wait_offset_ns', 'dispatch_offset_ns', 'send_start_offset_ns', 'client_start_offset_ns',
                                       'send_copy_offset_ns', 'send_offset_ns',
                                       'copy_begin_offset_ns', 'copy_image_offset_ns', 'copy_second_offset_ns', 'copy_state_offset_ns', 'copy_end_offset_ns',
                                       'request_header_offset_ns', 'input_first_plane_offset_ns', 'input_image_checked_offset_ns', 'input_checked_offset_ns',
@@ -399,6 +401,9 @@ def test_failure_offsets_survive_worker_summary_and_block_a_stale_pass(capsys, b
     text = capsys.readouterr().out
     assert ('로컬 수신 버퍼 복사 직전' in text) == (boundary == 'copy_begin_offset_ns')
     assert ('카메라 바이트 복사 직전' in text) == (boundary == 'copy_image_offset_ns')
+    assert ('독립 입력 생성 후' in text) == (boundary == 'stimulus_offset_ns')
+    assert ('CPU 원본 이력 읽기 후' in text) == (boundary == 'history_read_offset_ns')
+    assert ('독립 입력 지문 계산 후' in text) == (boundary == 'stimulus_hash_offset_ns')
     assert ('두 번째 카메라 복사 직전' in text) == (boundary == 'copy_second_offset_ns')
     assert ('FP32 상태 복사 직전' in text) == (boundary == 'copy_state_offset_ns')
     assert ('로컬 수신 버퍼 복사 직후' in text) == (boundary == 'copy_end_offset_ns')

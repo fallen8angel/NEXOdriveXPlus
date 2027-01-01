@@ -167,7 +167,7 @@ def _feedback(spec):
   return state, np.asarray(memoryview(state).toreadonly())
 
 
-def _records(spec, frames, run):
+def _records(spec, frames, run, *, check_budget=None):
   """Advance only the original UINT8 queues. Store two digests and one complete FP16 output per frame."""
   import numpy as np
   from openpilot.tools.jetson.onnx_contract import validate_outputs
@@ -178,9 +178,17 @@ def _records(spec, frames, run):
   state, packed = _feedback(spec)
   for image, controls in _stimuli(spec, frames):
     state[:12] = controls
+    # The guarded CPU call already checks the reserve after normalization.
+    # Don't start another full-image operation after the budget was lost.
+    if check_budget is not None:
+      check_budget()
     raw = _stimulus_hash(image, packed)
+    if check_budget is not None:
+      check_budget()
     source.step_into(image, packed, inputs)
     del image
+    if check_budget is not None:
+      check_budget()
     normalized = bytes.fromhex(fe._input_hash(inputs, original=True))
     expected = run(fe._readonly_feeds(inputs))
     validate_outputs(expected, {'outputs': (1, 2576)}, {'outputs': np.float16})
@@ -234,7 +242,7 @@ class ContinuousHistory:
     self.check_room()
     with closing(CPUReference(source, threads=1, bounded_memory=True)) as cpu:
       run = fe.checked_cpu_runner(cpu, set(), VERSION, check_budget=self.check_room, call_cost=self.cpu_cost)
-      receipt = self._transfer(spec, identity, os.getpid(), _records(spec, fe.PACED_FRAMES, run))
+      receipt = self._transfer(spec, identity, os.getpid(), _records(spec, fe.PACED_FRAMES, run, check_budget=self.check_budget))
     self.check_room()
     self.stream.flush()
     self.check_room()
@@ -351,22 +359,26 @@ def paced_continuous(spec, reference, run, *, plan_sha256, deadline_ns, sleep=ti
     raise ValueError('Changed or foreign FE reference')
   stimuli = _stimuli(spec, frames)
 
-  def uninterrupted(step):
+  def uninterrupted(step, prepare):
     # _capture owns the original queue and saved output history. Never
     # inject those predictions into this candidate's packed feedback.
     state, packed = _feedback(spec)
     for index in range(frames):
       image, controls = next(stimuli)
       state[:12] = controls
+      prepare('stimulus_offset_ns')
       saved = reference.rows[index]
-      if _stimulus_hash(image, packed) != saved[:32]:
+      prepare('history_read_offset_ns')
+      fingerprint = _stimulus_hash(image, packed)
+      prepare('stimulus_hash_offset_ns')
+      if fingerprint != saved[:32]:
         raise ValueError(f'FE stimulus changed at frame {index + 1}')
       output = step(None, saved[32:64].hex(), saved[64:], stimulus=(image, packed, index == 0))
       del image
       state[12:] = output[0, spec.output_slices['hidden_state']]
 
   result, output_hash = fe._paced_frames(spec, run, uninterrupted, frames, clock=clock, sleep=sleep, observe=observe,
-                                         jetlink=True, image_cast=_trial_cast(native_cast))
+                                         jetlink=True, image_cast=_trial_cast(native_cast), independent=True)
   result.update(gpu_verified=False, driving_approved=False, synthetic=True, native_cast=native_cast, paced_remaining_ns=budget['paced_remaining_ns'])
   if output_hash is not None:
     result.update(continuous_reference_sha256=reference.binding.hex(), continuous_output_sha256=output_hash,
