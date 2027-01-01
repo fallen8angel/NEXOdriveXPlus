@@ -24,7 +24,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
 # The detached archive loads the continuous driver under the same pinned package as fe_study.
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink',
          *('nexo_usb/fe_continuous.py' if name == 'fe_continuous' else f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '55d01a7c0a80d6ff78c35292f29121017f87b674fbe0e13e4afeb1c1e6c60633'
+PAYLOAD_SHA = 'ea63d84926db2be07ad9a1900ba653104baa8ba3aec65f6fab1432568db5ac62'
 
 
 class Stop(RuntimeError):
@@ -721,7 +721,8 @@ def validate_paced(reply, *, paced=True):
                                      'hash_offset_ns', 'reset_offset_ns', 'reset_progress_offset_ns', 'reset_submitted', 'launch_offset_ns',
                                      'engine_done_offset_ns', 'readback_start_offset_ns', 'readback_ready_offset_ns',
                                      'readback_submit_offset_ns', 'readback_submitted', 'readback_sync_offset_ns',
-                                     'reply_copy_offset_ns', 'reply_copied_offset_ns', 'reply_decode_offset_ns',
+                                     'reply_copy_offset_ns', 'reply_copied_offset_ns', 'reply_ready_offset_ns',
+                                     'reply_received_offset_ns', 'reply_decode_offset_ns',
                                      'finished_offset_ns', 'returned_offset_ns', 'audited_offset_ns', 'compared_offset_ns', 'end_offset_ns'))
       or type(metrics.get('max_slot_ns')) is not int or not 0 < metrics['max_slot_ns'] < 50_000_000
       or type(metrics.get('max_work_ns')) is not int or not metrics['max_slot_ns'] <= metrics['max_work_ns'] < 50_000_000
@@ -1015,7 +1016,8 @@ def summarize(reply, run, *, paced=False, wait_memory=False):
                              ('readback_start_offset_ns', '역전송 검사 준비 후'), ('readback_ready_offset_ns', '마지막 역전송 요청 직전'),
                              ('readback_submit_offset_ns', '마지막 역전송 요청 후'), ('readback_sync_offset_ns', '역전송 동기화 후'),
                              ('finished_offset_ns', '추론과 역전송 검사 후'), ('reply_copy_offset_ns', 'FP32 응답 본문 복사 직전'),
-                             ('reply_copied_offset_ns', '응답 버퍼 복사 후'), ('reply_decode_offset_ns', '응답 해석 후'),
+                             ('reply_copied_offset_ns', '응답 버퍼 복사 후'), ('reply_ready_offset_ns', '응답 송신 처리 완료'),
+                             ('reply_received_offset_ns', '응답 프레임 수신 확인 후'), ('reply_decode_offset_ns', '응답 해석 후'),
                              ('returned_offset_ns', '응답 확인 후'),
                              ('audited_offset_ns', '역전송 횟수 확인 후'), ('compared_offset_ns', '출력 비교 후'),
                              ('terminal_offset_ns', '최종 횟수 재검사 직전'), ('end_offset_ns', '프레임 검사 종료')):

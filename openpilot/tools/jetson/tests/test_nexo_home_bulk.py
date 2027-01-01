@@ -1413,6 +1413,37 @@ def test_bulk_host_shared_budget_and_hud_guard(bulk_worker_source, fault):
       assert len(launched) == (2 if fault.endswith('_tag') else 1) and sent == [1]
 
 
+@pytest.mark.parametrize('changed', [1, 5, 10])
+@pytest.mark.parametrize('word', [0, 1575, 2575])
+def test_bulk_host_reset_output_drift(bulk_worker_source, changed, word):
+  worker = {}
+  exec(bulk_worker_source, worker)
+  warm = bytes(bench.IMAGE_SIZE) + bench.bridge_state(np.zeros(524, np.float32))
+  sent, records = [], {}
+  resets = 0
+
+  def reset():
+    nonlocal resets
+    resets += 1
+
+  def infer(image, controls):
+    values = np.zeros(2576, np.float16)
+    if resets == changed:
+      values.view(np.uint16)[word] ^= 0x8000  # -0 compares numerically equal to +0.
+    return values
+
+  infer.reset = reset
+  worker.update(usb_count=lambda _: 1, usb_receive=lambda *a, **kw: warm, usb_send=lambda *a, **kw: None,
+                HudWindow=object, reset_warm_session=lambda *a: pytest.fail('accepted inconsistent reset outputs'))
+  stream = SimpleNamespace(send=lambda kind, seq, parts, timeout: sent.append(seq))
+  spec = SimpleNamespace(warped_shape=(2, 6, 128, 256))
+  with pytest.raises(ValueError, match='Bulk warm-up output drift'):
+    worker['bulk_serve'](SimpleNamespace(links=[None]), bytes(32), spec, infer, [None]*2, [None]*2, None, None, [],
+                         SimpleNamespace(check=lambda: None), ExitStack(), records, stream)
+  assert not records and resets == max(2, changed)
+  assert sent == list(range(1, resets))
+
+
 def test_raw_tag_does_not_concatenate_full_payload():
   import hmac
   import struct
@@ -2184,7 +2215,8 @@ def test_bulk_watchdog_between_slots(monkeypatch, case):
 
 
 @pytest.mark.parametrize('case', ['next_reset', 'first_photo', 'late_reset', 'late_guard', 'invalid_service',
-                                  'masked_service_reset', 'masked_service_first', 'masked_service_steady'])
+                                  'masked_service_reset', 'masked_service_first', 'masked_service_steady',
+                                  'drift_first', 'drift_middle', 'drift_last'])
 def test_bulk_reset_watchdog(monkeypatch, planes, case):
   # The next guard can cross the old reset's deadline while remaining well
   # within its own slot. Exercise both the reset loop and its exit to frame 0.
@@ -2192,6 +2224,7 @@ def test_bulk_reset_watchdog(monkeypatch, planes, case):
   resets = bench.PANEL_WARMUPS
   slow = {'next_reset': 1, 'masked_service_first': resets+1, 'masked_service_steady': resets+2}.get(case, resets)
   masked = case.startswith('masked_service_')
+  changed = {'drift_first': 1, 'drift_middle': resets//2, 'drift_last': resets}.get(case)
   images = hashlib.sha256()
   output = np.zeros(2576, np.float16)
 
@@ -2212,7 +2245,10 @@ def test_bulk_reset_watchdog(monkeypatch, planes, case):
     delay = (250 if case == 'late_reset' else 237) if seq == slow else 1
     now[0] += delay*1_000_000
     service = 238_000_000 if (masked or case == 'invalid_service') and seq == slow else 1_000_000
-    return bench.bridge_reply(output, service, 0)
+    result = output.copy()
+    if seq == changed:
+      result.view(np.uint16)[1575] ^= 0x8000
+    return bench.bridge_reply(result, service, 0)
 
   decode = bench.bridge_values
   def verify(reply):
@@ -2235,7 +2271,11 @@ def test_bulk_reset_watchdog(monkeypatch, planes, case):
   monkeypatch.setattr(bench, 'usb_send', send)
   monkeypatch.setattr(bench, 'usb_receive', receive)
   monkeypatch.setattr(bench, 'SOAK_FRAMES', 1)
-  if case in ('next_reset', 'first_photo'):
+  if changed is not None:
+    with pytest.raises(RuntimeError, match='Bulk warm-up output drift'):
+      bench.bulk_stream(None, bytes(32), planes, guard, [output.tobytes()]*2, {})
+    assert sent == list(range(1, max(2, changed)+1))
+  elif case in ('next_reset', 'first_photo'):
     data = bench.bulk_stream(None, bytes(32), planes, guard, [output.tobytes()]*2, {})
     assert sent == list(range(1, resets+4)) and data['warmup']['roundtrip_ms'][slow-1] == 237
     assert data['first_ms'] == (21 if case == 'first_photo' else 1)

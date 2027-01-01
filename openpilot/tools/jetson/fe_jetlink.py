@@ -86,6 +86,10 @@ class _Loop(StreamTransport):
     if message.msg_type == P.Msg.INFER_RESP and message.payload.nbytes != P.INFER_RESP_SIZE + 2576 * 4:
       # WANT_STATE is off. Jetlink normally tolerates malformed trailing telemetry.
       raise LinkError('Unexpected FE Jetlink response length')
+    if self.reply_checkpoint is not None:
+      # The FE client still has to check the response ID, status, and FP32
+      # payload after the vendor's stream parser has consumed the frame.
+      self.reply_checkpoint('reply_received_offset_ns')
     return message
 
   def _read_into(self, dest, timeout):
@@ -326,9 +330,11 @@ class Replay:
       stream.reply_checkpoint = checkpoint
       try:
         self.session.handle(request)
+        if checkpoint is not None:
+          checkpoint('reply_ready_offset_ns')
+        wire = self.client.infer_end(seq)
       finally:
         stream.reply_checkpoint = None
-      wire = self.client.infer_end(seq)
       if checkpoint is not None:
         checkpoint('reply_decode_offset_ns')
       self._verify_history(fid)

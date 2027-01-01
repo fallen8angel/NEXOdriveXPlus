@@ -7475,6 +7475,14 @@ def valid_bulk_hello(usb, interface):
           and 0 < hello['elapsed_ns'] <= OUTAGE_MS*1_000_000)
 
 
+def bulk_warm_output(previous, raw):
+  # Like warm_candidate, bind every zero-input reset to the same FP16
+  # output. The 12-byte timing header can differ on each round trip.
+  current = hashlib.sha256(raw).hexdigest()
+  require(previous is None or current == previous, 'Bulk warm-up output drift')
+  return current
+
+
 def bulk_serve(control, secret, spec, run, frames, expected, session, gpu, samples, panel, panel_scope, records, stream):
   """NCM setup only. All resets, recurrent images, controls and results travel on bulk."""
   import numpy as np
@@ -7486,6 +7494,7 @@ def bulk_serve(control, secret, spec, run, frames, expected, session, gpu, sampl
   zero = np.zeros(524, np.float32)
   warm = bytes(IMAGE_SIZE) + bridge_state(zero)
   hidden = zero[12:]
+  warm_digest = None
   hud = HudWindow()
   usb_send(control.links[0], secret, Msg.HELLO_RESP, 0, b'bulk-1', timeout=.15)
   for i in range(-PANEL_WARMUPS, count+1):
@@ -7523,10 +7532,11 @@ def bulk_serve(control, secret, spec, run, frames, expected, session, gpu, sampl
       results.update(encoded)
     service = time.perf_counter_ns()-arrived
     reply = bridge_reply(actual, service, 0, encoded=encoded)
+    if i < 0:
+      warm_digest = bulk_warm_output(warm_digest, memoryview(reply)[12:])
     bulk_reply(stream, secret, seq, reply, until, panel)
     if i == -1:
       del warm
-      warm_digest = hashlib.sha256(reply[12:]).hexdigest()
       reset_warm_session(run, session, gpu)
       run = observe_cpu(run, samples)
     if i >= 0:
@@ -7583,6 +7593,7 @@ def bulk_stream(control, secret, planes, check, reference, journal):
       images.update(image)
 
     first = worst = verify_peak = post_write_peak = None
+    warm_digest = None
     missed = skipped = slow = 0
     for i in range(-PANEL_WARMUPS, count+1):
       seq = i + PANEL_WARMUPS + 1
@@ -7629,7 +7640,7 @@ def bulk_stream(control, secret, planes, check, reference, journal):
               'Bulk transaction exceeded budget')
       raw = memoryview(reply)[12:]
       if i < 0:
-        warm_digest = hashlib.sha256(raw).hexdigest()
+        warm_digest = bulk_warm_output(warm_digest, raw)
       else:
         require(home_output_token(i, raw) == reference[i], f'Original output drift at frame {i}')
         results.update(raw)
@@ -11982,7 +11993,7 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
         helper += '\ntry:\n  send_ai_fd()\nexcept ValueError:\n  raise SystemExit(71)\nexcept OSError:\n  raise SystemExit(72)\n'
         preamble += 'AI_FD_SOURCE = ' + repr(helper) + '\n'
         functions += (ai_usb_fd,)
-      functions += (bulk_target, bulk_host, bulk_remaining, bulk_reply, bulk_hello_host, bulk_serve)
+      functions += (bulk_target, bulk_host, bulk_remaining, bulk_reply, bulk_hello_host, bulk_warm_output, bulk_serve)
     if JETLINK_RENDERER:
       entry = f'import os, sys, time\nfrom pathlib import Path\nHOME_HUD = {HOME_HUD}\n'
       if HOME_HUD:

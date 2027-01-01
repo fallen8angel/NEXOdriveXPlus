@@ -346,7 +346,8 @@ def test_gpu_slots_and_individual_gaps_separate_from_panel_status(gap, remaining
   ('request_thread_ns', 0), ('hash_thread_ns', 0), ('reset_submitted', 0), ('reset_progress_offset_ns', 1),
   ('engine_done_offset_ns', 1), ('readback_start_offset_ns', 1), ('readback_ready_offset_ns', 1),
   ('readback_submit_offset_ns', 1), ('readback_sync_offset_ns', 1), ('readback_submitted', 1),
-  ('reply_copy_offset_ns', 1), ('reply_copied_offset_ns', 1), ('reply_decode_offset_ns', 1),
+  ('reply_copy_offset_ns', 1), ('reply_copied_offset_ns', 1), ('reply_ready_offset_ns', 1),
+  ('reply_received_offset_ns', 1), ('reply_decode_offset_ns', 1),
   ('hash_start_offset_ns', 1), ('finished_offset_ns', 1), ('hash_offset_ns', 0), ('reset_offset_ns', 0), ('launch_offset_ns', 1), ('returned_offset_ns', 1),
   ('copy_thread_ns', 0), ('compare_thread_ns', 0), ('terminal_offset_ns', 1), ('audited_offset_ns', 1), ('compared_offset_ns', 1),
   ('stimulus_offset_ns', -1), ('history_read_offset_ns', 0), ('stimulus_hash_offset_ns', 1),
@@ -372,7 +373,8 @@ def test_cli_rechecks_paced_evidence_after_transport(key, value, capsys):
   assert '9,001회 통과' not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize('boundary', ['stimulus_offset_ns', 'history_read_offset_ns', 'stimulus_hash_offset_ns',
+@pytest.mark.parametrize('boundary', ['reply_ready_offset_ns', 'reply_received_offset_ns',
+                                      'stimulus_offset_ns', 'history_read_offset_ns', 'stimulus_hash_offset_ns',
                                       'wait_offset_ns', 'dispatch_offset_ns', 'send_start_offset_ns', 'client_start_offset_ns',
                                       'send_copy_offset_ns', 'send_offset_ns',
                                       'copy_begin_offset_ns', 'copy_image_offset_ns', 'copy_second_offset_ns', 'copy_state_offset_ns', 'copy_end_offset_ns',
@@ -401,6 +403,8 @@ def test_failure_offsets_survive_worker_summary_and_block_a_stale_pass(capsys, b
     text = capsys.readouterr().out
     assert ('로컬 수신 버퍼 복사 직전' in text) == (boundary == 'copy_begin_offset_ns')
     assert ('카메라 바이트 복사 직전' in text) == (boundary == 'copy_image_offset_ns')
+    assert ('응답 송신 처리 완료' in text) == (boundary == 'reply_ready_offset_ns')
+    assert ('응답 프레임 수신 확인 후' in text) == (boundary == 'reply_received_offset_ns')
     assert ('독립 입력 생성 후' in text) == (boundary == 'stimulus_offset_ns')
     assert ('CPU 원본 이력 읽기 후' in text) == (boundary == 'history_read_offset_ns')
     assert ('독립 입력 지문 계산 후' in text) == (boundary == 'stimulus_hash_offset_ns')

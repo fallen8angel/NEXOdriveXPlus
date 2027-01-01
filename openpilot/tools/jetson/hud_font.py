@@ -107,6 +107,27 @@ def _upload_strip(gl, texture, y, width, rows, alpha, check):
   return not gl.glGetError() and check.startswith(alpha, 0, count)
 
 
+def _white_alpha(pair, alpha):
+  """Extract alpha without allocating another strip or accepting nonwhite pixels."""
+  import numpy as np
+  if pair.dtype != np.uint8 or pair.shape != (alpha.size, 2) or not alpha.size:
+    return False
+  if not pair.flags.c_contiguous:
+    # The lane icon supplies separate red and alpha columns of an RGBA image.
+    if pair[:, 0].min() != 255:
+      return False
+    alpha[:] = pair[:, 1]
+  else:
+    # Gray is the low byte in each little-endian word. AND keeps all eight
+    # bits set only if every gray value is 255, independently of alpha.
+    words = pair.reshape(-1).view('<u2')
+    if np.bitwise_and.reduce(words, initial=255) != 255:
+      return False
+    # Shifting a uint16 by eight guarantees the result fits in uint8.
+    np.right_shift(words, 8, out=alpha, casting='unsafe')
+  return True
+
+
 def _copy_mask(gl, source, dest, height, pixels=None, size=None):
   import numpy as np  # Already loaded by cluster_renderer.
   # Bounded strips avoid a second 64 MiB host copy. Width is aligned for all
@@ -137,9 +158,8 @@ def _copy_mask(gl, source, dest, height, pixels=None, size=None):
         gl.glGetTextureSubImage(source, 0, 0, y, 0, width, rows, 1, RG, UBYTE, pair.nbytes, pair.ctypes.data)
       else:
         pair = pixels[y*width:y*width + count]
-      if gl.glGetError() or pair[:, 0].min() != 255:
+      if gl.glGetError() or not _white_alpha(pair, alpha):
         return False
-      alpha[:] = pair[:, 1]
     if y >= height:
       if y + rows == source_height:
         tail = alpha[-4*width:].copy()
@@ -445,11 +465,10 @@ def defer_latin(renderer, rl):
       # Reuse one alpha strip for the pinned font (largest crop 22,040 pixels).
       count = image.width*image.height
       pixels = np.frombuffer(rl.ffi.buffer(image.data, 2*count), np.uint8)
-      if pixels[::2].min() != 255:
-        return
       if scratch.size < count:
         scratch = np.empty(count, np.uint8)
-      scratch[:count] = pixels[1::2]
+      if not _white_alpha(pixels.reshape(-1, 2), scratch[:count]):
+        return
       # Each glyph is independent. Short runs of flat alpha need neither
       # a 32 KiB history nor a full default DEFLATE hash table.
       encoder = zlib.compressobj(1, wbits=11, memLevel=5, strategy=zlib.Z_RLE)

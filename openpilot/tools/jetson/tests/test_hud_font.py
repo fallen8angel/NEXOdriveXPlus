@@ -1024,3 +1024,24 @@ def test_bitmap_rectangles_fill_one_owned_block(monkeypatch, fault):
   finally:
     lib.MemFree(font.recs)
     lib.MemFree(font.glyphs)
+
+
+@pytest.mark.parametrize('layout', ['packed', 'odd_address', 'lane'])
+def test_white_atlas_keeps_each_alpha_and_rejects_any_lost_white_bit(layout):
+  n = 257
+  pixels = np.zeros(4*n + 1, np.uint8)
+  pair = pixels[:4*n].reshape(n, 4)[:, ::3] if layout == 'lane' else pixels[int(layout == 'odd_address'):][:n*2].reshape(n, 2)
+  pair[:, 0] = 255
+  pair[:, 1] = np.arange(n, dtype=np.uint8)
+  source = pixels.tobytes()
+  alpha = np.empty(n, np.uint8)
+  assert atlas._white_alpha(pair, alpha) and alpha.tobytes() == bytes(range(256)) + b'\0'
+  assert pixels.tobytes() == source
+  alpha.fill(37)
+  for position in (0, 128, 256):
+    for bit in range(8):
+      pair[position, 0] = 255 ^ (1 << bit)
+      assert not atlas._white_alpha(pair, alpha) and np.all(alpha == 37)
+    pair[position, 0] = 255
+  assert not atlas._white_alpha(pair[:-1], alpha)
+  assert not atlas._white_alpha(pair.astype(np.uint16), alpha)

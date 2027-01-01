@@ -1252,7 +1252,8 @@ _REQUEST_TIMES = ('send_start_offset_ns', 'client_start_offset_ns', 'send_offset
                   'input_first_plane_offset_ns', 'input_image_checked_offset_ns', 'input_checked_offset_ns',
                   'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
                   'img_gather_offset_ns', 'big_img_gather_offset_ns', 'queue_end_offset_ns')
-_REPLY_TIMES = ('reply_copy_offset_ns', 'reply_copied_offset_ns', 'reply_decode_offset_ns')
+_REPLY_TIMES = ('reply_copy_offset_ns', 'reply_copied_offset_ns', 'reply_ready_offset_ns',
+                'reply_received_offset_ns', 'reply_decode_offset_ns')
 TIMING_FAILURE_KEYS = ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
                        'copy_begin_offset_ns', 'copy_image_offset_ns', 'copy_second_offset_ns', 'copy_state_offset_ns', 'copy_end_offset_ns',
                        'copy_thread_ns', 'compare_thread_ns', 'terminal_offset_ns',
@@ -1828,8 +1829,8 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     if stimulus is not None:
       if len(reply_stamps) != len(_REPLY_TIMES):
         raise ValueError('Incomplete FE Jetlink reply timing')
-      copying, copied, decoded = reply_stamps
-      reply_ordered = finished <= copying <= copied <= decoded <= returned
+      copying, copied, ready, received, decoded = reply_stamps
+      reply_ordered = finished <= copying <= copied <= ready <= received <= decoded <= returned
       requests += 1
       resets += int(stimulus[2])
       if (type(link.completed) is not int or link.completed != requests

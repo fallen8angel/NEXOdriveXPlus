@@ -256,23 +256,28 @@ def test_pending_allocation_uses_ram_after_inflight_sample(monkeypatch, fault):
   assert samples.get('incomplete', False) is (fault == 'missing')
 
 
-@pytest.mark.parametrize('fault', ('sampled', 'lost', 'current', 'exact', 'timeout'))
-def test_reserve_after_last_plan_hash(runtime, monkeypatch, fault):  # noqa: F811
+@pytest.mark.parametrize('boundary', (2, 3), ids=['before_deserialize', 'before_unmap'])
+@pytest.mark.parametrize('fault', ('sampled', 'lost', 'current', 'exact', 'timeout', 'replaced'))
+def test_reserve_after_last_plan_hash(runtime, monkeypatch, fault, boundary):  # noqa: F811
   from openpilot.tools.jetson import engine_experiments, nexo_n16_candidate_supervisor as supervisor, trt_observation
   floor = supervisor.RUNTIME_FLOOR
   expected = hashlib.sha256(runtime.plan.read_bytes()).hexdigest()
-  events = runtime.events
+  events, maps = runtime.events, []
+  before = ['hash', 'plan', 'hash']
+  after = before + ['deserialize', 'deserialized', 'hash']
+  stop = before if boundary == 2 else after
   samples = engine_experiments._BuildSamples()
   samples.update(samples=1, host_memavailable_min_bytes=3 << 30)
 
   def read():
-    if fault == 'current' and events.count('hash') == 2:
-      return dict(MemAvailable_bytes=floor - 1024)
+    if events.count('hash') == boundary and not maps[-1].closed:
+      return dict(MemAvailable_bytes=floor - 1024 * (fault == 'current'))
     return dict(MemAvailable_bytes=3 << 30)
 
   def digest(view):
     events.append('hash')
-    if events.count('hash') == 2:
+    maps.append(view)
+    if events.count('hash') == boundary:
       samples.update(samples=2, incomplete=fault == 'lost', host_memavailable_min_bytes=floor - 1024 * (fault == 'sampled'))
     return hashlib.sha256(view)
 
@@ -284,8 +289,13 @@ def test_reserve_after_last_plan_hash(runtime, monkeypatch, fault):  # noqa: F81
     return object()
 
   def budget():
-    if fault == 'timeout' and events.count('hash') == 2:
-      raise TimeoutError('expired during second hash')
+    if events.count('hash') == boundary:
+      if fault == 'timeout':
+        raise TimeoutError('expired during plan hash')
+      if fault == 'replaced':
+        # A wait on the sampler can overlap a byte-identical replacement.
+        old = runtime.plan.rename(runtime.plan.with_suffix('.old'))
+        runtime.plan.write_bytes(old.read_bytes())
 
   observe.fe_load_samples = samples
   observe.check_budget = budget
@@ -294,19 +304,24 @@ def test_reserve_after_last_plan_hash(runtime, monkeypatch, fault):  # noqa: F81
   native = SimpleNamespace(deserialize_cuda_engine=deserialize)
   if fault == 'exact':
     trt_observation._load_fe_plan(native, runtime.plan, expected, observe, reserve_map=True)
-    assert events == ['hash', 'plan', 'hash', 'deserialize', 'deserialized', 'hash']
-  elif fault == 'timeout':
-    with pytest.raises(TimeoutError, match='second hash'):
+    assert events == after
+  elif fault == 'replaced':
+    with pytest.raises(ValueError, match='metadata changed'):
       trt_observation._load_fe_plan(native, runtime.plan, expected, observe, reserve_map=True)
-    assert events == ['hash', 'plan', 'hash']
+    assert events == stop
+  elif fault == 'timeout':
+    with pytest.raises(TimeoutError, match='plan hash'):
+      trt_observation._load_fe_plan(native, runtime.plan, expected, observe, reserve_map=True)
+    assert events == stop
   else:
     with pytest.raises(MemoryError, match='2 GiB'):
       trt_observation._load_fe_plan(native, runtime.plan, expected, observe, reserve_map=True)
-    assert events == ['hash', 'plan', 'hash']
+    assert events == stop
     if fault == 'current':
       # The diagnostic survives recovery but does not supply either of
       # the two required sampler reads.
       assert samples['samples'] == 2 and samples['host_memavailable_min_bytes'] == floor - 1024
+  assert all(m.closed for m in maps) and not runtime.live
 
 
 @pytest.mark.parametrize('blocked', ('plan', 'deserialized', 'context', None))

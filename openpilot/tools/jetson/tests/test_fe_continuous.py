@@ -1398,8 +1398,9 @@ def test_gather_deadline_frame_498(small_spec, monkeypatch, fault):
   assert result['continuous_checks_passed'] is (fault == 'ok')
   if fault == 'ok':
     assert calls == 499
-    assert boundaries[-6:] == ['img_gather_offset_ns', 'big_img_gather_offset_ns', 'queue_end_offset_ns',
-                               'reply_copy_offset_ns', 'reply_copied_offset_ns', 'reply_decode_offset_ns']
+    assert boundaries[-8:] == ['img_gather_offset_ns', 'big_img_gather_offset_ns', 'queue_end_offset_ns',
+                               'reply_copy_offset_ns', 'reply_copied_offset_ns', 'reply_ready_offset_ns',
+                               'reply_received_offset_ns', 'reply_decode_offset_ns']
     return
   assert result['timing_failure_frame'] == 498 and result['late'] == 1
   assert calls == result['io_readbacks'] == result['jetlink_frames'] == 497
@@ -2360,7 +2361,7 @@ def test_frame_46_stops_before_copying_an_expired_body(small_spec, monkeypatch, 
   assert 'copy_end_offset_ns' not in result and 'send_offset_ns' not in result and 'queue_start_offset_ns' not in result
 
 
-@pytest.mark.parametrize('stage', ['copy', 'copied', 'decode'])
+@pytest.mark.parametrize('stage', ['copy', 'copied', 'ready', 'received', 'decode'])
 @pytest.mark.parametrize('delay', [48_000_000, -1, 47_999_999])
 def test_reply_clock_cannot_recover_before_return(small_spec, monkeypatch, stage, delay):
   """A temporary deadline crossing or clock reversal must survive output auditing."""
@@ -2385,7 +2386,7 @@ def test_reply_clock_cannot_recover_before_return(small_spec, monkeypatch, stage
 
   def send(stream, parts):
     nonlocal now
-    if calls != 29 or stage == 'decode':
+    if calls != 29 or stage not in ('copy', 'copied'):
       return write(stream, parts)
 
     def timed():
@@ -2401,11 +2402,32 @@ def test_reply_clock_cannot_recover_before_return(small_spec, monkeypatch, stage
       now -= delay
     return sent
 
+  handle, recv = fe_jetlink.Session.handle, fe_jetlink._Loop.recv
+
+  def respond(session, request):
+    nonlocal now
+    result = handle(session, request)
+    if calls == 29 and stage == 'ready':
+      now += delay
+    return result
+
+  def read(stream, *args, **kw):
+    nonlocal now
+    if calls == 29 and stage == 'received':
+      now += delay
+    msg = recv(stream, *args, **kw)
+    if calls == 29 and stage == 'received' and delay != 47_999_999:
+      now -= delay
+    return msg
+
   def decode(client, seq):
     nonlocal now
+    if calls == 29 and stage == 'ready' and delay != 47_999_999:
+      now -= delay
+    wire = receive(client, seq)
     if calls == 29 and stage == 'decode':
       now += delay
-    return receive(client, seq)
+    return wire
 
   verify = fe_jetlink.Replay._verify_history
   def check(link, fid):
@@ -2418,6 +2440,8 @@ def test_reply_clock_cannot_recover_before_return(small_spec, monkeypatch, stage
   run.io_readbacks = lambda: calls
   monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
   monkeypatch.setattr(fe_jetlink._Loop, '_write', send)
+  monkeypatch.setattr(fe_jetlink.Session, 'handle', respond)
+  monkeypatch.setattr(fe_jetlink._Loop, 'recv', read)
   monkeypatch.setattr(fe_jetlink.JetlinkClient, 'infer_end', decode)
   monkeypatch.setattr(fe_jetlink.Replay, '_verify_history', check)
   result = bench.paced_continuous(small_spec, saved, run, plan_sha256='c'*64, sleep=wait, deadline_ns=960 * 10**9)

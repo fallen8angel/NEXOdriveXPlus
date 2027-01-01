@@ -178,6 +178,11 @@ def _load_fe_plan(runtime, path, expected, on_fe_load=None, *, reserve_map=False
         # Account for simultaneous plan and engine residency before unmapping.
         on_fe_load('deserialized')
       verify(view)
+      if reserve_map:
+        # Hashing can fault plan pages back in alongside the loaded engine.
+        # Check before unmapping can hide a transient low or lost sample.
+        _reserve_fe_step(0, on_fe_load)
+        verify_metadata()
     return engine
 
 
