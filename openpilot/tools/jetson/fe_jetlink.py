@@ -95,7 +95,7 @@ class _Loop(StreamTransport):
     self._desynced = True
 
 
-def _check_input_bytes(buf, payload, image, state):
+def _check_input_bytes(buf, payload, image, state, checkpoint=None):
   # One frame starts at byte zero in the synchronous loop. Bind the parsed
   # view to that exact byte range before comparing in-place on the bytearray.
   # startswith uses a bounded byte comparison without a per-word bool array.
@@ -110,6 +110,10 @@ def _check_input_bytes(buf, payload, image, state):
     if not buf.startswith(source, offset, end):
       raise LinkError('FE Jetlink input bytes changed')
     offset = end
+    # A slow image comparison must not start another read of state bytes
+    # after expiry, even before advancing the feedback queues.
+    if source is image and checkpoint is not None:
+      checkpoint('input_image_checked_offset_ns')
   if offset != P.HEADER_SIZE + payload.nbytes:
     raise LinkError('Unexpected FE Jetlink input size')
 
@@ -282,7 +286,7 @@ class Replay:
         checkpoint('request_header_offset_ns')
       # Queuing samples only some history rows and rounds FP32 to FP16.
       # Check both camera planes and every FP32 word, including signed zero.
-      _check_input_bytes(stream.rx.buf, request.payload, image, state)
+      _check_input_bytes(stream.rx.buf, request.payload, image, state, checkpoint)
       if checkpoint is not None:
         checkpoint('input_checked_offset_ns')
       # Session builds both camera and packed FP32 views directly on this

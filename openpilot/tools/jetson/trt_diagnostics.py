@@ -19,6 +19,7 @@ PROFILE = 'nexo-trt-diagnostics-v1'
 MODEL_SHA = 'f73a9e535523d5e9acb9e642c64e33d631825dc8ba74123757d107cedd047bb5'
 BUILD_SHA = '35e9a5f57b1a875ce5d8acac2a3e774051351a38fcd3738f99663628a3c6bba8'
 _capture = ContextVar('nexo_trt_capture', default=None)
+_CLOSED_TAIL = deque(maxlen=0)
 RUNTIME = Path('/opt/carrot-jetlink')
 
 
@@ -238,6 +239,9 @@ def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, 
   if getattr(installed, 'nexo_diagnostics', None) == profile and getattr(installed, 'nexo_summary', None) is summary:
     return
   original = getattr(installed, 'nexo_original', installed)
+  fe_replay = profile == 'nexo-experiment-fe_gelu_replay'
+  if fe_replay:
+    from openpilot.tools.jetson.trt_observation import _clear_load_frames
 
   class Logger(trt.ILogger):
     WARNING = trt.Logger.WARNING
@@ -249,9 +253,9 @@ def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, 
       self.fallback = trt.Logger(severity)
 
     def log(self, severity, message):
-      if self.capture is not None:
+      if self.capture is not None and self.capture['tail'] is not _CLOSED_TAIL:
         self.capture['count'] += 1
-        if summary is not None and profile == 'nexo-experiment-fe_gelu_replay':
+        if summary is not None and fe_replay:
           entry = _TailEntry(str(severity), str(message))
         else:
           entry = {'severity': str(severity), 'message': str(message)[:2000]}
@@ -292,7 +296,7 @@ def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, 
         config.clear_flag(trt.BuilderFlag.FP16)
         return config
       def build_serialized_network(self, network, config):
-        if profile == 'nexo-experiment-fe_gelu_replay':
+        if fe_replay:
           # Check actual TensorRT 10.3 readbacks at the last native boundary.
           # None is not a confirmed disabled flag, nor is True a thread count.
           limits = ((self.max_threads, 1), (config.max_aux_streams, 0), (config.builder_optimization_level, 1),
@@ -304,7 +308,7 @@ def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, 
               or config.get_flag(flags.DISABLE_COMPILATION_CACHE) is not True or config.get_flag(flags.DISABLE_TIMING_CACHE) is not False):
             raise RuntimeError('FE effective memory or precision settings changed before build')
         plan = self.builder.build_serialized_network(network, config)
-        if profile == 'nexo-experiment-fe_gelu_replay' and plan is not None:
+        if fe_replay and plan is not None:
           # Still holding the native network and serialized plan. Jetlink's
           # final progress callback runs only after it has written the plan.
           report = _capture.get()['report']
@@ -338,7 +342,7 @@ def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, 
     # Exactly the existing sizing policy, sampled once and passed to upstream.
     workspace = vendor.workspace_bytes() if workspace is None else workspace
     events = {'count': 0, 'tail': deque(maxlen=2000), 'warnings': deque(maxlen=200)}
-    if profile == 'nexo-experiment-fe_gelu_replay':
+    if fe_replay:
       if not callable(report):
         raise ValueError('Missing FE build checkpoint observer')
       events['report'] = report
@@ -367,8 +371,14 @@ def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, 
                         workspace=workspace, meta_extra=meta_extra, timing_cache=timing_cache)
       details['state'] = 'built'  # Serialization only; protected runtime probe still must pass.
       return result
-    except Exception as exc:
-      details.update(state='failed', error=f'{type(exc).__name__}: {exc}'[:4000])
+    except BaseException as exc:
+      if fe_replay:
+        # A failed serialization or staged write can pin the native network
+        # and plan in the traceback through the final diagnostics and beyond.
+        # Release completed builder frames as in the FE loader, even on cancel.
+        _clear_load_frames(exc)
+      if isinstance(exc, Exception):
+        details.update(state='failed', error=f'{type(exc).__name__}: {exc}'[:4000])
       raise
     finally:
       _capture.reset(token)
@@ -381,13 +391,29 @@ def instrument_builder(vendor, trt, *, analysis=analyze_model, profile=PROFILE, 
             events['log_error'] = type(error).__name__
         details.update(full_log_bytes=events['log_bytes'], full_log_truncated=events['log_truncated'],
                        full_log_error=events.get('log_error'))
-      details.update(elapsed_seconds=round(time.monotonic() - started, 1),
-                     message_count=events['count'], log_tail=list(events['tail']),
-                     warning_error_tail=list(events['warnings']),
-                     truncated=events['count'] > len(events['tail']))
-      if details['state'] == 'failed':
-        details['failure_diagnosis'] = classify_failure(details.get('error'), list(events['warnings']) + list(events['tail']))
-      save(destination, details)
+      try:
+        details.update(elapsed_seconds=round(time.monotonic() - started, 1),
+                       message_count=events['count'], log_tail=list(events['tail']),
+                       warning_error_tail=list(events['warnings']),
+                       truncated=events['count'] > len(events['tail']))
+        if details['state'] == 'failed':
+          details['failure_diagnosis'] = classify_failure(details.get('error'), details['warning_error_tail'] + details['log_tail'])
+        save(destination, details)
+      except (MemoryError, OSError) as exc:
+        # Never mask a native failure or cancellation with a second error.
+        # A completed engine still requires the entire final diagnostic.
+        if not fe_replay:
+          raise
+        _clear_load_frames(exc)
+        if details['state'] == 'built':
+          raise
+      finally:
+        if fe_replay:
+          # A plugin may retain the logger after the build. Late messages
+          # still reach the native console but must not refill either tail.
+          events['tail'] = events['warnings'] = _CLOSED_TAIL
+          events.pop('report', None)
+          details = report = None  # This frame can outlive a failed build.
   build.nexo_summary = summary
   build.nexo_diagnostics = profile
   build.nexo_original = original

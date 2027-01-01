@@ -7070,7 +7070,7 @@ def ai_usb_fd(iface, target):
 
 
 @contextmanager
-def bulk_host(ids):
+def bulk_host(ids, *, expected=None):
   import usb1
   from socket import if_nametoindex
   from openpilot.selfdrive.modeld.jetlink import protocol as wire
@@ -7091,6 +7091,10 @@ def bulk_host(ids):
   index = if_nametoindex(iface)
   net = Path('/sys/class/net') / iface / 'device'
   target = bulk_target(net, ids)
+  # The seed claim is released while the CPU computes its reference. Match
+  # the original host route and all endpoint owners before reopening libusb.
+  mapping = (ids, iface, index, target)
+  require(expected is None or expected == mapping, 'USB mapping changed since bulk challenge')
   bus, address, config, interface, ep_in, ep_out = target[:6]
   from contextlib import ExitStack
   with usb1.USBContext() as context, ExitStack() as scope:
@@ -7123,6 +7127,7 @@ def bulk_host(ids):
         check_claim()
         link = TimedBulk(handle, timeout_ms=OUTAGE_MS, interface=interface, ep_in=ep_in, ep_out=ep_out)
         link.wire_protocol = wire
+        link.mapping = mapping
         yield link
         # Release hides a lost usbfs binding, so also sample while still claimed.
         check_claim()
@@ -7363,7 +7368,7 @@ def bulk_io(ids, secret, opener=bulk_endpoints):
 
 
 @contextmanager
-def bulk_ready(progress):
+def bulk_ready(progress, *, replay=False):
   """Open before advertising the NCM port so SSH delivers host failures instead of a TCP EOF."""
   from contextlib import ExitStack
   with ExitStack() as scope:
@@ -7371,7 +7376,10 @@ def bulk_ready(progress):
     if HOME_BULK:
       progress['phase'] = 'bulk_host_open'
       try:
-        stream = scope.enter_context(bulk_host(HOME_BULK))
+        # An unsuccessful reopen also consumes the challenge.
+        expected = progress.pop('bulk_mapping', None)
+        require((expected is not None) == replay, 'Missing or repeated bulk challenge')
+        stream = scope.enter_context(bulk_host(HOME_BULK, expected=expected))
       except Exception as exc:
         code = getattr(exc, 'value', None) or getattr(exc, 'errno', None)
         reason = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else type(exc).__name__
@@ -7380,6 +7388,9 @@ def bulk_ready(progress):
     yield stream
     if stream is not None:
       progress['phase'] = 'bulk_host_release'
+  # Only retain a seed mapping after the challenge and clean release.
+  if stream is not None and not replay:
+    progress['bulk_mapping'] = stream.mapping
 
 
 def bulk_reply(stream, secret, seq, payload, until, panel=None):
@@ -11641,7 +11652,7 @@ def native_usb_trial(release, progress):
     with ExitStack() as scope:
       if JETLINK_PANEL and HOME_BULK:
         # Dedicated bulk carries authenticated raw images, never NCM strips.
-        stream = scope.enter_context(bulk_ready(progress))
+        stream = scope.enter_context(bulk_ready(progress, replay=True))
       else:
         checksum, crc_report = home_receiver_crc() if JETLINK_PANEL and HOME_HUD and key == 'native_tuned' else (None, None)
         restore = scope.enter_context(usb_decode(strips=tuned, reuse=tuned and key == 'native_tuned', checksum=checksum))

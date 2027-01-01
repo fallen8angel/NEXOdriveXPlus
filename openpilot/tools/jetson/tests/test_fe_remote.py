@@ -226,3 +226,62 @@ def test_missing_renderer_row_does_not_bridge_hud_counters(lost, reason, capsys)
   out = capsys.readouterr().out
   assert reason in out and ('108.500초' if lost == 'gap' else '105.500초') in out
   assert 'private diagnostic' not in out
+
+
+@pytest.mark.parametrize('fault', ['none', 'late', 'reverse', 'missing', 'final_low'])
+def test_inspection_pairs_low_water_with_hud_without_credit(monkeypatch, capsys, fault):
+  from openpilot.tools.jetson import engine_experiments, hud_memory
+  minimum = supervisor.START_MIN
+  # A 120 MiB + 1 KiB deficit precedes three valid samples. The
+  # independent final reading must still reject a 1 KiB shortfall.
+  samples = iter([minimum-1024, minimum-(120 << 20)-1024, minimum, minimum, minimum,
+                  minimum - (1024 if fault == 'final_low' else 0)])
+  now = 0
+  def read():
+    return dict(MemAvailable_bytes=next(samples), MemTotal_bytes=8 << 30)
+  def counters():
+    nonlocal now
+    now += {'late': 25_000_001, 'reverse': -1}.get(fault, 25_000_000)
+    if fault == 'missing':
+      raise OSError()
+    return dict(hud_anon_kb=241000, boot_anon_kb=39000)
+  def sleep(seconds):
+    nonlocal now
+    now += round(seconds * 1e9)
+  def wait(*args, **kwargs):
+    return supervisor.wait_for_headroom(*args, **kwargs, clock=lambda: now/1e9, sleep=sleep)
+  lease = SimpleNamespace(start=lambda: None, allowed=lambda: True, close=lambda: True, failure=False)
+  mock = SimpleNamespace(GuardLease=lambda _: lease, wait_for_headroom=wait, DISK_MIN=4096 << 20, START_MIN=minimum)
+  monkeypatch.setattr(engine_experiments, 'fe_host_memory', read)
+  monkeypatch.setattr(hud_memory, 'service_counters', counters)
+  monkeypatch.setattr(fe_study, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  monkeypatch.setattr(fe_study, 'reverse', lambda port: port)
+  monkeypatch.setattr(fe_study, 'shutil', SimpleNamespace(disk_usage=lambda _: SimpleNamespace(free=4096 << 20)))
+  report = dict(required_mib=6656)
+  args = mock, lambda: True, None, 22, report
+  if fault == 'final_low':
+    with pytest.raises(fe_study.Blocked, match='RAM_RESERVE'):
+      fe_study.inspect_memory(*args)
+    assert report['ram_mib'] == 6655
+  else:
+    fe_study.inspect_memory(*args)
+  assert report['stable_samples'] == 3 and report['memory_samples'] == 5
+  low = report['wait_ram']['minimum']
+  assert low['available_bytes'] == minimum - (120 << 20) - 1024
+  assert low['index'] == 2
+  assert ('hud_anon_kb' in low) == (fault in ('none', 'final_low'))
+  with pytest.raises(fe_bench.Stop):
+    fe_bench.summarize(dict(report, reason='RAM_RESERVE'), False, wait_memory=True)
+  text = capsys.readouterr().out
+  assert '최대 부족량 올림 121 MiB' in text
+  assert ('241000' in text and '39000' in text) == (fault in ('none', 'final_low'))
+
+
+@pytest.mark.parametrize('change', [dict(index=True), dict(index=5), dict(index=1), dict(available_bytes=7 << 30),
+                                    dict(available_bytes=True), dict(available_bytes=0), dict(available_bytes=123.0)])
+def test_bad_wait_samples_cannot_claim_a_shortfall(capsys, change):
+  rows = dict(first=dict(index=1, available_bytes=6656 << 20), last=dict(index=4, available_bytes=6657 << 20),
+              minimum=dict(index=2, available_bytes=6536 << 20))
+  rows['minimum'].update(change)
+  fe_bench._wait_memory_report(dict(memory_samples=4, required_mib=6656, wait_ram=rows))
+  assert capsys.readouterr().out == ''

@@ -34,13 +34,13 @@ def test_runtime_checks_builder_without_loading_trial(tmp_path, monkeypatch, fau
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b'changed' if path.name == fault else blob.encode())
   reads = []
-  read = audit.read_bounded
+  read = study._runtime_bytes
   def counted(path):
     reads.append(path)
     return read(path)
   monkeypatch.setitem(sys.modules, 'openpilot.tools.jetson.nexo_n16_trt_trial', None)
   monkeypatch.setattr(staging, 'protected_data', lambda _: None)
-  monkeypatch.setattr(audit, 'read_bounded', counted)
+  monkeypatch.setattr(study, '_runtime_bytes', counted)
   monkeypatch.setattr(audit, 'blob_id', bytes.decode)
   with pytest.raises(study.Blocked if fault else ValueError) as error:
     study.check_runtime(tmp_path, release, {})
@@ -51,6 +51,33 @@ def test_runtime_checks_builder_without_loading_trial(tmp_path, monkeypatch, fau
     assert reads[-1] == release/audit.VENDOR/'queues.py'
     assert reads[1:-1] == [release/audit.VENDOR/name for name in audit.BLOBS]
   assert reads.count(manifest) == 1
+
+
+@pytest.mark.parametrize('case', ['valid', 'maximum', 'oversized', 'symlink', 'changed', 'truncated'])
+def test_runtime_reads_only_file_size_and_eof_probe(tmp_path, monkeypatch, case):
+  from openpilot.tools.jetson.nexo_n16_upstream_audit import MAX_BYTES
+  path = tmp_path/'NEXO_RUNTIME.json'
+  size = dict(maximum=MAX_BYTES, oversized=MAX_BYTES + 1).get(case, 127)
+  data = b'{}' + b' ' * (size - 2)
+  path.write_bytes(data)
+  if case == 'symlink':
+    path.rename(tmp_path/'target')
+    path.symlink_to(tmp_path/'target')
+  prefix = study._prefix
+  def read(path, requested, before):
+    assert requested == before.st_size + 1
+    assert case != 'oversized'
+    content = prefix(path, requested, before)
+    if case == 'changed':
+      path.rename(tmp_path/'old')
+      path.write_bytes(content)
+    return content[:-1] if case == 'truncated' else content
+  monkeypatch.setattr(study, '_prefix', read)
+  if case in ('valid', 'maximum'):
+    assert study._runtime_bytes(path) == data
+  else:
+    with pytest.raises(ValueError):
+      study._runtime_bytes(path)
 
 
 def test_payload_is_bound_to_complete_sources(monkeypatch):

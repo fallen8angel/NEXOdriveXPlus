@@ -187,3 +187,102 @@ def test_fe_long_native_logs_stay_bounded_and_preserve_exact_evidence(builder): 
   assert verbose.endswith(('4 ' + line(2009) + '\n').encode())
   if retained:
     assert retained[0] < 2 << 20
+
+
+@pytest.mark.parametrize('failure', ['serialize', 'move', 'nested', 'cancel', 'ok', 'cancel_disk', 'move_oom', 'ok_oom'])
+def test_fe_drops_builder_allocations_before_final_diagnostic(builder, monkeypatch, failure):  # noqa: F811
+  from types import SimpleNamespace
+  import weakref
+  from jetlink import onnx_patch
+
+  vendor, trt, destination = builder['vendor'], builder['trt'], builder['destination']
+  live, observed, retained, loggers, entries = [], [], [], [], []
+  failure, _, diagnostic_error = failure.partition('_')
+
+  class Buffer(bytearray):
+    num_layers = 1
+
+  def allocate():
+    block = Buffer(1 << 20)
+    live.append(weakref.ref(block))
+    return block
+
+  class Entry(diag._TailEntry):
+    def __init__(self, *args):
+      super().__init__(*args)
+      entries.append(weakref.ref(self))
+
+  class Summary(diag.BuildSummary):
+    def save(self, target, details):
+      if live:
+        observed.append(sum(len(ref()) for ref in live if ref() is not None))
+        if diagnostic_error == 'disk':
+          raise OSError('diagnostic disk full')
+        if diagnostic_error == 'oom':
+          raise MemoryError('diagnostic allocation failed')
+      super().save(target, details)
+
+  class Native(trt.Builder):
+    def create_network(self, flags):
+      return allocate()
+
+    def build_serialized_network(self, network, config):
+      loggers.append(self.logger)
+      self.logger.log(1, 'simulated warning')
+      plan = allocate()
+      if failure in ('move', 'ok'):
+        return plan
+      try:
+        raise MemoryError('simulated tactic allocation failure')
+      except MemoryError as error:
+        retained.append(error)
+        if failure == 'nested':
+          raise RuntimeError('simulated build failure') from None
+        if failure == 'cancel':
+          raise KeyboardInterrupt('simulated cancellation') from error
+        raise
+
+  def interrupted(source, target):
+    assert Path(source).stat().st_size == 1 << 20
+    raise OSError('simulated plan move failure')
+
+  # Keep the pinned builder's call stack, staged write and diagnostic path.
+  monkeypatch.setattr(onnx_patch, 'patch_file', lambda src, dst: Path(dst).write_bytes(b''))
+  monkeypatch.setattr(diag, '_TailEntry', Entry)
+  monkeypatch.setattr(trt, 'Builder', Native)
+  if failure == 'move':
+    monkeypatch.setattr(vendor, 'shutil', SimpleNamespace(move=interrupted))
+  summary = Summary()
+  diag.instrument_builder(vendor, trt, profile='nexo-experiment-fe_gelu_replay', analysis=lambda _: {}, summary=summary)
+
+  def run():
+    return vendor.build_engine('unused', destination, report=lambda *args: None, fp16=False, workspace=256 << 20)
+
+  if failure == 'ok' and diagnostic_error:
+    with pytest.raises(MemoryError, match='diagnostic allocation') as raised:
+      run()
+    retained.append(raised.value)
+  elif failure == 'ok':
+    assert run() == destination and destination.stat().st_size == 1 << 20
+  else:
+    kind = {'serialize': MemoryError, 'move': OSError, 'nested': RuntimeError, 'cancel': KeyboardInterrupt}[failure]
+    with pytest.raises(kind, match='simulated') as raised:
+      run()
+    retained.append(raised.value)
+    assert not destination.exists() and all(error.__traceback__ is not None for error in retained)
+  assert len(live) == 2 and observed == [0]
+  assert all(ref() is None for ref in live)
+  # Neither a retained plugin logger nor an exception should keep the tail.
+  path = destination.with_suffix('.build.json')
+  if diagnostic_error:
+    assert summary.verified(path) is None and json.loads(path.read_bytes())['state'] == 'building'
+  else:
+    assert json.loads(path.read_bytes())['warning_error_tail'] == [dict(severity='1', message='simulated warning')]
+  loggers[0].log(1, 'late warning')
+  assert builder['console'] == ['simulated warning', 'late warning']
+  assert entries and all(ref() is None for ref in entries)
+  evidence = summary.verified(path)
+  if failure == 'cancel' or diagnostic_error:
+    assert evidence is None
+  else:
+    assert (evidence['failure_diagnosis'] is None) == (failure == 'ok')

@@ -35,7 +35,7 @@ def require(ok, reason):
 
 def verify_vendor_files(vendor, *, builder_files=()):
   """Pin both FE history and the CUDA teardown wrapper used by the isolated experiment."""
-  from openpilot.tools.jetson.nexo_n16_upstream_audit import blob_id, read_bounded
+  from openpilot.tools.jetson.nexo_n16_upstream_audit import blob_id
   for name, blob in (*builder_files,
                      ('queues.py', '87095fc02fe557628f18493ac02100295a05e9c2'),
                      ('client.py', '86a2a3d880907498fa3424eab8e078504e8329ac'),
@@ -45,17 +45,17 @@ def verify_vendor_files(vendor, *, builder_files=()):
                      ('spec.py', '97e6f48449b34fb8527df20ca5cb4b72f4520221'),
                      ('onnx_meta.py', 'ffc306e43d26309242a2d2084de47eb2e36f67be'),
                      ('server/backends/trt/cudart.py', 'e415fd4167a4caa5e3b94d1154cc4b9509f91840')):
-    require(blob_id(read_bounded(vendor / name)) == blob, 'JETLINK_CONTRACT')
+    require(blob_id(_runtime_bytes(vendor / name)) == blob, 'JETLINK_CONTRACT')
 
 
 def check_runtime(root, release, settings):
   from openpilot.tools.jetson.carrot_external_stage import protected_data
-  from openpilot.tools.jetson.nexo_n16_upstream_audit import BLOBS, PINNED_CARROT_COMMIT, VENDOR, read_bounded
+  from openpilot.tools.jetson.nexo_n16_upstream_audit import BLOBS, PINNED_CARROT_COMMIT, VENDOR
   protected_data(root)
   require(release.parent == root/'releases', 'RELEASE_PATH')
   # Use the same vendor pins as verify_whole_vendor without loading a second
   # model's trial in the supervisor. Check the ABI against that same manifest.
-  marker = json.loads(read_bounded(release/'NEXO_RUNTIME.json'))
+  marker = json.loads(_runtime_bytes(release/'NEXO_RUNTIME.json'))
   require(isinstance(marker, dict) and marker.get('carrot_commit') == PINNED_CARROT_COMMIT, 'JETLINK_CONTRACT')
   verify_vendor_files(release / VENDOR, builder_files=BLOBS.items())
   require(marker['runtime'].get('l4t') == '36.4.7' and marker['model'].get('sha256') == MODEL_SHA, 'RELEASE_MODEL')
@@ -80,19 +80,26 @@ def _prefix(path, size, before=None):
     return data
 
 
-def display_config(path, expected=None):
-  """Never allocate a replaced configuration's full contents during the FE guard."""
+def _runtime_bytes(path, expected=None):
+  """Read only the initial file length plus an EOF probe, retaining the audit cap."""
   from openpilot.tools.jetson.nexo_n16_upstream_audit import MAX_BYTES
   try:
     before = path.lstat()
     size = before.st_size
     if not 0 < size <= MAX_BYTES or (expected is not None and size != len(expected)):
-      return None
+      raise ValueError('Unexpected runtime file size')
     data = _prefix(path, size + 1, before)
     current = path.lstat()
     if len(data) != size or not os.path.samestat(before, current) or before.st_ctime_ns != current.st_ctime_ns:
-      return None
+      raise ValueError('Runtime file changed during read')
     return data
+  except FileNotFoundError as exc:
+    raise ValueError('Missing runtime file') from exc
+
+
+def display_config(path, expected=None):
+  try:
+    return _runtime_bytes(path, expected)
   except (OSError, ValueError):
     return None
 
@@ -705,17 +712,47 @@ def host_boot(path=Path('/usr/lib/systemd/system-generators/nexo-fe-boot'), sock
 def inspect_memory(supervisor, current, cache, port, report):
   """Inspection only. A stable interval cannot schedule an engine build."""
   from openpilot.tools.jetson.engine_experiments import fe_host_memory
+  from openpilot.tools.jetson.hud_memory import service_counters
+  # Inspection only. Retain the low point even if a later stable run
+  # obscures it. Never use cgroup charges for admission or infer a PID.
+  window = {}
+  def read():
+    started = time.monotonic_ns()
+    sample = fe_host_memory()
+    available = sample.get('MemAvailable_bytes')
+    if available is None or available < (2 << 30):
+      return sample  # Do not delay a floor violation for diagnostics.
+    row = dict(index=window.get('last', {}).get('index', 0) + 1, available_bytes=available)
+    window.setdefault('first', row)
+    if 'minimum' not in window or available < window['minimum']['available_bytes']:
+      window['minimum'] = row
+    window['last'] = row
+    # Same cumulative 25 ms association limit as the boot sampler.
+    ready = time.monotonic_ns()
+    if 0 <= ready - started <= 25_000_000:
+      try:
+        counters = service_counters()
+      except (OSError, ValueError):
+        return sample
+      end = time.monotonic_ns()
+      if ready <= end <= started + 25_000_000:
+        row.update(counters)
+    return sample
+
   lease = supervisor.GuardLease(lambda: reverse(port) == port)
   try:
     lease.start()
     result = supervisor.wait_for_headroom(lease.allowed, current, lambda: shutil.disk_usage(cache).free >= supervisor.DISK_MIN,
-                                          read=fe_host_memory)
+                                          read=read)
     require(lease.allowed() and current(), 'INSPECTION_GUARD')
   finally:
     require(lease.close() and not lease.failure, 'WATCHDOG_CLOSE')
   require(reverse(port) == port and current(), 'INSPECTION_GUARD')
   final = fe_host_memory()
   require(final, 'RAM_RESERVE')
+  if (window and window['last']['index'] == result['samples']
+      and window['minimum']['available_bytes'] == result.get('minimum_available_bytes')):
+    report['wait_ram'] = window
   report.update(memory_samples=result['samples'], stable_samples=result['longest_stable_samples'],
                 ram_mib=final['MemAvailable_bytes'] >> 20, free_mib=shutil.disk_usage(cache).free >> 20)
   require(result['status'] == 'entry_headroom_observed', result['status'])

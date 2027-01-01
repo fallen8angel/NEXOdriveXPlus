@@ -1040,6 +1040,69 @@ def bulk_worker_source():
   return source
 
 
+@pytest.mark.parametrize('fault', ['missing', 'aborted', 'release', 'repeat'])
+def test_bulk_replay_requires_clean_seed_release(monkeypatch, agnos_host, fault):
+  ids = (0x04d8, 0x1234)
+  progress = {}
+  monkeypatch.setattr(bench, 'HOME_BULK', ids)
+  def change(stage):
+    if stage == 'release' and fault == 'release':
+      raise OSError('release failed')
+  calls = simulate_bulk_claim(monkeypatch, agnos_host, ids, change=change)
+  if fault != 'missing':
+    error = nullcontext() if fault == 'repeat' else pytest.raises(OSError)
+    with error, bench.bulk_ready(progress):
+      if fault == 'aborted':
+        raise OSError('challenge aborted')
+  assert ('bulk_mapping' in progress) is (fault == 'repeat')
+  with pytest.raises(RuntimeError, match='Missing or repeated bulk challenge'), bench.bulk_ready(progress, replay=fault != 'repeat'):
+    pytest.fail('unexpected claim')
+  assert calls == ([] if fault == 'missing' else [('claim', 3), ('release', 3), 'close'])
+
+
+@pytest.mark.parametrize('fault', ['none', 'route', 'index', 'address', 'port', 'ai', 'notify', 'swap_in', 'swap_out'])
+def test_shipped_bulk_reopens_only_the_challenged_composite(monkeypatch, agnos_host, bulk_worker_source, fault):
+  # The host releases AI for the lengthy CPU reference. Each claim can
+  # look valid on its own even if the two claims belong to different paths.
+  ids = (0x04d8, 0x1234)
+  net, ai = agnos_host
+  calls = simulate_bulk_claim(monkeypatch, agnos_host, ids)
+  worker, progress = {}, {}
+  exec(bulk_worker_source, worker)
+  worker.update(HOME_BULK=ids, usb_interface=bench.usb_interface, bulk_target=bench.bulk_target)
+  with worker['bulk_ready'](progress) as stream:
+    assert stream.interface == 3
+  expected = [('claim', 3), ('release', 3), 'close']
+  assert calls == expected
+  if fault == 'route':
+    worker['usb_interface'] = lambda: 'other'
+  elif fault == 'index':
+    monkeypatch.setattr(socket, 'if_nametoindex', lambda _: 8)
+  elif fault in ('address', 'port'):
+    files(net.parent, **{'devnum' if fault == 'address' else 'busnum': 5})
+  elif fault == 'ai':
+    files((ai / 'ep_07').rename(ai / 'ep_08'), bEndpointAddress='08')
+  elif fault == 'notify':
+    files((net / 'ep_81').rename(net / 'ep_83'), bEndpointAddress='83')
+  elif fault in ('swap_in', 'swap_out'):
+    data, adb = (net.with_name(f'1-4:1.{i}') for i in (1, 2))
+    a, b = ('ep_82', 'ep_87') if fault == 'swap_in' else ('ep_06', 'ep_02')
+    (data / a).rename(adb / a)
+    (adb / b).rename(data / b)
+  if fault != 'none':
+    # Reject before even entering libusb, including a different valid AI map.
+    monkeypatch.setattr(sys.modules['usb1'], 'USBContext', lambda: pytest.fail('opened a changed composite'))
+  error = nullcontext() if fault == 'none' else pytest.raises(RuntimeError, match='changed since bulk challenge')
+  with error, worker['bulk_ready'](progress, replay=True) as stream:
+    assert stream.interface == 3
+  # Restoring the original descriptors must not rearm a spent challenge.
+  worker.update(usb_interface=bench.usb_interface, bulk_target=lambda *a, **kw: agnos_mapping())
+  monkeypatch.setattr(socket, 'if_nametoindex', lambda _: 7)
+  with pytest.raises(RuntimeError, match='Missing or repeated bulk challenge'), worker['bulk_ready'](progress, replay=True):
+    pytest.fail('reused bulk challenge')
+  assert calls == (expected*2 if fault == 'none' else expected)
+
+
 @pytest.mark.parametrize('fault', ['ok', 'expired_rx', 'lost_panel', 'expired_tag', 'lost_tag', 'expired_receipt', 'late_receipt', 'lost_receipt'])
 def test_bulk_host_shared_budget_and_hud_guard(bulk_worker_source, fault):
   worker = {}
@@ -1161,8 +1224,11 @@ def test_shipped_bulk_reset_feedback_and_receipt(monkeypatch, planes, delay_fram
   with ExitStack() as sockets:
     x, y, c, d = [sockets.enter_context(s) for s in (*socket.socketpair(), *socket.socketpair())]
     @contextmanager
-    def host(ids):
-      yield HostStream(y, interface=4)
+    def host(ids, *, expected):
+      assert expected is None
+      stream = HostStream(y, interface=4)
+      stream.mapping = (ids, 'test', 7, (1, 4, 1, 4, 0x86, 7))
+      yield stream
     @contextmanager
     def comma(ids):
       yield bench.bulk_ffs(x.fileno(), x.fileno())

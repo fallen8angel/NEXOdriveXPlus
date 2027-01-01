@@ -69,3 +69,25 @@ def test_wait_evidence_requires_ordered_samples(capsys, checked, dispatch, charg
   assert ('대기 후 예정 시각 대비 지연' in text) == waited
   if waited:
     assert f'대기 후 예정 시각 대비 지연 {dispatch / 1e6:.6f}ms' in text
+
+
+@pytest.mark.parametrize(('setup', 'dispatch', 'checked', 'spent'), [
+  (567_608, 63_006_764, -45_486_096, '63.574372ms'),
+  (567_608, 49_432_392, -45_486_096, '50.000000ms'),
+  (567_608, 49_432_391, -45_486_096, None),
+  (567_608, 63_006_764, -45_490_000, None),
+  (False, 63_006_764, -45_486_096, None),
+  (567_608, 63_006_764, None, None),
+  (567_608, 63_006_764, -40_000_000, None),
+])
+def test_wake_deadline_includes_only_same_frame_work(capsys, setup, dispatch, checked, spent):
+  # Unstarted frame 143 was absent from the maximum of dispatched work.
+  reply = paced_reply(late=1, timing_failure_frame=143, max_work_ns=34_460_407,
+                      ready_offset_ns=-45_487_876, wait_offset_ns=checked,
+                      early_setup_ns=setup, dispatch_offset_ns=dispatch)
+  with pytest.raises(bench.Stop, match='GPU_9001'):
+    bench.summarize(reply, True, paced=True)
+  text = capsys.readouterr().out
+  assert ('요청 시작 전 시한 소진' in text) == (spent is not None)
+  if spent:
+    assert f'요청 시작 전 시한 소진 · 입력 준비 포함 {spent}' in text

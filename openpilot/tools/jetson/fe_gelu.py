@@ -2,6 +2,7 @@
 from contextlib import closing
 from functools import lru_cache
 import hashlib
+import io
 import json
 from pathlib import Path
 import platform
@@ -309,9 +310,14 @@ def _paired_image_lut():
   import numpy as np
   lut = np.frombuffer(_image_lut_bytes(), np.uint16).astype(np.uint32)
   # Native uint16 indices and uint32 results have the same byte order.
-  # Fill the table in one contiguous pass during the first camera cast.
-  pairs = (lut[:, None] << 16) | lut
-  return np.frombuffer(pairs.tobytes(), np.uint32)
+  # Build directly in the backing bytes. CPython can share getvalue()
+  # once the writable export is released, avoiding a second 256 KiB table.
+  with io.BytesIO() as data:
+    data.seek(lut.size ** 2 * np.dtype(np.uint32).itemsize - 1)
+    data.write(b'\x00')
+    with data.getbuffer() as buf:
+      np.bitwise_or(lut[:, None] << 16, lut, out=np.frombuffer(buf, np.uint32).reshape(lut.size, lut.size))
+    return np.frombuffer(data.getvalue(), np.uint32)
 
 
 _CAST_INDICES = 16384
@@ -535,12 +541,14 @@ def _input_hash(feeds, *, original=False, hash_progress=None):
   digest = hashlib.sha256()
   if original:
     # Build the reference table independently from Jetlink's candidate LUT.
-    # 6144 uint16 results + temporary intp indices fit in 60 KiB on 64-bit.
+    # Reuse 6144 uint16 results and intp indices across both cameras.
+    # This avoids an implicit intp allocation per take within 60 KiB on 64-bit.
     table = np.arange(256, dtype=np.float16).view(np.uint16)
     # As for the candidate, wrap is safe only for a complete byte domain.
     if table.shape != (256,):
       raise ValueError('Incomplete FE reference camera table')
     scratch = np.empty(6144, np.uint16)
+    indices = np.empty(scratch.size, np.intp)
   for name, value in sorted(feeds.items()):
     image = original and name in ('img', 'big_img')
     if not value.flags.c_contiguous or value.dtype != (np.uint8 if image else np.float16):
@@ -552,7 +560,9 @@ def _input_hash(feeds, *, original=False, hash_progress=None):
       flat = value.reshape(-1)
       for start in range(0, flat.size, scratch.size):
         part = flat[start:start + scratch.size]
-        digest.update(np.take(table, part, out=scratch[:part.size], mode='wrap'))
+        index = indices[:part.size]
+        index[:] = part
+        digest.update(np.take(table, index, out=scratch[:part.size], mode='wrap'))
     elif hash_progress is not None and name in ('big_img', 'img'):
       # A header or the intervening state tensors can consume the rest of
       # the slot before the next camera starts. Check before touching it.
@@ -1168,7 +1178,8 @@ PACED_FRAMES = 9001
 PERIOD_NS = 50_000_000
 _REQUEST_PARTIAL = {'send_copy_offset_ns': 'send_offset_ns',
                     'img_cast_offset_ns': 'img_queue_offset_ns', 'big_img_cast_offset_ns': 'big_img_queue_offset_ns'}
-_REQUEST_TIMES = ('send_start_offset_ns', 'client_start_offset_ns', 'send_offset_ns', 'request_header_offset_ns', 'input_checked_offset_ns',
+_REQUEST_TIMES = ('send_start_offset_ns', 'client_start_offset_ns', 'send_offset_ns', 'request_header_offset_ns',
+                  'input_image_checked_offset_ns', 'input_checked_offset_ns',
                   'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
                   'img_gather_offset_ns', 'big_img_gather_offset_ns', 'queue_end_offset_ns')
 _REPLY_TIMES = ('reply_copy_offset_ns', 'reply_copied_offset_ns', 'reply_decode_offset_ns')

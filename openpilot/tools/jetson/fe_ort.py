@@ -27,6 +27,11 @@ FILES = {
 }
 
 
+# Keep the original guard cadence even with multiple unbuffered reads per window.
+_GUARD_BYTES = 128 << 10
+_BLOCK_BYTES = 32 << 10
+
+
 def verify(directory, guard, *, destination=None):
   """Check bounded chunks in place. Optionally copy the same bytes into a new private tree."""
   matched = 0
@@ -44,7 +49,7 @@ def verify(directory, guard, *, destination=None):
         (destination/'capi').mkdir(mode=0o700)
       # Reuse one block across the entire subset. Hash and copy the same
       # slice before refilling it, including short final reads.
-      block = memoryview(bytearray(128 << 10))
+      block = memoryview(bytearray(_BLOCK_BYTES))
       for key, (size, expected) in FILES.items():
         parent = capi if key.startswith('capi/') else package
         name = Path(key).name
@@ -53,12 +58,17 @@ def verify(directory, guard, *, destination=None):
         if not stat.S_ISREG(info.st_mode) or info.st_size != size or info.st_nlink != 1:
           return 'metadata', matched
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        with os.fdopen(fd, 'rb') as source, (nullcontext() if destination is None else (destination/key).open('xb')) as target:
+        with os.fdopen(fd, 'rb', buffering=0) as source, (
+            nullcontext() if destination is None else (destination/key).open('xb', buffering=0)) as target:
           digest = hashlib.sha256()
           remaining = size
+          budget = 0
           while remaining:
-            guard()
-            count = source.readinto(block[:remaining])
+            if not budget:
+              guard()
+              budget = _GUARD_BYTES
+            requested = min(remaining, budget, len(block))
+            count = source.readinto(block[:requested])
             if not count:
               return 'changed', matched
             data = block[:count]
@@ -66,6 +76,7 @@ def verify(directory, guard, *, destination=None):
             if target is not None and target.write(data) != count:
               return 'changed', matched
             remaining -= count
+            budget = budget - count if count == requested else 0
           after = os.fstat(fd)
           if (source.read(1) or not os.path.samestat(info, after) or info.st_ctime_ns != after.st_ctime_ns
               or not os.path.samestat(info, os.stat(name, dir_fd=parent, follow_symlinks=False))):

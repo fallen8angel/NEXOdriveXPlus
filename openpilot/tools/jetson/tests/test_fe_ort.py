@@ -187,6 +187,50 @@ def test_parked_full_observation_needs_own_hash_evidence(cache, observed, monkey
     cli.summarize_parked(reply)
 
 
+@pytest.mark.parametrize('case', ['complete', 'partial', 'eof', 'revoked'])
+def test_small_ort_buffer_keeps_guard_window(cache, tmp_path, monkeypatch, case):
+  from contextlib import contextmanager
+  from types import SimpleNamespace
+
+  original = os.fdopen
+  windows, blocks = [], set()
+  def guard():
+    if case == 'revoked' and windows and windows[-1] == 128 << 10:
+      raise study.Blocked('INSTALL_OR_LINK')
+    windows.append(0)
+
+  @contextmanager
+  def observe(fd, mode, **options):
+    assert options['buffering'] == 0
+    with original(fd, mode, **options) as source:
+      def readinto(buf):
+        blocks.add(id(buf.obj))
+        assert len(buf.obj) <= 32 << 10
+        if case == 'eof' and windows[-1] >= 32 << 10:
+          return 0
+        if case == 'partial' and len(buf) > 4096:
+          assert windows[-1] == 0
+          buf = buf[:4096]
+        count = source.readinto(buf)
+        windows[-1] += count
+        return count
+      yield SimpleNamespace(readinto=readinto, read=source.read)
+
+  monkeypatch.setattr(fe_ort.os, 'fdopen', observe)
+  target = tmp_path/'private'
+  if case == 'revoked':
+    with pytest.raises(study.Blocked, match='INSTALL_OR_LINK'):
+      fe_ort.verify(cache, guard, destination=target)
+  else:
+    expected = ('changed', 8) if case == 'eof' else ('match', 9)
+    assert fe_ort.verify(cache, guard, destination=target) == expected
+    if case != 'eof':
+      assert all((target/p).read_bytes() == (cache/'onnxruntime'/p).read_bytes() for p in fe_ort.FILES)
+  assert len(blocks) == 1 and 0 < max(windows) <= 128 << 10
+  if case == 'complete':
+    assert windows[-4:] == [128 << 10, 128 << 10, 270020 - (256 << 10), 0]
+
+
 def test_short_scratch_copy_never_approves_the_source_digest(cache, tmp_path, monkeypatch):
   from contextlib import contextmanager
   from pathlib import Path

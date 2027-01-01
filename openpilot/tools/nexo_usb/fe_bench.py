@@ -24,7 +24,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
 # The detached archive loads the continuous driver under the same pinned package as fe_study.
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink',
          *('nexo_usb/fe_continuous.py' if name == 'fe_continuous' else f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'bb88e8cd0b55cf8997db2ea1959512d3fdb14c25219d0e08dae8e4e00aa04e9a'
+PAYLOAD_SHA = '3ca442e7cb265290fc1a822666d9d356f46bc0aa87156dc1dab11821884669e1'
 
 
 class Stop(RuntimeError):
@@ -707,7 +707,7 @@ def validate_paced(reply, *, paced=True):
                                      'copy_thread_ns', 'compare_thread_ns', 'terminal_offset_ns',
                                      'request_thread_ns', 'hash_thread_ns', 'send_copy_offset_ns', 'img_cast_offset_ns', 'big_img_cast_offset_ns',
                                      'send_start_offset_ns', 'client_start_offset_ns', 'send_offset_ns', 'request_header_offset_ns',
-                                     'input_checked_offset_ns',
+                                     'input_image_checked_offset_ns', 'input_checked_offset_ns',
                                      'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
                                      'img_gather_offset_ns', 'big_img_gather_offset_ns', 'queue_end_offset_ns',
                                      'hash_start_offset_ns', 'action_t_hash_offset_ns', 'desire_pulse_hash_offset_ns',
@@ -754,6 +754,29 @@ def show_paced_history(history, elapsed_ns):
   return True
 
 
+def _wait_memory_report(reply):
+  rows = reply.get('wait_ram')
+  total, minimum = reply.get('memory_samples'), reply.get('required_mib')
+  if not (isinstance(rows, dict) and type(total) is int and total > 0 and type(minimum) is int and 6656 <= minimum <= 16384):
+    return
+  first, low, last = (rows.get(k) for k in ('first', 'minimum', 'last'))
+  if any(not isinstance(row, dict) or type(row.get('index')) is not int or not 1 <= row['index'] <= total
+         or type(row.get('available_bytes')) is not int or not (2 << 30) <= row['available_bytes'] <= 16 << 30
+         for row in (first, low, last)):
+    return
+  if (first['index'] != 1 or last['index'] != total or low['available_bytes'] > min(first['available_bytes'], last['available_bytes'])
+      or any(row['index'] == low['index'] and row != low for row in (first, last))):
+    return
+  deficit = max(0, (minimum << 20) - low['available_bytes'])
+  print('Offroad 대기 구간의 최대 부족량 올림', (deficit + (1 << 20) - 1) >> 20, 'MiB · 종료 후 독립 표본 제외')
+  for name, row in (('처음', first), ('가용량 최저', low), ('마지막', last)):
+    groups = {key: value for key in ('hud_anon_kb', 'boot_anon_kb', 'hud_total_rss_kb', 'boot_total_rss_kb')
+              if type(value := row.get(key)) is int and 0 <= value <= 16 << 20}
+    print(f"{name} {row['index']}번째 · 가용 RAM", round(row['available_bytes']/2**20, 3),
+          'MiB · 25ms 이내 HUD·부팅 표시 서비스(KiB)', groups or '미확인')
+  print('서비스 수치는 가용량에 합산하지 않습니다. 렌더러 실행 여부와 증감 원인은 미확인입니다.')
+
+
 def summarize(reply, run, *, paced=False, wait_memory=False):
   check_trial_mode(run, paced)
   if not isinstance(reply, dict):
@@ -790,6 +813,8 @@ def summarize(reply, run, *, paced=False, wait_memory=False):
     print('Jetson 부팅 생성기', host, '· 부팅 순서와 USB 왕복은 별도 검사 대상입니다.')
     if all(type(reply.get(k)) is int for k in ('memory_samples', 'stable_samples')):
       print('메모리 표본 수', reply['memory_samples'], '· 최장 연속 충족', reply['stable_samples'])
+      if wait_memory:
+        _wait_memory_report(reply)
   heap = reply.get('heap') if isinstance(reply.get('heap'), dict) else {}
   stages = (('export', '모델 변환 후'), ('reference', '원본 CPU 종료 후'), ('cpu', '후보 CPU 비교 후'),
             ('handoff', 'CPU 프로세스 종료 후 빌드 준비'), ('parser', 'TensorRT 파싱 후'), ('preload', '임시 엔진 로드 직전'))
@@ -938,13 +963,19 @@ def summarize(reply, run, *, paced=False, wait_memory=False):
               print('대기 후 예정 시각 대비 지연', f'{dispatch / 1e6:.6f}ms')
             else:
               print('재확인 시 예정 시각에 도달해 예약 대기 생략')
+            # Work maxima exclude a frame that never reached dispatch.
+            # Its early setup already includes the pre-slot recheck.
+            if (type(setup) is int and min(checked, 0) - ready <= setup < 1 << 63
+                and 50_000_000 <= setup + dispatch < 1 << 63):
+              print('요청 시작 전 시한 소진 · 입력 준비 포함', f'{(setup + dispatch) / 1e6:.6f}ms')
           for key, title in (('ready_offset_ns', '입력 준비 후'), ('wait_offset_ns', '대기 직전 재확인'),
                              ('dispatch_offset_ns', '요청 시작'), ('send_start_offset_ns', '상태 복사 후 송신 직전'),
                              ('client_start_offset_ns', '입력 이력 확인 후 Jetlink 호출 직전'),
                              ('copy_begin_offset_ns', '로컬 수신 버퍼 복사 직전'), ('copy_image_offset_ns', '카메라 바이트 복사 직전'),
                              ('copy_state_offset_ns', 'FP32 상태 복사 직전'), ('copy_end_offset_ns', '로컬 수신 버퍼 복사 직후'),
                              ('send_copy_offset_ns', '로컬 요청 복사 중'), ('send_offset_ns', '로컬 요청 송신 후'),
-                             ('request_header_offset_ns', '로컬 요청 헤더 확인 후'), ('input_checked_offset_ns', '입력 바이트 대조 후'),
+                             ('request_header_offset_ns', '로컬 요청 헤더 확인 후'),
+                             ('input_image_checked_offset_ns', '카메라 바이트 대조 후'), ('input_checked_offset_ns', '입력 바이트 대조 후'),
                              ('queue_start_offset_ns', '요청 대조 후 큐 처리 전'),
                              ('img_cast_offset_ns', '첫 카메라 변환 중'), ('big_img_cast_offset_ns', '두 번째 카메라 변환 중'),
                              ('img_queue_offset_ns', '첫 카메라 큐 입력 후'), ('big_img_queue_offset_ns', '두 번째 카메라 큐 입력 후'),
