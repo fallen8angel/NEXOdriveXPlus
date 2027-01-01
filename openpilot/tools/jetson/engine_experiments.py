@@ -697,6 +697,10 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
           row['parser_heap'] = fe_gelu.release_unused()
           if not fe_heap_reserved(row['parser_heap']):
             raise MemoryError('FE parser reserve below 2 GiB or unknown')
+          # Recheck after the full link digest and heap trim. Jetlink creates
+          # a native builder config before the next pre-serialization guard.
+          _reserve_fe_load(0, low_water)
+          check_trial_room()
 
       def parsed():
         if _BUILD_MARKS['parse', 1.] not in low_water or row.get('parser_link_released') is not True:

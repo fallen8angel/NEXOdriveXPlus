@@ -8561,7 +8561,8 @@ def test_home_stop_preserves_original_exception(monkeypatch, sent):
 
 @pytest.mark.parametrize('lane', [0, 1, 2])
 @pytest.mark.parametrize('cut', [1, 35, 65])
-def test_home_idle_fragment_never_waits_or_discards(monkeypatch, lane, cut):
+@pytest.mark.parametrize('ready_ns', [None, 44_999_999, 45_000_000])
+def test_home_idle_fragment_never_waits_or_discards(monkeypatch, lane, cut, ready_ns):
   import hashlib
   import socket
   import time
@@ -8587,8 +8588,21 @@ def test_home_idle_fragment_never_waits_or_discards(monkeypatch, lane, cut):
     sender.sendall(packet[:cut])
     now = time.perf_counter_ns()
     journal = dict(last_frame=69)
+    if ready_ns is not None:
+      # Real socketpair, deterministic preemption after select. The
+      # original case still uses the live clock for the entire exchange.
+      stamps = iter([now])
+      clock = SimpleNamespace(perf_counter_ns=lambda: next(stamps, now + ready_ns), monotonic=time.monotonic)
+      monkeypatch.setattr(level5, 'time', clock)
     assert level5.home_idle(link, key, kind, now+50_000_000, now, journal) == (0, 0, 0)
-    assert receiver.rx.available == cut and not receiver.idle_probe and link.next_frame == 71
+    assert not receiver.idle_probe and link.next_frame == 71
+    if ready_ns == 45_000_000:
+      # At the 3 ms wake reserve plus 2 ms drain limit the prefix must
+      # still be in the socket. Prove its bytes without consuming it.
+      assert not receiver.rx.available and receiver.direct_reads == 0
+      assert receiver.sock.recv(cut, socket.MSG_PEEK) == packet[:cut]
+    else:
+      assert receiver.rx.available == cut
     sender.sendall(packet[cut:])
     assert level5.usb_receive(receiver, auth, kind, seq, 1024) == body and not receiver.rx.available
 

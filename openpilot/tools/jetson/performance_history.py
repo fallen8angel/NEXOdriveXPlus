@@ -154,6 +154,23 @@ def _service_fields(performance):
   return counters
 
 
+def _panel_delta(previous, current):
+  # Match fe_check's freshness and adjacency bounds. The RAM measurement
+  # remains useful even when the HUD trace has expired or restarted.
+  if not previous:
+    return None
+  for row in (previous, current):
+    stamp, age, count = (row.get(k) for k in ('jetson_mono_s', 'hud_trace_age_s', 'panel_gap_count'))
+    if (type(stamp) not in (int, float) or not stamp >= 0 or type(age) not in (int, float) or not 0 <= age < 2
+        or type(count) is not int or not 0 <= count < 1 << 63):
+      return None
+  if (not 0 < current['jetson_mono_s'] - previous['jetson_mono_s'] <= 7.5
+      or previous.get('renderer_pid') != current.get('renderer_pid')):
+    return None
+  delta = current['panel_gap_count'] - previous['panel_gap_count']
+  return delta if delta >= 0 else None
+
+
 def compact(sample, previous=None, *, unix_now=None):
   """Each record uses only Jetson-local measurements; no clock mixing."""
   p = sample.get('performance') or {}
@@ -166,12 +183,10 @@ def compact(sample, previous=None, *, unix_now=None):
   gpu_list = (p.get('clocks') or {}).get('gpu') or []
   gpu = gpu_list[0] if gpu_list and isinstance(gpu_list[0], dict) else {}
   gap_count = hud.get('panel_gap_count')
-  old = (previous or {}).get('panel_gap_count')
-  gap_delta = gap_count - old if type(gap_count) is int and type(old) is int and gap_count >= old else None
   threads = p.get('server_scheduler_threads') or []
   waits = [row.get('runqueue_wait_ms') for row in threads[:12] if isinstance(row, dict)]
   waits = [x for x in waits if type(x) in (int, float) and 0 <= x < 100000]
-  return {
+  row = {
     'jetson_mono_s': p.get('sample_monotonic'),
     'jetson_unix_s': round(time.time() if unix_now is None else unix_now, 3),  # noqa: TID251 - Unix metadata only, never used for intervals
     'cpu_busy_pct': (p.get('cpu_busy_pct') or {}).get('cpu'),
@@ -179,14 +194,16 @@ def compact(sample, previous=None, *, unix_now=None):
     'power_mode': (p.get('power_mode') or {}).get('mode'),
     'memavailable_kb': memory.get('memavailable_kb'), **counters,
     'max_runqueue_wait_ms': max(waits) if waits else None,
-    'panel_gap_count': gap_count, 'panel_gap_delta': gap_delta,
+    'panel_gap_count': gap_count,
     'panel_gap_max_s': hud.get('panel_gap_max_s'),
     'encoder_expired_count': hud.get('encoder_expired_count'),
     'hud_trace_age_s': p.get('hud_trace_age_s'),
     **_renderer_fields(p),
     'engine_state': (p.get('engine') or {}).get('state'),
-    'hud_gap_observed_in_interval': gap_delta is not None and gap_delta > 0,
   }
+  delta = _panel_delta(previous, row)
+  row.update(panel_gap_delta=delta, hud_gap_observed_in_interval=None if delta is None else delta > 0)
+  return row
 
 
 def correlate(samples):

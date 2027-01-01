@@ -363,6 +363,8 @@ def test_reject_before_trt(monkeypatch, tmp_path):
 @pytest.mark.parametrize('fault', ['none', 'threads', 'tf32', 'workspace', 'ram', 'parse', 'parser_low',
                                    'during_parse', 'lost_sample', 'no_samples', 'at_floor',
                                    'link_before', 'link_after', 'link_replace', 'link_alias',
+                                   'trim_dip', 'trim_missing', 'trim_sample', 'trim_lost', 'trim_floor',
+                                   *(f'trim_{mode}{edge}' for mode in ('short', 'paced', 'continuous') for edge in ('', '_ok')),
                                    *(f'digest_{stage}_{margin}' for stage in range(3) for margin in ('short', 'exact')),
                                    'budget_config', 'budget_config_long', 'plan_budget_load', 'plan_budget_load_long',
                                    'plan_budget_context', 'plan_budget_context_long', 'plan_budget_ok', 'plan_budget_ok_long',
@@ -420,10 +422,10 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
 
   phase = 'builder'
   waited = False
-  if fault in ('parse_stale', 'parse_lost_live'):
+  if fault.startswith('trim_') or fault in ('parse_stale', 'parse_lost_live'):
     monitor = experiments._BuildSamples()
     monitor.update(samples=1, host_memavailable_min_bytes=3 << 30)
-
+  if fault in ('parse_stale', 'parse_lost_live'):
     class Inflight:
       def acquire(self, timeout):
         nonlocal waited
@@ -450,7 +452,7 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
     return dict(MemAvailable_bytes=(2 << 30) - 1024 * (fault == phase + '_dip'))
   monkeypatch.setattr(experiments, '_host_memory', measure)
   # The three builder cross-checks are independent of the injected stage observations.
-  monkeypatch.setattr(experiments, 'fe_host_memory', lambda: dict(MemAvailable_bytes=6 << 30))
+  monkeypatch.setattr(experiments, 'fe_host_memory', lambda: measure() if phase == 'trim' else dict(MemAvailable_bytes=6 << 30))
 
   if fault.startswith('digest_'):
     from openpilot.tools.jetson import prepare_engine
@@ -551,8 +553,17 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
   builder['parse_ok'] = fault != 'parse'
   monkeypatch.setattr(fe, 'require_reserve', reserve)
   def release_unused():
+    nonlocal phase
     assert (phase.startswith('plan') if events else phase == 'parse') and path.stat().st_nlink == 1
     events.append('parser_trim' if phase == 'parse' else 'preload_trim')
+    if fault.startswith('trim_'):
+      phase = 'trim'
+      # The sampler can record a dip or fail during the link digest and
+      # heap trim, even with two healthy heap snapshots.
+      if fault == 'trim_sample':
+        monitor['host_memavailable_min_bytes'] = (2 << 30) - 1024
+      if fault == 'trim_lost':
+        monitor['incomplete'] = True
     return dict(rss_after_kib=100, available_before_kib=(2 << 20) - (fault == 'parser_low'), available_after_kib=2 << 20)
   monkeypatch.setattr(fe, 'release_unused', release_unused)
   monkeypatch.setattr(experiments, 'memory_snapshot', lambda: dict(MemAvailable_bytes=3 << 30))
@@ -564,6 +575,16 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
                optimization_level=1, arithmetic_rewrite=True, full_model=True)
   vendor, result = builder['vendor'], {}
   history = None
+  if fault.startswith(('trim_short', 'trim_paced', 'trim_continuous')):
+    paced = {'short': False, 'paced': True, 'continuous': 'continuous'}[fault.split('_')[1]]
+    deadline = study.WATCHDOG_S * 10**9
+    limit = deadline - (fe.PACED_FRAMES * fe.PERIOD_NS if paced else 1)
+    def clock():
+      return limit + int('parser_trim' in events and not fault.endswith('_ok'))
+    monkeypatch.setattr(experiments, 'time', SimpleNamespace(monotonic_ns=clock, monotonic=lambda: clock() / 1e9))
+    trial.update(paced=paced, fe_deadline_ns=deadline)
+    if paced == 'continuous':
+      history = SimpleNamespace(receipt={}, deadline_ns=deadline, check_budget=lambda: None)
   if 'budget_' in fault:
     deadline = study.WATCHDOG_S * 10**9
     slots = fe.PACED_FRAMES * fe.PERIOD_NS
@@ -625,6 +646,22 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
     return
   assert result['builder_available_bytes'] == [int(5.2 * (1 << 30))] * 3
   assert row['state'] == 'failed' and output is None and not row['production_cache_published']
+  if fault.startswith('trim_'):
+    assert row['parser_link_released'] and path.stat().st_nlink == 1 and not (tmp_path/'stage/experiment.plan').exists()
+    if fault == 'trim_floor' or fault.endswith('_ok'):
+      assert phase == 'plan' and 'simulated native boundary' in row['error']
+    else:
+      assert phase == 'trim' and events == ['parser_trim']  # No native create_builder_config.
+      if fault in ('trim_short', 'trim_paced', 'trim_continuous'):
+        assert 'TimeoutError' in row['error']
+        assert row['failed_phase'] == ('fe_paced_budget' if paced else 'building')
+      else:
+        assert 'MemoryError' in row['error'] and row['failed_phase'] == 'building'
+        if fault in ('trim_lost', 'trim_missing'):
+          assert monitor.get('incomplete') is True
+        else:
+          assert monitor['host_memavailable_min_bytes'] == (2 << 30) - 1024
+    return
   if fault.startswith('link_'):
     assert row['failed_phase'] == 'building' and not events
     assert 'ValueError' in row['error'] and 'network_flags' not in builder

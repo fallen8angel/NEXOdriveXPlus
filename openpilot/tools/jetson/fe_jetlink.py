@@ -216,6 +216,10 @@ class Replay:
         raise LinkError('Unexpected FE Jetlink input layout')
       self._verify_history(self.completed)
       checkpoint = self.request_checkpoint
+      if checkpoint is not None:
+        # Checking the model and four queues may exhaust the slot.
+        # Stop before infer_begin allocates the next client sequence.
+        checkpoint('client_start_offset_ns')
       stream.request_checkpoint = checkpoint
       try:
         seq = self.client.infer_begin(image, state, frame_id=fid, reset=reset)

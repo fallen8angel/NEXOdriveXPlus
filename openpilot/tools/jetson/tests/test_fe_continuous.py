@@ -896,8 +896,8 @@ def test_uninterrupted_paced_protocol(small_spec, monkeypatch, fault):
     assert calls == result['outputs']['first_difference'] == 149 and result['outputs']['hidden_differences'] == 1
   elif fault == 'request_time':
     assert calls == 148 and result['timing_failure_frame'] == 149
-    assert result['dispatch_offset_ns'] == 0 and result['send_copy_offset_ns'] == fe.PERIOD_NS
-    assert 'send_offset_ns' not in result
+    assert result['dispatch_offset_ns'] == 0 and result['client_start_offset_ns'] == fe.PERIOD_NS
+    assert 'send_copy_offset_ns' not in result and 'send_offset_ns' not in result
     assert 'queue_start_offset_ns' not in result and 'hash_start_offset_ns' not in result
     assert 'hash_offset_ns' not in result
   elif fault == 'early':
@@ -1510,7 +1510,8 @@ def test_camera_timing_checks_cannot_disappear_behind_matching_digest(small_spec
     bench.paced_continuous(small_spec, saved, run, plan_sha256='1' * 64, deadline_ns=960 * 10**9)
 
 
-def test_slow_second_camera_is_visible_after_later_hash_expiry(small_spec, monkeypatch):
+@pytest.mark.parametrize('slow_block', [3, 12])
+def test_slow_second_camera_is_visible_after_later_hash_expiry(small_spec, monkeypatch, slow_block):
   """Model frame 62's queue offsets. The slow block location itself is injected."""
   from dataclasses import replace
   from openpilot.tools.jetson import engine_experiments
@@ -1535,7 +1536,7 @@ def test_slow_second_camera_is_visible_after_later_hash_expiry(small_spec, monke
       nonlocal now, blocks
       if camera == 'big_img':
         blocks += 1
-        if blocks == 3:
+        if blocks == slow_block:
           now += 3_181_654
       return hash_progress(camera, end)
     return fingerprint(feeds, hash_progress=timed)
@@ -1552,7 +1553,10 @@ def test_slow_second_camera_is_visible_after_later_hash_expiry(small_spec, monke
   assert report['late'] == 1 and report['hash_offset_ns'] == 50_241_914
   assert report['big_img_queue_offset_ns'] == 47_060_260
   assert report['cast_peak_ns'] == 44_660_425 and report['cast_peak_camera'] == 2 and report['cast_peak_bytes'] == 65536
-  assert report['hash_peak_ns'] == 3_181_654 and report['hash_peak_camera'] == 2 and report['hash_peak_bytes'] == 786432
+  # Only 2.94 ms remained before hashing. Cover the third short block
+  # and the previous end-of-plane boundary, with the same injected delay.
+  assert report['hash_peak_ns'] == 3_181_654 and report['hash_peak_camera'] == 2
+  assert report['hash_peak_bytes'] == report['camera_hashed_bytes'] == slow_block * 64 * 1024
 
 
 @pytest.mark.parametrize('expire', [1, 3, 4, 6, None])

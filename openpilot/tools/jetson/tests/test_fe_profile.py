@@ -336,7 +336,7 @@ def test_gpu_slots_and_individual_gaps_separate_from_panel_status(gap, remaining
   ('cast_peak_ns', 0), ('cast_peak_bytes', 32768), ('cast_peak_camera', 1),
   ('hash_peak_ns', 0), ('hash_peak_bytes', 262144), ('hash_peak_camera', 2),
   ('copy_begin_offset_ns', 0), ('copy_end_offset_ns', 1),
-  ('send_start_offset_ns', 1), ('send_copy_offset_ns', 1), ('send_offset_ns', 1),
+  ('send_start_offset_ns', 1), ('client_start_offset_ns', 1), ('send_copy_offset_ns', 1), ('send_offset_ns', 1),
   ('request_header_offset_ns', 1), ('input_checked_offset_ns', 1), ('queue_start_offset_ns', 1),
   ('img_queue_offset_ns', 1), ('big_img_queue_offset_ns', 1),
   ('img_gather_offset_ns', 1), ('big_img_gather_offset_ns', 1),
@@ -368,7 +368,8 @@ def test_cli_rechecks_paced_evidence_after_transport(key, value, capsys):
   assert '9,001회 통과' not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize('boundary', ['wait_offset_ns', 'dispatch_offset_ns', 'send_start_offset_ns', 'send_copy_offset_ns', 'send_offset_ns',
+@pytest.mark.parametrize('boundary', ['wait_offset_ns', 'dispatch_offset_ns', 'send_start_offset_ns', 'client_start_offset_ns',
+                                      'send_copy_offset_ns', 'send_offset_ns',
                                       'copy_begin_offset_ns', 'copy_end_offset_ns', 'request_header_offset_ns', 'input_checked_offset_ns',
                                       'queue_start_offset_ns',
                                       'img_cast_offset_ns', 'big_img_cast_offset_ns', 'reset_progress_offset_ns', 'reset_submitted',
@@ -395,6 +396,7 @@ def test_failure_offsets_survive_worker_summary_and_block_a_stale_pass(capsys, b
     assert ('입력 바이트 대조 후' in text) == (boundary == 'input_checked_offset_ns')
     assert ('로컬 요청 복사 중' in text) == (boundary == 'send_copy_offset_ns')
     assert ('상태 복사 후 송신 직전' in text) == (boundary == 'send_start_offset_ns')
+    assert ('입력 이력 확인 후 Jetlink 호출 직전' in text) == (boundary == 'client_start_offset_ns')
     assert ('엔진 호출 직전' in text) == (boundary == 'launch_offset_ns')
     assert ('GPU 버퍼 초기화 직전' in text) == (boundary == 'reset_offset_ns')
     assert ('역전송 횟수 확인 후' in text) == (boundary == 'audited_offset_ns')

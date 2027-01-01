@@ -552,8 +552,8 @@ def _input_hash(feeds, *, original=False, hash_progress=None):
     elif hash_progress is not None and name in ('big_img', 'img'):
       # A header or the intervening state tensors can consume the rest of
       # the slot before the next camera starts. Check before touching it.
-      # If the last interval cost at least the remaining budget, reduce
-      # the next update only. Never predict a failure or skip digest bytes.
+      # The caller can shorten updates as the budget shrinks. Never
+      # predict a failure or skip digest bytes.
       narrow = hash_progress()
       if value.nbytes <= 64 * 1024:
         digest.update(value)
@@ -1160,7 +1160,7 @@ PACED_FRAMES = 9001
 PERIOD_NS = 50_000_000
 _REQUEST_PARTIAL = {'send_copy_offset_ns': 'send_offset_ns',
                     'img_cast_offset_ns': 'img_queue_offset_ns', 'big_img_cast_offset_ns': 'big_img_queue_offset_ns'}
-_REQUEST_TIMES = ('send_start_offset_ns', 'send_offset_ns', 'request_header_offset_ns', 'input_checked_offset_ns',
+_REQUEST_TIMES = ('send_start_offset_ns', 'client_start_offset_ns', 'send_offset_ns', 'request_header_offset_ns', 'input_checked_offset_ns',
                   'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
                   'img_gather_offset_ns', 'big_img_gather_offset_ns')
 TIMING_FAILURE_KEYS = ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
@@ -1493,12 +1493,16 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
                       dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot)
         stop_incomplete(hash_start - slot, early)
 
+      # A late wakeup or a long request can leave little room even for
+      # the first camera. Include the work already charged to this slot.
+      longest_interval = early + hash_start - slot
+
       def check_hash_time(camera=None, nbytes=0):
-        nonlocal hashed, hash_peak
+        nonlocal hashed, hash_peak, longest_interval
         previous_hash = hash_start if hashed is None else hashed
         hashed = tick()
+        elapsed = hashed - previous_hash
         if camera is not None:
-          elapsed = hashed - previous_hash
           if elapsed >= 0 and (hash_peak is None or elapsed > hash_peak[0]):
             hash_peak = (elapsed, 1 if camera == 'img' else 2, position)
           request_times[camera + '_hash_offset_ns'] = hashed - slot
@@ -1509,7 +1513,10 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
           result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                         dispatch_offset_ns=dispatched - slot, hash_start_offset_ns=hash_start - slot, hash_offset_ns=hashed - slot)
           stop_incomplete(hashed - slot, early)
-        return hashed - previous_hash >= deadline - hashed
+        # A cheap short block cannot justify going back to a long one.
+        # Remember the slowest interval across both cameras for this frame.
+        longest_interval = max(longest_interval, elapsed)
+        return longest_interval >= deadline - hashed
 
       # A matching final digest alone cannot attest the two camera
       # headers and their intervening bounded deadline checks.

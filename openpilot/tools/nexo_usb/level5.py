@@ -6911,7 +6911,9 @@ def bulk_target(net, ids, *, claimed=False):
   companions = ()
   if ids == (0x04d8, 0x1234):
     # The detached AGNOS owner publishes precisely NCM control/data, ADB and AI.
-    # A valid slot 3 alone cannot attest the other functions on this enumeration.
+    # Check the decimal sysfs counts even if all four interface paths still exist.
+    require(int((device / 'bNumConfigurations').read_text()) == 1 and int((device / 'bNumInterfaces').read_text()) == 4,
+            'Changed AGNOS USB layout')
     peers = set(device.glob(device.name + ':*')) - {target}
     require(len(peers) == 3 and ncm in peers, 'Missing AGNOS companion interfaces')
     slots, occupied = {}, set(addresses)

@@ -263,7 +263,7 @@ def agnos_mapping(slots=(0, 1, 2)):
 @pytest.fixture
 def agnos_host(host):
   net, ai = host
-  files(ai.parent, idVendor='04d8', idProduct='1234')
+  files(ai.parent, idVendor='04d8', idProduct='1234', bNumConfigurations=1, bNumInterfaces=' 4')
   ai = ai.rename(ai.with_name('1-4:1.3'))
   files(ai, bInterfaceNumber='03')
   # Same endpoint numbers in opposite directions are not an address collision.
@@ -480,6 +480,32 @@ def simulate_bulk_claim(monkeypatch, host, ids, *, fault=None, change=lambda sta
   resolve = bench.bulk_target
   monkeypatch.setattr(bench, 'bulk_target', lambda path, ids, **kwargs: resolve(net, ids, **kwargs))
   return calls
+
+
+@pytest.mark.parametrize('when', ['preflight', 'claim', 'replay', 'release'])
+@pytest.mark.parametrize('field,value', [('bNumConfigurations', '2'), ('bNumInterfaces', ' 3'), ('bNumInterfaces', ' 5')])
+def test_agnos_host_requires_declared_boot_layout(monkeypatch, agnos_host, when, field, value):
+  net, _ = agnos_host
+  ids = (0x04d8, 0x1234)
+  assert bench.bulk_target(net, ids) == agnos_mapping()
+  original = (net.parent / field).read_text().strip()
+
+  def change(stage):
+    # Preserve configuration 1 and all four visible interfaces and endpoints.
+    if stage == when:
+      files(net.parent, **{field: value})
+    elif stage == 'release' and when == 'replay':
+      files(net.parent, **{field: original})
+
+  calls = simulate_bulk_claim(monkeypatch, agnos_host, ids, change=change)
+  if when == 'preflight':
+    monkeypatch.setattr(sys.modules['usb1'], 'USBContext', lambda: pytest.fail('opened libusb'))
+  change('preflight')
+  with pytest.raises(ValueError, match='AGNOS'), bench.bulk_host(ids):
+    calls.append('ready')
+    change('replay')
+  ready = ['ready'] if when in ('replay', 'release') else []
+  assert calls == ([] if when == 'preflight' else [('claim', 3), *ready, ('release', 3), 'close'])
 
 
 @pytest.mark.parametrize('when', ['open', 'claim', 'release'])

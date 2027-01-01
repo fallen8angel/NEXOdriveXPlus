@@ -177,7 +177,8 @@ def test_mask_rows_and_partial_failure_reuse(masks):
   assert len(reads) == 3
 
 
-@pytest.mark.parametrize('fault', ['none', 'hook', 'shared', 'late_glyph', 'nonwhite', 'allocation', 'copy', 'corrupt', 'wrong_size'])
+@pytest.mark.parametrize('fault', ['none', 'hook', 'shared', 'late_glyph', 'nonwhite', 'allocation', 'copy', 'corrupt', 'wrong_size',
+                                   'trailing', 'second_stream'])
 def test_latin_images_keep_fallback_and_restore_only_used_glyphs(masks, fault):
   module, renderer, rl, freed = masks
   atlas.defer_hangul(module, rl)
@@ -207,6 +208,8 @@ def test_latin_images_keep_fallback_and_restore_only_used_glyphs(masks, fault):
     assert all(zlib.decompress(data) == pixels[i][1::2] for i, data in renderer._fe_packed_latin.items())
   if fault == 'wrong_size':
     renderer._fe_packed_latin[index] = zlib.compress(pixels[index])
+  if fault in ('trailing', 'second_stream'):
+    renderer._fe_packed_latin[index] += b'x' if fault == 'trailing' else original
   alloc, move = rl.rl.MemAlloc, rl.ffi.memmove
   if fault == 'allocation':
     rl.rl.MemAlloc = lambda size: None

@@ -210,7 +210,7 @@ def test_final_checks_cannot_cancel_a_reversed_clock(monkeypatch, frames, audit,
   if min(audit, check, terminal) >= 0:
     assert fe.paced_passed(result) and result['max_work_ns'] == fe.PERIOD_NS - 1
     assert not any(key in result for key in fe.TIMING_FAILURE_KEYS)
-    for key in ('audited_offset_ns', 'compared_offset_ns'):
+    for key in ('client_start_offset_ns', 'audited_offset_ns', 'compared_offset_ns'):
       assert not fe.paced_passed({**result, key: 0})
     return
   assert not fe.paced_passed(result) and result['late'] == 1
@@ -424,11 +424,88 @@ def replay_spec():
   return spec_from_onnx(str(Path(__file__).resolve().parents[4] / MODEL), frame_skip=4)
 
 
-@pytest.mark.parametrize('prepare, transmit, expected', [
-  (710_000, 0, 'blocked'), (1_710_000, 0, 'blocked'), (-1, 1, 'blocked'),
-  (709_999, 1, 'sent'), (100_000, -1, 'sent'), (709_998, 0, 'ok'),
+@pytest.mark.parametrize('cost', [500_000, 50_000])
+@pytest.mark.parametrize('late_dispatch', [False, True])
+def test_short_hash_block_cannot_restore_a_long_interval(monkeypatch, replay_spec, cost, late_dispatch):
+  # Dispatch or the first 256 KiB left 1.25 ms. One cheap 64 KiB update does not
+  # establish that another 256 KiB can fit in the remaining time.
+  image = np.arange(replay_spec.warped_nbytes, dtype=np.uint8).reshape(replay_spec.warped_shape)
+  state = np.zeros(replay_spec.packed_nelem, np.float32)
+  queue, feeds = fe.recurrent_buffers(replay_spec, original=True)
+  queue.step_into(image, state, feeds)
+  wanted = fe._input_hash(feeds, original=True)
+  output = np.zeros((1, 2576), np.float16)
+  now = calls = 0
+  blocks = []
+  sha256 = fe.hashlib.sha256
+
+  def timed_digest(*args):
+    digest = sha256(*args)
+
+    def update(part):
+      nonlocal now
+      digest.update(part)
+      if isinstance(part, memoryview):
+        blocks.append(part.nbytes // 1024)
+        now += 48_750_000 if not late_dispatch and len(blocks) == 1 else cost * blocks[-1] // 64
+
+    return SimpleNamespace(update=update, hexdigest=digest.hexdigest)
+
+  def run(inputs):
+    nonlocal now, calls
+    calls += 1
+    now += 1
+    return dict(outputs=output)
+
+  def drive(step):
+    nonlocal now
+    if late_dispatch:
+      now += 48_750_000
+    step(None, wanted, output.tobytes(), stimulus=(image, state, True))
+
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 1)
+  monkeypatch.setattr(fe, 'hashlib', SimpleNamespace(sha256=timed_digest))
+  report, digest = fe._paced_frames(replay_spec, run, drive, 1, clock=lambda: now, sleep=None, observe=None, jetlink=True)
+  if cost == 500_000:
+    assert report['late'] == 1 and not calls and digest is None
+    assert report['hash_offset_ns'] == 50_250_000
+    assert blocks == ([64] * 3 if late_dispatch else [256, 64, 64, 64])
+    assert report['camera_hashed_bytes'] == (192 if late_dispatch else 448) * 1024
+  else:
+    assert not report['late'] and calls == 1 and digest == sha256(output).hexdigest()
+    assert blocks == ([64] * 24 if late_dispatch else [256] + [64] * 20)
+    assert report['max_work_ns'] == (49_950_001 if late_dispatch else 49_750_001)
+
+
+@pytest.mark.parametrize('copies', [0, 2])
+def test_client_start_check_is_required_exactly_once(monkeypatch, replay_spec, copies):
+  from openpilot.tools.jetson import fe_jetlink
+  exchange = fe_jetlink.Replay.exchange
+  stimulus = (np.zeros(replay_spec.warped_shape, np.uint8), np.zeros(replay_spec.packed_nelem, np.float32), True)
+
+  def altered(link, *args):
+    original = link.request_checkpoint
+
+    def checkpoint(key, *progress):
+      for _ in range(copies if key == 'client_start_offset_ns' else 1):
+        original(key, *progress)
+
+    link.request_checkpoint = checkpoint
+    return exchange(link, *args)
+
+  monkeypatch.setattr(fe_jetlink.Replay, 'exchange', altered)
+  with pytest.raises(ValueError, match='request timing'):
+    fe._paced_frames(replay_spec, lambda _: pytest.fail('Invalid history reached inference'),
+                     lambda step: step(None, None, None, stimulus=stimulus), 1,
+                     clock=lambda: 0, sleep=None, observe=None, jetlink=True)
+
+
+@pytest.mark.parametrize('prepare, history, transmit, expected', [
+  (710_000, 0, 0, 'blocked'), (1_710_000, 0, 0, 'blocked'), (-1, 0, 1, 'blocked'),
+  (0, 710_000, 0, 'blocked'), (100_000, 610_001, 0, 'blocked'), (100_000, -1, 0, 'blocked'),
+  (709_999, 0, 1, 'sent'), (100_000, 0, -1, 'sent'), (709_998, 0, 0, 'ok'), (0, 709_998, 0, 'ok'),
 ])
-def test_late_dispatch_cannot_send_expired_packed_state(monkeypatch, replay_spec, prepare, transmit, expected):
+def test_late_dispatch_cannot_send_expired_packed_state(monkeypatch, replay_spec, prepare, history, transmit, expected):
   """A 48.29 ms wake-up with 1 ms of early work leaves 710 us for the entire request."""
   from openpilot.tools.jetson import fe_jetlink
   spec = replay_spec
@@ -438,6 +515,14 @@ def test_late_dispatch_cannot_send_expired_packed_state(monkeypatch, replay_spec
   output = np.zeros((1, 2576), np.float16)
   now = sent = 0
   begin = fe_jetlink.JetlinkClient.infer_begin
+  verify = fe_jetlink.Replay._verify_history
+  clients = []
+
+  def verify_history(link, frame):
+    nonlocal now
+    verify(link, frame)
+    if link.completed == frame == 1:
+      now += history
 
   class DelayedState(np.ndarray):
     def tobytes(self):
@@ -448,8 +533,10 @@ def test_late_dispatch_cannot_send_expired_packed_state(monkeypatch, replay_spec
 
   def send(*args, **kwargs):
     nonlocal now, sent
-    seq = begin(*args, **kwargs)
+    # A blocked copy alone cannot undo a client sequence already issued.
+    clients.append(args[0])
     sent += 1
+    seq = begin(*args, **kwargs)
     if sent == 2:
       now += transmit
     return seq
@@ -470,9 +557,10 @@ def test_late_dispatch_cannot_send_expired_packed_state(monkeypatch, replay_spec
     return {'outputs': output}
 
   monkeypatch.setattr(fe_jetlink.JetlinkClient, 'infer_begin', send)
+  monkeypatch.setattr(fe_jetlink.Replay, '_verify_history', verify_history)
   monkeypatch.setattr(fe, 'PACED_FRAMES', 2)
   report, digest = fe._paced_frames(spec, run, drive, 2, clock=lambda: now, sleep=wait, observe=None, jetlink=True)
-  assert sent == (1 if expected == 'blocked' else 2)
+  assert sent == clients[0].seq == (1 if expected == 'blocked' else 2)
   assert report['jetlink_frames'] == (2 if expected == 'ok' else 1)
   if expected == 'ok':
     assert digest and not report['late'] and report['max_work_ns'] == fe.PERIOD_NS - 1
@@ -480,12 +568,15 @@ def test_late_dispatch_cannot_send_expired_packed_state(monkeypatch, replay_spec
     assert digest is None and report['late'] and report['timing_failure_frame'] == 2
     assert report['dispatch_offset_ns'] == 48_290_000 and report['early_setup_ns'] == MS
     assert report['send_start_offset_ns'] == 48_290_000 + prepare
+    if history:
+      assert report['client_start_offset_ns'] == 48_290_000 + prepare + history
+      assert 'send_copy_offset_ns' not in report and clients[0].dead
     assert ('send_offset_ns' in report) == (expected == 'sent')
     assert 'queue_start_offset_ns' not in report
-    if prepare < 0 or transmit < 0:
+    if min(prepare, history, transmit) < 0:
       assert report['max_slot_ns'] == report['max_work_ns'] == 1
     else:
-      assert report['max_slot_ns'] == 48_290_000 + prepare + transmit
+      assert report['max_slot_ns'] == 48_290_000 + prepare + history + transmit
       assert report['max_work_ns'] == MS + report['max_slot_ns']
 
 

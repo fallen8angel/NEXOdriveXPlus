@@ -24,7 +24,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
 # The detached archive loads the continuous driver under the same pinned package as fe_study.
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink',
          *('nexo_usb/fe_continuous.py' if name == 'fe_continuous' else f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '7258bab4495e767148a955f0cbfbb244d68e9c4204b254d035a59654a929770f'
+PAYLOAD_SHA = '00f87406affeccf6072b6acf5d0a05202443ee7bf0dfe772a98bc179bca7833e'
 
 
 class Stop(RuntimeError):
@@ -705,7 +705,8 @@ def validate_paced(reply, *, paced=True):
       or any(k in metrics for k in ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
                                      'copy_begin_offset_ns', 'copy_end_offset_ns', 'copy_thread_ns', 'compare_thread_ns', 'terminal_offset_ns',
                                      'request_thread_ns', 'hash_thread_ns', 'send_copy_offset_ns', 'img_cast_offset_ns', 'big_img_cast_offset_ns',
-                                     'send_start_offset_ns', 'send_offset_ns', 'request_header_offset_ns', 'input_checked_offset_ns',
+                                     'send_start_offset_ns', 'client_start_offset_ns', 'send_offset_ns', 'request_header_offset_ns',
+                                     'input_checked_offset_ns',
                                      'queue_start_offset_ns', 'img_queue_offset_ns', 'big_img_queue_offset_ns',
                                      'img_gather_offset_ns', 'big_img_gather_offset_ns',
                                      'hash_start_offset_ns', 'big_img_hash_offset_ns', 'img_hash_offset_ns', 'camera_hashed_bytes',
@@ -934,6 +935,7 @@ def summarize(reply, run, *, paced=False, wait_memory=False):
               print('재확인 시 예정 시각에 도달해 예약 대기 생략')
           for key, title in (('ready_offset_ns', '입력 준비 후'), ('wait_offset_ns', '대기 직전 재확인'),
                              ('dispatch_offset_ns', '요청 시작'), ('send_start_offset_ns', '상태 복사 후 송신 직전'),
+                             ('client_start_offset_ns', '입력 이력 확인 후 Jetlink 호출 직전'),
                              ('copy_begin_offset_ns', '로컬 수신 버퍼 복사 직전'), ('copy_end_offset_ns', '로컬 수신 버퍼 복사 직후'),
                              ('send_copy_offset_ns', '로컬 요청 복사 중'), ('send_offset_ns', '로컬 요청 송신 후'),
                              ('request_header_offset_ns', '로컬 요청 헤더 확인 후'), ('input_checked_offset_ns', '입력 바이트 대조 후'),

@@ -407,7 +407,10 @@ def defer_latin(renderer, rl):
       if scratch.size < count:
         scratch = np.empty(count, np.uint8)
       scratch[:count] = pixels[1::2]
-      packed[index] = zlib.compress(scratch[:count], 1)
+      # Each glyph is independent. Short runs of flat alpha need neither
+      # a 32 KiB history nor a full default DEFLATE hash table.
+      encoder = zlib.compressobj(1, wbits=11, memLevel=5, strategy=zlib.Z_RLE)
+      packed[index] = encoder.compress(scratch[:count]) + encoder.flush()
       del pixels  # Drop the borrowed image view before any UnloadImage call.
   # Only release memory once every non-fallback image has a recoverable copy.
   renderer._fe_latin = font
@@ -429,8 +432,14 @@ def _prepare_masks(renderer, font, text, rl, *, temporary=None):
         image = font.glyphs[index].image
         if image.data:
           continue
-        alpha = zlib.decompress(renderer._fe_packed_latin[index])
-        if len(alpha) != image.width*image.height:
+        if not (0 < image.width <= 320 and 0 < image.height <= 320):
+          return False
+        # Stop at the first excess pixel and require exactly one complete
+        # stream before allocating the raylib image.
+        count = image.width*image.height
+        decoder = zlib.decompressobj()
+        alpha = decoder.decompress(renderer._fe_packed_latin[index], count + 1)
+        if len(alpha) != count or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
           return False
         raw = bytearray(b'\xff') * (2*len(alpha))
         raw[1::2] = alpha

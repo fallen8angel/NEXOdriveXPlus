@@ -74,11 +74,12 @@ def test_boot_crossing_during_full_sample(monkeypatch, pause):
 
 
 def test_hud_gap_and_cpu_overlap_is_not_causation():
-  source = {'performance': {'sample_monotonic': 10., 'cpu_busy_pct': {'cpu': 90},
+  source = {'performance': {'sample_monotonic': 10., 'hud_trace_age_s': .1, 'cpu_busy_pct': {'cpu': 90},
                            'hud_pipeline': {'panel_gap_count': 2},
                            'server_scheduler_threads': [{'runqueue_wait_ms': 100}]}}
   a = compact(source, unix_now=1000)
   assert a['panel_gap_delta'] is None
+  source['performance']['sample_monotonic'] += 5
   source['performance']['hud_pipeline']['panel_gap_count'] = 3
   b = compact(source, a, unix_now=1005)
   assert b['panel_gap_delta'] == 1
@@ -86,6 +87,23 @@ def test_hud_gap_and_cpu_overlap_is_not_causation():
   assert correlate([a, b])['gap_with_scheduler_wait'] == 1
   assert correlate([a, b])['causation_proven'] is False
   assert MAX_SAMPLES <= 48
+
+
+@pytest.mark.parametrize('fault', ['same', 'late', 'reversed', 'new_pid', 'lost_pid', 'old_trace', 'stale', 'missing', 'negative'])
+def test_boot_ram_is_independent_of_unknown_panel_interval(fault):
+  def point(stamp, ram, count, pid, age, last=None):
+    return compact(dict(performance=dict(sample_monotonic=stamp, memory=dict(memavailable_kb=ram),
+                        cpu_busy_pct=dict(cpu=90), hud_trace_age_s=age, hud_pipeline=dict(panel_gap_count=count),
+                        hud_python_gc=dict(available=True, pid=pid, age_s=.1),
+                        processes=[dict(service='nexo-hud-renderer', pid=pid)])), last, unix_now=1000)
+
+  old = point(31.765, 7016000, -1 if fault == 'negative' else 2, 17, 2. if fault == 'old_trace' else .1)
+  end = {'late': 39.266, 'reversed': 31.765}.get(fault, 36.765)
+  new = point(end, 6709043, 3, {'new_pid': 18, 'lost_pid': None}.get(fault, 17),
+              {'stale': 2., 'missing': None}.get(fault, .1), old)
+  assert new['memavailable_kb'] == 6709043 and new['panel_gap_count'] == 3
+  assert new['panel_gap_delta'] == (1 if fault == 'same' else None)
+  assert correlate([old, new])['gap_with_high_cpu'] == int(fault == 'same')
 
 
 def test_hud_gap_counter_reset_is_unknown():
