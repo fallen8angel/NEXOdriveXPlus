@@ -288,7 +288,7 @@ class _YuvInput:
     import ctypes as c
     pixels = self.width * 1920
     # A private IDR primer never needs a contiguous 3.4 MiB RGBA image.
-    # The same eight-row path also serves ordinary read-only inputs.
+    # Ordinary read-only views still use the eight-row scratch below.
     tiles = data.expand(self.width) if isinstance(data, _WarningTiles) else None
     frame = memoryview(data).cast('B') if tiles is None else None
     if tiles is not None and (len(tiles) != 4 * 1920 or any(len(tile) != self.width for tile in tiles)):
@@ -320,13 +320,21 @@ class _YuvInput:
         written = self._lib.sws_scale(self._context, direct, self._src_stride, 0, first_row, dst, self._dst_stride)
         if not 0 <= written <= first_row:
           raise RuntimeError('FFmpeg scaler failed')
-      for line in range(first_row, 1920, 8):
+      # The neutral primer is synchronous. Give swscale 64 rows per call
+      # directly from the joined bytes. Keep the SIMD guard in the same
+      # allocation and never retain a pointer after the call.
+      block = 64 if tiles is not None else 8
+      for line in range(first_row, 1920, block):
         if tiles is None:
           offset = line * self.width * 4
           rows[:] = frame[offset:offset + len(rows)]
+          src = self._src
         else:
-          rows[:] = b''.join(tiles[line * 4:(line + 8) * 4])
-        count = self._lib.sws_scale(self._context, self._src, self._src_stride, line, 8, dst, self._dst_stride)
+          pixels_rgba = b''.join(tiles[line * 4:(line + block) * 4] + (b'\0' * 128,))
+          src = (c.c_void_p * 4)(c.cast(pixels_rgba, c.c_void_p))
+        count = self._lib.sws_scale(self._context, src, self._src_stride, line, block, dst, self._dst_stride)
+        if tiles is not None:
+          del src, pixels_rgba
         if count < 0 or written + count > 1920:
           raise RuntimeError('FFmpeg scaler failed')
         written += count

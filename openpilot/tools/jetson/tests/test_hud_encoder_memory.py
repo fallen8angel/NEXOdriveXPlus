@@ -1127,3 +1127,34 @@ def test_native_primer_uses_only_verified_neutral_tiles(monkeypatch, width):
     assert scaler.convert(encoder.waiting_frame(width, h, True), size) == expected
   finally:
     pipe.close()
+
+
+@pytest.mark.parametrize('width', [462, 464])
+@pytest.mark.parametrize('bad', [None, 'short', 'overrun'])
+def test_neutral_tile_batches_are_bounded(width, bad):
+  import ctypes
+  import threading
+  calls = []
+  scaler = object.__new__(encoder._YuvInput)
+  scaler.width = width
+  scaler._context = True
+  scaler._lock = threading.Lock()
+  scaler._src_stride = scaler._dst_stride = None
+  scaler._rgba = bytearray(width * 8 * 4 + 128)
+  scaler._src = (ctypes.c_void_p * 4)(ctypes.addressof(ctypes.c_uint8.from_buffer(scaler._rgba)))
+  tiles = tuple(bytes([i % 251]) * width for i in range(1920 * 4))
+  source = encoder._WarningTiles(tiles)
+
+  def scale(ctx, data, stride, line, rows, dest, dest_stride):
+    assert line == sum(calls) and 0 < rows <= 64
+    assert ctypes.string_at(data[0], width * 4 * rows + 128) == b''.join(tiles[line*4:(line+rows)*4]) + bytes(128)
+    calls.append(rows)
+    return rows if not bad or line + rows != 1920 else rows + (1 if bad == 'overrun' else -1)
+
+  scaler._lib = SimpleNamespace(sws_scale=scale)
+  if bad:
+    with pytest.raises(RuntimeError, match='FFmpeg scaler failed|Incomplete FE YUV frame'):
+      scaler.convert(source, width * 4 * 1920)
+  else:
+    assert len(scaler.convert(source, width * 4 * 1920)) == width * 1920 * 3 // 2
+  assert calls == [64] * 30

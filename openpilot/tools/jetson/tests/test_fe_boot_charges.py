@@ -282,3 +282,25 @@ def test_unreadable_duplicate_is_not_a_unique_renderer(tmp_path, pid, unified):
   (tmp_path/'12/cmdline').write_bytes((tmp_path/'11/cmdline').read_bytes())
   (tmp_path/pid/'smaps_rollup').write_text('Pss: 4096 kB\n')
   assert not fe_study.hud_memory(lambda: True, tmp_path, tmp_path)
+
+
+@pytest.mark.parametrize('times,expected', [
+  ((.003, .011, .021, .024), 'both'),
+  ((.003, .011, .026, .026), 'service'),
+  ((.012, .010, .013, .014), 'none'),
+  ((.010, .011, .010, .013), 'service'),
+  ((.010, .011, .012, .011), 'none'),
+  ((.010, .011, .012, .251), 'none'),
+  ((.010, .251, .016), 'none'),
+])
+def test_full_boot_service_order(monkeypatch, times, expected):
+  clock = iter(35. + offset for offset in times)
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic=clock.__next__))
+  monkeypatch.setattr(history, 'service_counters', lambda: dict(hud_anon_kb=247600))
+  monkeypatch.setattr(history, 'boot_processes', lambda: dict(hud_renderer_pid=19))
+  perf = dict(sample_monotonic=35., memory=dict(memavailable_kb=6540*1024))
+  row = history.compact(dict(performance=perf), unix_now=1000.)
+  row.update(history._service_fields(perf))
+  assert row['memavailable_kb'] == 6540*1024
+  assert ('hud_anon_kb' in row) == (expected != 'none')
+  assert ('hud_renderer_pid' in row) == (expected == 'both')

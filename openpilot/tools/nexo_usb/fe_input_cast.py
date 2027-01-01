@@ -21,7 +21,9 @@ def native_u8_to_f16():
     raise ValueError('Unexpected FE input cast source')
   with tempfile.TemporaryDirectory(prefix='fe-input-cast-') as directory:
     library = Path(directory).resolve() / 'input_cast.so'
-    subprocess.run(['/usr/bin/cc', '-O3', '-fPIC', '-shared', '-fno-fast-math', '-x', 'c', '-', '-o', str(library)],
+    # Expose independent lookups to the compiler without changing the
+    # pinned Carrot source, the integer table or the opt-in boundary.
+    subprocess.run(['/usr/bin/cc', '-O3', '-funroll-loops', '-fPIC', '-shared', '-fno-fast-math', '-x', 'c', '-', '-o', str(library)],
                    cwd=directory, input=code, env={'PATH': '/usr/bin:/bin', 'TMPDIR': str(library.parent)},
                    check=True, capture_output=True, timeout=10)
     dll = ctypes.CDLL(str(library))

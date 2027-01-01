@@ -142,18 +142,23 @@ def _service_fields(performance):
   # Run only in the existing background sampler, never on the display path.
   # Reject slow collections rather than pairing service charges from a later interval.
   stamp = performance.get('sample_monotonic')
-  if type(stamp) not in (int, float) or not -.001 <= time.monotonic() - stamp <= .25:
+  entered = time.monotonic()
+  if type(stamp) not in (int, float) or not -.001 <= entered - stamp <= .25:
     return {}
   counters = _optional_charges(service_counters)
   # Match boot_point's absolute cutoff even when the full sample was
   # taken just before 90 s. Keep the independent service counters.
   start = time.monotonic()
-  if 0 <= stamp <= 90 and start <= 90 and -.001 <= start - stamp <= .025:
+  if not entered <= start or start - stamp > .25:
+    return {}
+  end = start
+  if 0 <= stamp <= 90 and start <= 90 and start - stamp <= .025:
     roles = _optional_charges(boot_processes)
     end = time.monotonic()
-    if start <= end <= 90 and -.001 <= end - stamp <= .025:
+    if start <= end <= 90 and end - stamp <= .025:
       counters.update(roles)
-  if not -.001 <= time.monotonic() - stamp <= .25:
+  finished = time.monotonic()
+  if not max(start, end) <= finished or finished - stamp > .25:
     return {}
   return counters
 

@@ -80,9 +80,10 @@ def _check_input_bytes(buf, payload, image, state):
   # One frame starts at byte zero in the synchronous loop. Bind the parsed
   # view to that exact byte range before comparing in-place on the bytearray.
   # startswith uses a bounded byte comparison without a per-word bool array.
-  if (payload.obj is not buf or not payload.c_contiguous or payload.format != 'B'
-      or np.frombuffer(payload, np.uint8).__array_interface__['data'][0]
-      != np.frombuffer(buf, np.uint8).__array_interface__['data'][0] + P.HEADER_SIZE):
+  # Two one-byte views overlap only at the same address. Avoid materializing
+  # two arrays and their array interface dictionaries for each request.
+  if (payload.obj is not buf or not payload.c_contiguous or payload.format != 'B' or payload.ndim != 1
+      or not np.shares_memory(payload[:1], memoryview(buf)[P.HEADER_SIZE:P.HEADER_SIZE + 1])):
     raise LinkError('Unexpected FE Jetlink input bytes view')
   offset = P.HEADER_SIZE + P.INFER_REQ_SIZE
   for source in (image, state):
@@ -146,6 +147,11 @@ class Replay:
     loaded = Loaded(spec.sha256, spec, self.engine, queues, self.inputs)
     host = SimpleNamespace(lock=threading.Lock(), loaded=loaded, telemetry=NoTelemetry(), frame_stats=FrameStats(maxlen=1))
     stream = _Loop(max(spec.infer_req_nbytes, P.INFER_RESP_SIZE + spec.output_nbytes) + P.HEADER_SIZE + 1)
+    # RxBuffer reuses one fixed allocation here. Pin a no-copy array view
+    # for alias checks so the received bytes can never attest themselves.
+    self._rx_buf = stream.rx.buf
+    self._rx_view = stream.rx.view
+    self._rx_bytes = np.frombuffer(self._rx_buf, np.uint8)
     self.session = Session(stream, host)
     self.session.request = Request(spec.sha256, spec.nbytes, spec.frame_skip)
     self.client = JetlinkClient(stream, name='nexo-fe-bench')
@@ -221,7 +227,9 @@ class Replay:
     fid = self.completed + 1
     try:
       if (image.shape != self.image_shape or image.dtype != np.uint8 or not image.flags.c_contiguous
-          or state.shape != (self.state_size,) or state.dtype != np.float32 or not state.flags.c_contiguous):
+          or state.shape != (self.state_size,) or state.dtype != np.float32 or not state.flags.c_contiguous
+          or stream.rx.buf is not self._rx_buf or stream.rx.view is not self._rx_view
+          or np.shares_memory(image, self._rx_bytes) or np.shares_memory(state, self._rx_bytes)):
         raise LinkError('Unexpected FE Jetlink input layout')
       self._verify_history(self.completed)
       checkpoint = self.request_checkpoint

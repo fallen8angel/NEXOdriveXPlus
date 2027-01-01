@@ -566,6 +566,42 @@ def test_agnos_requires_usbfs_driver_on_ncm_bus(monkeypatch, agnos_host, when, o
   assert calls == [('claim', 3), *ready, ('release', 3), 'close']
 
 
+@pytest.mark.parametrize('when', ['claim', 'replay'])
+@pytest.mark.parametrize('slot', [None, 0, 1, 3])
+def test_agnos_rechecks_bindings_after_descriptor_scan(monkeypatch, agnos_host, when, slot):
+  net, ai = agnos_host
+  ids = (0x04d8, 0x1234)
+  state = None
+  removed = None
+
+  def change(stage):
+    nonlocal state, removed
+    state = stage
+    if stage == 'release' and removed is not None and slot != 3:
+      # Restore the NCM binding to make a post-release-only check insufficient.
+      removed.symlink_to(net.parent.parent / 'cdc_ncm')
+
+  original = type(net).read_text
+
+  def read_text(path, *args, **kwargs):
+    nonlocal removed
+    value = original(path, *args, **kwargs)
+    if state == when and slot is not None and path == ai.parent / 'devnum' and removed is None:
+      # The directories, descriptor contents and route still match after unbind.
+      removed = net.with_name(f'1-4:1.{slot}') / 'driver'
+      removed.unlink()
+    return value
+
+  calls = simulate_bulk_claim(monkeypatch, agnos_host, ids, change=change)
+  monkeypatch.setattr(type(net), 'read_text', read_text)
+  error = nullcontext() if slot is None else pytest.raises(ValueError)
+  with error, bench.bulk_host(ids):
+    calls.append('ready')
+    change('replay')
+  ready = ['ready'] if when == 'replay' or slot is None else []
+  assert calls == [('claim', 3), *ready, ('release', 3), 'close']
+
+
 @pytest.mark.parametrize('fault', ['ok', 'unbound', 'ncm', 'index', 'mapping'])
 def test_bulk_rechecks_claim_before_return(monkeypatch, agnos_host, fault):
   net, ai = agnos_host
@@ -1736,3 +1772,23 @@ def test_bulk_reset_watchdog(monkeypatch, planes, case):
     with pytest.raises(RuntimeError, match=reason[case]):
       bench.bulk_stream(None, bytes(32), planes, guard, [output.tobytes()]*2, {})
     assert sent == list(range(1, slow+1))
+
+
+@pytest.mark.parametrize('replacement', ['missing', 'directory', 'symlink'])
+def test_bulk_unclaimed_interface_must_survive_scan(monkeypatch, agnos_host, replacement):
+  net, ai = agnos_host
+  original = type(net).read_text
+
+  def read_text(path, *args, **kwargs):
+    value = original(path, *args, **kwargs)
+    if path == ai.parent / 'devnum':
+      moved = ai.rename(ai.with_name('absent'))
+      if replacement == 'directory':
+        ai.mkdir()
+      elif replacement == 'symlink':
+        ai.symlink_to(moved)
+    return value
+
+  monkeypatch.setattr(type(net), 'read_text', read_text)
+  with pytest.raises(ValueError, match='binding changed'):
+    bench.bulk_target(net, (0x04d8, 0x1234))

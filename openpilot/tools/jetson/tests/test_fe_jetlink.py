@@ -489,3 +489,77 @@ def test_default_image_history_released_before_fe_allocations(vendor, monkeypatc
   queue, _ = fe.recurrent_buffers(spec, original=original, borrow_images=borrow)
   assert later == [0, 0]
   assert not np.shares_memory(queue.img_q.buf, queue.big_img_q.buf)
+
+
+@pytest.mark.parametrize('part', ['img', 'big_img', 'controls', 'feedback', 'replaced'])
+def test_request_source_cannot_alias_receive_buffer(vendor, monkeypatch, part):
+  module, spec = vendor
+  link = module.Replay(spec)
+  stream = link.client.t
+  start = module.P.HEADER_SIZE + module.P.INFER_REQ_SIZE
+  packed = start + spec.warped_nbytes
+  if part == 'replaced':
+    stream.rx.buf = bytearray(len(stream.rx.buf))
+    stream.rx.view = memoryview(stream.rx.buf)
+    part = 'img'
+  offset = dict(img=start, big_img=packed - 1, controls=packed, feedback=packed + (spec.packed_nelem - 1) * 4)[part]
+  image = np.zeros(spec.warped_shape, np.uint8)
+  state = np.zeros(spec.packed_nelem, np.float32)
+  if offset < packed:
+    image = np.frombuffer(stream.rx.buf, np.uint8, count=image.size, offset=start).reshape(spec.warped_shape)
+  else:
+    state = np.frombuffer(stream.rx.buf, np.float32, count=state.size, offset=packed)
+  # Even a read-only sender could otherwise attest the receiver's own corrupted bytes.
+  image.flags.writeable = state.flags.writeable = False
+  recv = stream.recv
+
+  def damage(*args, **kwargs):
+    message = recv(*args, **kwargs)
+    if message.msg_type == module.P.Msg.INFER_REQ:
+      stream.rx.buf[offset] ^= 1
+    return message
+
+  monkeypatch.setattr(stream, 'recv', damage)
+  with pytest.raises(module.LinkError, match='input layout'):
+    link.exchange(image, state, True, lambda _: {'outputs': np.zeros((1, 2576), np.float16)})
+  assert link.client.dead and not link.client.seq and not link.completed and not stream.rx.available
+
+
+@pytest.mark.parametrize('camera', [None, 'img'])
+def test_camera_conversion_rejects_overlap_before_first_block(vendor, camera):
+  # A block can overwrite the next block's source even if np.take protects a single call.
+  dest = np.full(196608, 3.34, np.float16)
+  src = dest.view(np.uint8)[:dest.size]
+  src.flags.writeable = False
+  before = dest.tobytes()
+  with pytest.raises(ValueError, match='plane layout'):
+    fe._convert_image(src, dest, camera=camera)
+  assert dest.tobytes() == before
+
+
+@pytest.mark.parametrize('tail', [0, 1, 7, 15, 31])
+def test_native_cast_full_camera_and_unaligned_tail(converter, tail):
+  size = 196608 + tail
+  # All byte values, an odd source address and guards on both sides of
+  # the output. An unrolled loop must never round the final write up.
+  source = np.arange(size + 1, dtype=np.uint8)[1:]
+  source.flags.writeable = False
+  storage = np.full(size + 2, 0x7e01, dtype=np.uint16)
+  out = storage[1:-1].view(np.float16)
+  assert converter(source, out) is out
+  assert storage[0] == storage[-1] == 0x7e01
+  assert out.tobytes() == source.astype(np.float16).tobytes()
+
+
+def test_replaced_transport_view_cannot_overwrite_source(vendor):
+  module, spec = vendor
+  link = module.Replay(spec)
+  rx = link.client.t.rx
+  # The bytearray can stay pinned while the transport replaces only the
+  # destination view. A header write would corrupt the read-only camera.
+  rx.view = memoryview(bytearray(len(rx.buf)))
+  image = np.frombuffer(rx.view, np.uint8, count=spec.warped_nbytes).reshape(spec.warped_shape)
+  image.flags.writeable = False
+  with pytest.raises(module.LinkError, match='input layout'):
+    link.exchange(image, np.zeros(spec.packed_nelem, np.float32), True, lambda _: pytest.fail('engine called'))
+  assert not image.any() and not link.client.seq and link.client.dead

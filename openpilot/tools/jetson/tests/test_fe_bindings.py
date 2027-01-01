@@ -71,7 +71,7 @@ def fe_engine():
   *(f'{kind}_staged_{op}_{step}' for kind in ('transient', 'timeout') for op in ('reset', 'readback')
     for step in ('replay', 'control', 'repeat')),
   *(f'{kind}_staged_readback_{step}' for kind in ('transient', 'timeout') for step in ('raw', 'graph', 'first', 'sample', 'final')),
-  *(f'{kind}_partial{sent}_readback_{step}' for kind in ('transient', 'timeout') for sent in (1, 6)
+  *(f'{kind}_partial{sent}_readback_{step}' for kind in ('transient', 'timeout') for sent in (1, 6, 7)
     for step in ('raw', 'graph', 'first', 'sample', 'final', 'replay', 'control', 'repeat')),
   *(f'{kind}_partial{sent}_reset_{step}' for kind in ('transient', 'timeout') for sent in (1, 6)
     for step in ('raw', 'graph', 'first', 'sample', 'final', 'replay', 'control', 'repeat')),
@@ -120,7 +120,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   calls = []
   # Run a plain warmup, optionally a captured graph, then 3+2 benchmarks and a final replay.
   staged = '_staged_' in fault
-  partial = {'partial1': 1, 'partial6': 6}.get(fault.partition('_')[2].partition('_')[0], 0)
+  partial = {'partial1': 1, 'partial6': 6, 'partial7': 7}.get(fault.partition('_')[2].partition('_')[0], 0)
   action = fault.replace('_staged_', '_').replace(f'_partial{partial}_', '_')
   reset_fault = action.partition('_reset_')[2] if action.startswith(('timeout_reset_', 'transient_reset_')) else ''
   readback_fault = action.partition('_readback_')[2] if action.startswith(('timeout_readback_', 'transient_readback_')) else ''
@@ -176,8 +176,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       copy(*args)
     transfers.memcpy_d2h_async = readback
     if partial:
-      # The simulated full audit normally expects all seven submissions.
-      # On a mid-audit abort, drain only the copies already in flight.
+      # A failed guard must drain every pending copy, including a full
+      # set of seven if the output enqueue crossed the RAM floor.
       synchronize = transfers.stream_sync
       def drain_partial(stream):
         if launches == stop_at and len(transfers.pending) == partial:
@@ -405,7 +405,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     else:
       if phase[-1] == 'postload':
         # RAM recovers before the last benchmark readback.
-        if ((fault.startswith('transient_partial') and len(submitted) == partial)
+        # A dip at the final enqueue recovers as soon as stream_sync drains it.
+        if ((fault.startswith('transient_partial') and len(submitted) == partial and (partial != 7 or transfers.pending))
             or (fault.startswith('transient_staged_') and staged_at)
             or (fault.startswith('transient_reset_') and resets == stop_at and launches < resets)
             or (fault.startswith('transient_readback_') and launches == stop_at and not submitted)
@@ -474,6 +475,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
       if staged:
         return deadline - slots + int(bool(staged_at))
       if partial:
+        if partial == 7 and len(submitted) >= partial and len(transfers.pending) == partial:
+          calls.append('deadline')
         return deadline - slots + int(len(submitted) >= partial)
       if readback_fault:
         return deadline - slots + int(launches >= stop_at)
@@ -611,6 +614,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
     assert len(submitted) == partial and not transfers.pending
     if partial:
       assert calls[-2:] == ['drain', 'close']
+      if partial == 7 and fault.startswith('timeout_'):
+        assert calls[-3:] == ['deadline', 'drain', 'close']
     if staged:
       assert staged_at == [stop_at]
     assert launches == resets == stop_at and calls[-1] == 'close'

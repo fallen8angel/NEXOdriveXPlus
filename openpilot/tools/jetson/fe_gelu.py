@@ -307,11 +307,10 @@ def _image_lut_bytes():
 def _paired_image_lut():
   """Two adjacent bytes to two FP16 bit patterns in native memory order."""
   import numpy as np
-  lut = np.frombuffer(_image_lut_bytes(), np.uint16)
-  pairs = np.empty((256, 256, 2), np.uint16)
-  low = 0 if np.little_endian else 1
-  pairs[:, :, low] = lut
-  pairs[:, :, 1-low] = lut[:, None]
+  lut = np.frombuffer(_image_lut_bytes(), np.uint16).astype(np.uint32)
+  # Native uint16 indices and uint32 results have the same byte order.
+  # Fill the table in one contiguous pass during the first camera cast.
+  pairs = (lut[:, None] << 16) | lut
   return np.frombuffer(pairs.tobytes(), np.uint32)
 
 
@@ -323,7 +322,8 @@ def _convert_image(value, dest, *, camera=None, checkpoint=None):
   import numpy as np
   from jetlink.queues import _U8_TO_F16_BITS
   if (value.dtype != np.uint8 or value.shape != dest.shape or dest.dtype != np.float16
-      or not value.flags.c_contiguous or not dest.flags.c_contiguous):
+      or not value.flags.c_contiguous or not dest.flags.c_contiguous or not dest.flags.writeable
+      or np.shares_memory(value, dest)):
     raise ValueError('Unexpected FE camera plane layout')
   # A truncated LUT would silently remap camera bytes under either clip or
   # wrap. With the full uint8 domain every index is in range, so we can

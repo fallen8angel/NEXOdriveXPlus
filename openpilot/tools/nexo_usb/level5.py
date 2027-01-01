@@ -6877,6 +6877,7 @@ def agnos_owner_proof(interface, run=Path('/run/nexo-fe-bulk'), mount=Path('/dev
 
 def bulk_target(net, ids, *, claimed=False):
   """Check the dedicated AI mapping on the same physical device as cdc_ncm."""
+  from os.path import samestat
   ncm = net.resolve(strict=True)
   device = ncm.parent
   def number(path):
@@ -6888,11 +6889,14 @@ def bulk_target(net, ids, *, claimed=False):
              and (p / 'interface').read_text().strip() == 'NEXO FE AI bench']
   require(len(choices) == 1, 'Missing or ambiguous dedicated AI interface')
   target, = choices
+  identity = target.lstat()
   driver = target / 'driver'
-  # Linux registers usbfs and cdc_ncm under the same USB bus drivers directory.
-  require(target != ncm and target.parent == device and not target.is_symlink()
-          and (driver.is_symlink() and driver.is_dir() and driver.resolve(strict=True) == ncm_driver.with_name('usbfs') if claimed
-               else not driver.is_symlink() and not driver.exists())
+  def bound(link, owner):
+    return link.is_symlink() and link.is_dir() and link.resolve(strict=True) == owner
+  def ai_binding():
+    # Linux registers usbfs and cdc_ncm under the same USB bus drivers directory.
+    return bound(driver, ncm_driver.with_name('usbfs')) if claimed else not driver.is_symlink() and not driver.exists()
+  require(target != ncm and target.parent == device and not target.is_symlink() and ai_binding()
           and all(number(target / field) == 255 for field in ('bInterfaceClass', 'bInterfaceSubClass', 'bInterfaceProtocol'))
           and number(target / 'bAlternateSetting') == 0, 'Reserved or active interface')
   endpoints = list(target.glob('ep_*'))
@@ -6910,6 +6914,7 @@ def bulk_target(net, ids, *, claimed=False):
   require(target.name == f'{device.name}:{config}.{interface}'
           and (ids != (0x04d8, 0x1234) or (config, interface) == (1, 3)), 'Changed AI interface mapping')
   companions = ()
+  data_driver = None
   if ids == (0x04d8, 0x1234):
     # The detached AGNOS owner publishes precisely NCM control/data, ADB and AI.
     # Check the decimal sysfs counts even if all four interface paths still exist.
@@ -6932,8 +6937,7 @@ def bulk_target(net, ids, *, claimed=False):
       if cls == 10:
         # Active endpoints can outlive a data interface unbind. cdc_ncm owns both interfaces.
         data_driver = peer / 'driver'
-        require(data_driver.is_symlink() and data_driver.is_dir() and data_driver.resolve(strict=True) == ncm_driver,
-                'Changed NCM data driver')
+        require(bound(data_driver, ncm_driver), 'Changed NCM data driver')
       elif cls == 255:
         require(number(peer / 'bInterfaceSubClass') == 0x42 and number(peer / 'bInterfaceProtocol') == 1
                 and number(peer / 'bAlternateSetting') == 0 and number(peer / 'bNumEndpoints') == 2, 'Changed ADB interface')
@@ -6964,7 +6968,14 @@ def bulk_target(net, ids, *, claimed=False):
     # A second valid enumeration can keep the same AI addresses while
     # exchanging NCM and ADB endpoints. Preserve ownership in class order.
     companions = slots[2], slots[10], slots[255]
-  return (int((device / 'busnum').read_text()), int((device / 'devnum').read_text()), config, interface, in_addr, out_addr, *companions)
+  bus, address = int((device / 'busnum').read_text()), int((device / 'devnum').read_text())
+  # An unbind during the descriptor walk can be hidden by releaseInterface().
+  # A missing driver is only evidence of an unclaimed interface if the
+  # same interface is still present at the end of the scan.
+  require(target.is_dir() and samestat(identity, target.lstat())
+          and net.resolve(strict=True) == ncm and bound(ncm / 'driver', ncm_driver)
+          and (data_driver is None or bound(data_driver, ncm_driver)) and ai_binding(), 'USB binding changed during scan')
+  return (bus, address, config, interface, in_addr, out_addr, *companions)
 
 
 def send_ai_fd():
