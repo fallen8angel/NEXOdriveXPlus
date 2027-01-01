@@ -27,7 +27,7 @@ def simulate_readback(mark, inputs):
 
 
 def play(monkeypatch, at, *, prepare=0, hashing=0, upload=0, check=0, skipped=0, calls=None, runtime=12 * MS, terminal=0,
-         panel_skew=None, preempt=0, waits=None):
+         panel_skew=None, preempt=0, waits=None, change=None):
   now = completed = interruption = 0
   feeds = {'img': np.zeros(1, np.float16)}
   output = np.zeros((1, 2576), np.float16)
@@ -48,6 +48,8 @@ def play(monkeypatch, at, *, prepare=0, hashing=0, upload=0, check=0, skipped=0,
       if completed + 1 == at:
         now += prepare
         interruption = preempt
+        if change is not None:
+          change(feeds, output, evidence, expected, completed % 148)
       step(label, feeds)
 
   fingerprint, record = fe._input_hash, fe.record
@@ -412,3 +414,32 @@ def test_late_dispatch_cannot_send_expired_packed_state(monkeypatch, replay_spec
     assert report['send_start_offset_ns'] == 48_290_000 + prepare
     assert ('send_offset_ns' in report) == (expected == 'sent')
     assert 'queue_start_offset_ns' not in report
+
+
+@pytest.mark.parametrize('at', [149, 9001])
+@pytest.mark.parametrize('fault', ['image', 'hidden', 'machine'])
+def test_repeated_slot_keeps_the_admitted_reference(monkeypatch, at, fault):
+  # The output digest covers the first cycle. A later cycle must not use
+  # new comparison targets while still reporting the original digest.
+  monkeypatch.setattr(fe, 'PACED_FRAMES', at)
+  calls = []
+
+  def change(feeds, output, evidence, expected, index):
+    if fault == 'image':
+      feeds['img'][0] = -0.
+      evidence['frame_hashes'][index] = fe._input_hash(feeds)
+    elif fault == 'hidden':
+      output[0, 1575] = -0.
+      expected[index] = (expected[index][0], output.tobytes())
+    else:
+      evidence['machine'] = 'other-machine'
+
+  if fault == 'hidden':
+    result = play(monkeypatch, at, change=change, calls=calls)
+    assert not fe.paced_passed(result)
+    assert result['outputs']['first_difference'] == at and result['outputs']['hidden_differences'] == 1
+  else:
+    with pytest.raises(ValueError, match='history|reference'):
+      play(monkeypatch, at, change=change, calls=calls)
+    if fault == 'image':
+      assert len(calls) == at - 1

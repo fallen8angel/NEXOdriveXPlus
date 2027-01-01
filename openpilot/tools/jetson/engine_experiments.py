@@ -120,7 +120,7 @@ def _parser_hook(fe, patch_file):
 
 
 @contextmanager
-def checked_parser_input(trial):
+def checked_parser_input(trial, *, before_digest=None):
   """Stage a verified, already-adapted export for one isolated build.
 
   The normal adapter accepts raw UINT8 NEXO only. These exports already
@@ -128,7 +128,7 @@ def checked_parser_input(trial):
   """
   import os
   from openpilot.tools.jetson import fe_gelu
-  from openpilot.tools.jetson.prepare_engine import digest
+  from openpilot.tools.jetson.prepare_engine import DIGEST_BLOCK_BYTES, digest
   linked = None
   staged = None
 
@@ -139,7 +139,7 @@ def checked_parser_input(trial):
     # As in Carrot's Parallax builder, hint only after parser success. Hold
     # the verified private export by descriptor, never reopen the live model.
     import stat
-    with open(linked, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
+    with open(linked, 'rb', buffering=0, opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
       fd = stream.fileno()
       info = os.fstat(fd)
       if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 2 or staged is None
@@ -149,8 +149,10 @@ def checked_parser_input(trial):
       # the actual file held by the parser handoff before starting the build.
       if info.st_ctime_ns != staged.st_ctime_ns or info.st_size != staged.st_size:
         raise ValueError('FE parser input metadata changed during parse')
+      if before_digest is not None:
+        before_digest()
       check = hashlib.sha256()
-      block = bytearray(128 << 10)
+      block = bytearray(DIGEST_BLOCK_BYTES)
       view = memoryview(block)
       while count := stream.readinto(block):
         check.update(view[:count])
@@ -169,6 +171,8 @@ def checked_parser_input(trial):
 
   def copy_checked(source, destination):
     nonlocal linked, staged
+    if before_digest is not None:
+      before_digest()
     if (Path(source).resolve() != Path(trial['onnx']).resolve()
         or digest(source) != trial['sha256']):
       raise ValueError('Refusing an unverified experimental parser input')
@@ -566,7 +570,10 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
   row = {**trial, 'state': 'building', 'production_cache_published': False,
          'numerical_equivalence_verified': False, 'vehicle_approved': False,
          'memory_before': memory_snapshot(), 'build_log': str(plan.with_suffix('.build.json'))}
+  before_digest = None
   def analysis(path):
+    if before_digest is not None:
+      before_digest()
     if digest(path) != trial['sha256']:
       raise ValueError('Experimental ONNX changed before build')
     return {'source_model_sha256': MODEL_SHA, 'candidate_sha256': trial['sha256'],
@@ -622,6 +629,12 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       def check_saved_plan():
         if fe_plan_identity(plan.lstat()) != saved_plan:
           raise ValueError('FE plan changed after builder handoff')
+
+      def before_digest():
+        # Analysis, Jetlink's patch callback and the post-parse link check
+        # each allocate a read block while native objects may still be live.
+        _reserve_fe_load(DIGEST_BLOCK_BYTES, low_water)
+        check_trial_room()
 
       def checked_digest(path, samples=None):
         # The periodic sampler has stopped. Both the saved engine and the
@@ -684,7 +697,8 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
 
       resources = bounded_vendor_builder(builder, 256, allow_low_memory=True, no_compilation_cache=True, on_verified=parsed)
       trial_workspace = 256 << 20
-    with (build_memory(directory / 'build-memory.json') as low_water, checked_parser_input(trial) as release_link,
+    with (build_memory(directory / 'build-memory.json') as low_water,
+          checked_parser_input(trial, before_digest=before_digest) as release_link,
           trial_network_typing(builder, trt, trial['name']), resources):
       if trial['name'] == fe_gelu.TRIAL:
         initial = (row['memory_before'].get('MemAvailable_bytes'), _sampled_minimum(low_water, 1))
@@ -1062,7 +1076,7 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
   import os
   import sys
   from openpilot.tools.jetson import fe_gelu
-  from openpilot.tools.jetson.prepare_engine import MODEL, store, runtime_preflight, digest
+  from openpilot.tools.jetson.prepare_engine import DIGEST_BLOCK_BYTES, MODEL, store, runtime_preflight, digest
   from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
   result = {'state': 'running', 'phase': 'experiment_matrix', 'model_sha256': MODEL_SHA,
             'production_cache_published': False, 'driving_activation_performed': False,
@@ -1083,7 +1097,8 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
       return
     available = fe_host_memory().get('MemAvailable_bytes')
     result.setdefault('runtime_checkpoints', {})[step] = available
-    if type(available) is not int or not 2 << 30 <= available <= 16 << 30:
+    pending = DIGEST_BLOCK_BYTES if step == 'model' else 0
+    if type(available) is not int or not (2 << 30) + pending <= available <= 16 << 30:
       raise MemoryError('FE runtime reserve below 2 GiB or unknown at ' + step)
     now = time.monotonic_ns()
     if paced:

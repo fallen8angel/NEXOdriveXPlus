@@ -330,7 +330,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, f
   monkeypatch.setattr(fe_gelu, 'binding_guard', tracked_guard)
   engine.warm, engine.run, engine.close = warm, run, close
   monkeypatch.setattr(trt_diagnostics, 'instrument_builder', lambda *a, **k: None)
-  monkeypatch.setattr(experiments, 'checked_parser_input', lambda _: nullcontext(lambda: True))
+  monkeypatch.setattr(experiments, 'checked_parser_input', lambda _, **kw: nullcontext(lambda: True))
   floor = 2 << 30
   after = None if fault == 'missing_after' else floor - 1024 * (fault == 'low_after')
   snapshots = iter((floor - 1024 * (fault == 'low_before'), after, floor))

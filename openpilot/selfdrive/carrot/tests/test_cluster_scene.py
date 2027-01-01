@@ -1103,3 +1103,16 @@ def test_raw_label_positions_are_reused_by_value_and_preserve_stroke_order(monke
   records.clear()
   assert not renderer._draw_stroked_text_raw("꺼짐", 0, 0, 20, "text", "outline", 2, anchor)
   assert not records
+
+
+@pytest.mark.parametrize("color,alpha,expected", [
+  ((31, 45, 70), None, (31, 45, 70, 255)),
+  ((31, 45, 70, 0), None, (31, 45, 70, 0)),
+  ((31, 45, 70, 20), 0, (31, 45, 70, 0)),
+  ((31.5, 45.2, 70.9, 2.2), 97.8, (31, 45, 70, 97)),
+  ((True, False, 70, 2.2), None, (1, 0, 70, 2)),
+])
+def test_renderer_color_key_stays_normalized(monkeypatch, color, alpha, expected):
+  monkeypatch.setattr(cluster_renderer, "_cached_rl_color", lambda *rgba: rgba)
+  value = cluster_renderer.rl_color(color, alpha)
+  assert value == expected and all(type(v) is int for v in value)

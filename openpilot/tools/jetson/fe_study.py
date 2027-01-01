@@ -216,7 +216,11 @@ def verdict(result, *, paced=False):
     active_mib = {k: v >> 20 for k, v in inference.items() if k in expected and type(v) is int and 0 <= v <= 16 << 30}
   complete = set(active_mib) == expected and set(inference) == expected
   cpu_reserved = fe_cpu_reserved(memory)
-  reserved = (low is not None and low >= 2 << 30 and type(remaining) is int and 2 << 30 <= remaining <= 16 << 30
+  # Revalidate the original model digest's pending read buffer. The
+  # minimum alone cannot distinguish this boundary from a later idle one.
+  model_free = startup.get('model') if isinstance(startup, dict) else None
+  model_short = type(model_free) is int and model_free < (2 << 30) + prepare_engine.DIGEST_BLOCK_BYTES
+  reserved = (not model_short and low is not None and low >= 2 << 30 and type(remaining) is int and 2 << 30 <= remaining <= 16 << 30
               and load_low is not None and load_low >= 2 << 30
               and complete and min(active_mib.values()) >= 2048
               and cpu_reserved and fe_heap_reserved(memory.get('parser')) and fe_heap_reserved(memory.get('preload')))
@@ -407,7 +411,7 @@ def verdict(result, *, paced=False):
     low_observed = any(answer.get(key, 2048) < 2048 for key in ('build_min_mib', 'sampled_build_min_mib', 'load_min_mib',
                                                                'sampled_load_min_mib', 'postload_ram_mib', 'final_ram_mib',
                                                                'inference_min_mib', 'sampled_inference_min_mib'))
-    if ((isinstance(reads, list) and len(reads) != len(builder_samples))
+    if (model_short or (isinstance(reads, list) and len(reads) != len(builder_samples))
         or (isinstance(startup, dict) and len(startup) != len(startup_samples))):
       low_observed = True
     cpu_dip = any(not fe_heap_reserved(memory[k]) for k in ('export', 'reference', 'cpu') if k in memory)

@@ -582,3 +582,37 @@ def test_compact_lane_keeps_all_alpha_and_only_discards_white_channels(monkeypat
     assert uploads == [raw[:, 3].tobytes()]
   else:
     assert renderer._lfa_lane_texture is old and deleted == ([9] if failure == 'alpha' else [])
+
+
+@pytest.mark.parametrize('fault', ['native', 'foreign', 'disabled', 'int_width', 'step', 'count'])
+def test_navi_codepoints_use_the_same_order_without_boxing(monkeypatch, fault):
+  import hashlib
+  from cffi import FFI
+  ffi = FFI()
+  rl = NS(ffi=ffi if fault != 'int_width' else NS(sizeof=lambda _: 8))
+  monkeypatch.setenv('NEXO_PANEL_OWNER', '1')
+  monkeypatch.delenv('NEXO_FE_HUD_RENDERER_TRIAL', raising=False)
+  if fault == 'disabled':
+    monkeypatch.setenv('NEXO_FE_HUD_RENDERER_TRIAL', '0')
+  ordinary = (1, 2)
+
+  class Renderer:
+    _navi_font_ranges = (range(32, 592), range(0x2000, 0x2070), range(0x20A9, 0x20AA),
+                         range(0x3131, 0x3190), range(0xAC00, 0xD7A4))
+    _create_stroked_text_texture = NS(_fe_masks=rl)
+    _world_label_texture = NS(_fe_masks=None if fault == 'foreign' else rl)
+
+    @staticmethod
+    def _navi_font_codepoints():
+      return ordinary
+
+  if fault in ('step', 'count'):
+    Renderer._navi_font_ranges = (range(0, 23880, 2) if fault == 'step' else range(11939),)
+  codes = atlas._atlas_points(Renderer(), rl)
+  if fault != 'native':
+    assert codes is ordinary
+    return
+  points = ffi.from_buffer('int[]', codes)
+  del codes
+  assert len(points) == 11940
+  assert hashlib.sha256(ffi.buffer(points)).hexdigest() == '9fd6886fce63f206a1600d923fe5ffaefaa2378822be07649bfe0f61b79d90ae'

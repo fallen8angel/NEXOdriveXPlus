@@ -88,7 +88,7 @@ RUNTIME_STEPS = ('trt', 'jetlink', 'device', 'model', 'trial')
 
 
 @pytest.mark.parametrize(('boundary', 'fault'), [(step, fault) for step in RUNTIME_STEPS for fault in ('low', 'missing', 'late')]
-                         + [('trial', 'exact'), ('device', 'expired')])
+                         + [('trial', 'exact'), ('device', 'expired'), ('model', 'short')])
 def test_runtime_startup_stops_at_first_bad_boundary(monkeypatch, tmp_path, boundary, fault):
   import builtins
   events = []
@@ -103,6 +103,8 @@ def test_runtime_startup_stops_at_first_bad_boundary(monkeypatch, tmp_path, boun
         return {}
       if fault == 'low':
         return {'MemAvailable_bytes': floor - 1}
+    if len(events) == steps.index('model'):
+      return {'MemAvailable_bytes': floor + prepare_engine.DIGEST_BLOCK_BYTES - 1024 * (fault == 'short')}
     return {'MemAvailable_bytes': floor}
 
   def compare(source, directory, result, **settings):
@@ -157,7 +159,7 @@ def test_runtime_startup_stops_at_first_bad_boundary(monkeypatch, tmp_path, boun
   assert events == (steps if fault == 'exact' else steps[:index])
   if fault == 'exact':
     assert result['state'] == 'passed'
-    assert result['runtime_checkpoints'] == dict.fromkeys(RUNTIME_STEPS, floor)
+    assert result['runtime_checkpoints'] == dict(dict.fromkeys(RUNTIME_STEPS, floor), model=floor+prepare_engine.DIGEST_BLOCK_BYTES)
   else:
     assert not result['trials'] and result['state'] == 'failed'
     if fault == 'expired':
@@ -218,7 +220,7 @@ def test_trial_keeps_parent_deadline(monkeypatch, tmp_path, boundary, offset):
   monkeypatch.setattr(experiments, 'memory_snapshot', lambda: sample)
   monkeypatch.setattr(experiments, '_host_memory', lambda: sample)
   monkeypatch.setattr(experiments, 'build_memory', lambda _: nullcontext(dict(samples=2, host_memavailable_min_bytes=3 << 30)))
-  monkeypatch.setattr(experiments, 'checked_parser_input', lambda _: nullcontext(lambda: True))
+  monkeypatch.setattr(experiments, 'checked_parser_input', lambda _, **kw: nullcontext(lambda: True))
   monkeypatch.setattr(trt_diagnostics, 'instrument_builder', lambda *a, **kw: None)
   monkeypatch.setattr(nexo_n16_trt_memory, 'bounded_vendor_builder', lambda *a, **kw: nullcontext())
   digest = prepare_engine.digest
@@ -251,10 +253,20 @@ def test_runtime_dip_not_hidden_by_later_build_samples(step, value):
   else:
     result['runtime_checkpoints'][step] = value
   checked = fe_study.verdict(result)
-  if value == 2 << 30:
+  if value == 2 << 30 and step != 'model':
     assert checked['synthetic_passed'] and checked['build_min_mib'] == 2048
   else:
     assert not checked['synthetic_passed'] and not checked['gpu_bit_exact'] and checked['reason'] == 'RAM_FLOOR'
+
+
+@pytest.mark.parametrize('margin', [-1024, -1, 0])
+def test_model_digest_needs_scratch_above_runtime_floor(margin):
+  result = proof()
+  result['runtime_checkpoints']['model'] = (2 << 30) + prepare_engine.DIGEST_BLOCK_BYTES + margin
+  checked = fe_study.verdict(result)
+  assert checked['synthetic_passed'] is (margin == 0)
+  if margin < 0:
+    assert not checked['gpu_bit_exact'] and checked['reason'] == 'RAM_FLOOR'
 
 
 @pytest.mark.parametrize('line', ['MemTotal: 8388608 kB\nMemAvailable: 2097152 kB\nMemAvailable: 1 kB',

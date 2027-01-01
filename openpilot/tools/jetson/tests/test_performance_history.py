@@ -266,6 +266,9 @@ def test_first_crossing_before_optional_hud_reads(monkeypatch, delay, age, found
 
 
 @pytest.mark.parametrize('delay,write,case,found', [
+  (.25, .51, 'during_write', True), (.499, .26, 'during_write', True),
+  (.25, .751, 'during_write', False), (.499, .26, 'missing', False),
+  (.25, .06, 'before_write', True), (.499, .26, 'before_write', True),
   (.68, .06, 'during_write', True), (.75, .06, 'during_write', True),
   (.74, .06, 'before_write', True), (.75, .06, 'before_write', True),
   (.751, .06, 'before_write', False), (.74, .751, 'during_write', False),

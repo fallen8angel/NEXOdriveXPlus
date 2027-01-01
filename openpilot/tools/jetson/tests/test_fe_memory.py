@@ -362,6 +362,7 @@ def test_reject_before_trt(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize('fault', ['none', 'threads', 'tf32', 'workspace', 'ram', 'parse', 'parser_low',
                                    'during_parse', 'lost_sample', 'no_samples', 'at_floor',
+                                   *(f'digest_{stage}_{margin}' for stage in range(3) for margin in ('short', 'exact')),
                                    'budget_config', 'budget_config_long', 'plan_budget_load', 'plan_budget_load_long',
                                    'plan_budget_context', 'plan_budget_context_long', 'plan_budget_ok', 'plan_budget_ok_long',
                                    'missing_tf32', 'invalid_fp16', 'missing_timing', 'invalid_compilation',
@@ -449,6 +450,29 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
   monkeypatch.setattr(experiments, '_host_memory', measure)
   # The three builder cross-checks are independent of the injected stage observations.
   monkeypatch.setattr(experiments, 'fe_host_memory', lambda: dict(MemAvailable_bytes=6 << 30))
+
+  if fault.startswith('digest_'):
+    from openpilot.tools.jetson import prepare_engine
+    # Candidate analysis, Jetlink input link and parser handoff each read
+    # the model with one fixed block. Count actual reads, not just probes.
+    hashes = []
+    _, index, margin = fault.split('_')
+    index = int(index)
+    def free():
+      if len(hashes) == index:
+        return dict(MemAvailable_bytes=(2 << 30) + prepare_engine.DIGEST_BLOCK_BYTES - 1024 * (margin == 'short'))
+      return dict(MemAvailable_bytes=3 << 30)
+    digest = prepare_engine.digest
+    def checked_digest(path):
+      hashes.append('model')
+      return digest(path)
+    def scratch(size):
+      assert size == prepare_engine.DIGEST_BLOCK_BYTES
+      hashes.append('parser')
+      return bytearray(size)
+    monkeypatch.setattr(experiments, 'fe_host_memory', free)
+    monkeypatch.setattr(prepare_engine, 'digest', checked_digest)
+    monkeypatch.setattr(experiments, 'bytearray', scratch, raising=False)
 
   class Parser(trt.OnnxParser):
     def parse_from_file(self, path):
@@ -561,9 +585,21 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
       assert Path(source).read_bytes() == b'fixture-plan'
       Path(destination).write_bytes(b'fixture-plaN' if fault == 'plan_flip' else b'fixture-pla')
     monkeypatch.setattr(vendor, 'shutil', SimpleNamespace(move=move))
-  with experiments._fe_builder_reads(vendor, result):
+  # The diagnostic hash precedes the final Jetlink log read. A failure
+  # there also leaves the three-read context incomplete on normal exit.
+  guard = pytest.raises(MemoryError, match='Missing FE builder RAM read') if fault == 'digest_0_short' else nullcontext()
+  with guard, experiments._fe_builder_reads(vendor, result):
     row, output = experiments.run_trial(trial, tmp_path/'stage', 1, builder=vendor, engine_type=load, trt=trt,
                                         workspace=vendor.workspace_bytes(), fe_reference=[object()], fe_history=history)
+  if fault.startswith('digest_'):
+    assert hashes == ['model', 'model', 'parser'][:index if margin == 'short' else 3]
+    assert row['state'] == 'failed' and row['failed_phase'] == 'building' and output is None
+    assert path.stat().st_nlink == 1 and not row['production_cache_published']
+    if margin == 'short':
+      assert 'MemoryError' in row['error'] and not events
+    else:
+      assert 'simulated native boundary' in row['error']
+    return
   assert result['builder_available_bytes'] == [int(5.2 * (1 << 30))] * 3
   assert row['state'] == 'failed' and output is None and not row['production_cache_published']
   if 'budget_' in fault:

@@ -132,6 +132,32 @@ def test_bulk_keeps_open_functionfs_endpoints(monkeypatch, gadget, when, name):
   assert (g / 'UDC').read_text() == 'a600000.dwc3\n'
 
 
+@pytest.mark.parametrize('fault', ['ok', 'ncm', 'adb', 'ai', 'product', 'speed', 'controller', 'mount'])
+def test_bulk_rechecks_composite_at_return(monkeypatch, gadget, fault):
+  g, mount, mounts, udc = gadget
+  config = g / 'configs/c.1'
+  probe = bench.bulk_gadget
+  ids = probe(*gadget)
+  monkeypatch.setattr(bench, 'bulk_gadget', lambda: probe(*gadget))
+  monkeypatch.setattr(bench, 'Path', lambda path: mount if path == '/dev/ffs-nexo-ai' else pytest.fail(path))
+  error = nullcontext() if fault == 'ok' else pytest.raises(ValueError)
+  with error, bench.bulk_endpoints(ids):
+    # Keep every FunctionFS inode intact while changing the active composite.
+    if fault == 'ncm':
+      files(g / 'functions/ncm.0', ifname='usb1')
+    elif fault in ('adb', 'ai'):
+      (config / ('ffs.adb' if fault == 'adb' else 'ffs.nexo-ai')).unlink()
+    elif fault == 'product':
+      files(g, idProduct='0x0002')
+    elif fault == 'speed':
+      files(udc / 'a600000.dwc3', current_speed='high-speed')
+    elif fault == 'controller':
+      files(udc / 'a600000.dwc3', state='suspended')
+    elif fault == 'mount':
+      mounts.write_text(mounts.read_text().replace('functionfs nexo-ai', 'functionfs adb'))
+  assert (g / 'UDC').read_text() == 'a600000.dwc3\n' and (mount / 'ep0').read_text() == '\n'
+
+
 @pytest.fixture
 def host(tmp_path):
   device = tmp_path / '1-4'
@@ -428,6 +454,33 @@ def test_agnos_keeps_companion_addresses(monkeypatch, agnos_host, when, fault):
   else:
     ready = ['ready'] if fault == 'none' or when == 'release' else []
     assert calls == [('claim', 3), *ready, ('release', 3), 'close']
+
+
+@pytest.mark.parametrize('fault', ['ok', 'unbound', 'ncm', 'index', 'mapping'])
+def test_bulk_rechecks_claim_before_return(monkeypatch, agnos_host, fault):
+  net, ai = agnos_host
+  ids = (0x04d8, 0x1234)
+  active = False
+
+  def change(stage):
+    nonlocal active
+    if stage == 'release':
+      active = False
+      if fault == 'mapping':
+        files((net / 'ep_83').rename(net / 'ep_81'), bEndpointAddress='81')
+
+  calls = simulate_bulk_claim(monkeypatch, agnos_host, ids, change=change)
+  monkeypatch.setattr(bench, 'usb_interface', lambda: 'other' if active and fault == 'ncm' else 'test')
+  monkeypatch.setattr(socket, 'if_nametoindex', lambda _: 8 if active and fault == 'index' else 7)
+  error = nullcontext() if fault == 'ok' else pytest.raises(ValueError)
+  with error, bench.bulk_host(ids):
+    # Post-release state alone cannot confirm that the claim survived replay.
+    active = True
+    if fault == 'unbound':
+      (ai / 'driver').unlink()
+    if fault == 'mapping':
+      files((net / 'ep_81').rename(net / 'ep_83'), bEndpointAddress='83')
+  assert calls == [('claim', 3), ('release', 3), 'close']
 
 
 @pytest.mark.parametrize('fault', ['ok', 'busy', 'missing_driver', 'other_driver', 'endpoint', 'speed'])
@@ -988,6 +1041,32 @@ def test_passive_management_samples(tmp_path, change):
   keep = bench.home_preservation(before, bench.home_ncm_snapshot(net, proc))
   assert keep['same_usb0'] is (change not in ('carrier', 'index', 'cycled', 'missing_count'))
   assert keep['same_listener'] is (change in ('none', 'index', 'carrier', 'ipv6', 'cycled', 'missing_count'))
+
+
+@pytest.mark.parametrize('table', ['tcp', 'tcp6'])
+@pytest.mark.parametrize('fault', ['ok', 'missing', 'first', 'last'])
+def test_management_rejects_incomplete_tables(tmp_path, table, fault):
+  net, proc = tmp_path / 'usb0', tmp_path / 'proc'
+  files(net, carrier=1, ifindex=11, carrier_changes=4)
+  # The surviving table always reports exactly the original listener.
+  line = '0: {}:1B58 00000000:0000 0A 0:0 0:0 0 0 0 233'
+  files(proc, tcp=line.format('0'*8) if table == 'tcp6' else '', tcp6=line.format('0'*32) if table == 'tcp' else '')
+
+  def sample(phase):
+    if fault == phase:
+      (proc / table).unlink()
+      (proc / table).mkdir()  # unreadable as a file even as root
+    elif fault == 'missing' and phase == 'last':
+      (proc / table).unlink()
+    result = bench.home_ncm_snapshot(net, proc)
+    if fault == phase:
+      (proc / table).rmdir()
+      (proc / table).touch()
+    return result
+
+  keep = bench.home_preservation(sample('first'), sample('last'))
+  assert keep['same_usb0']
+  assert keep['same_listener'] is (fault == 'ok')
 
 
 @pytest.mark.parametrize('mode', ['bulk', 'ncm', 'aborted', 'partial', 'mixed', 'digest', 'missing', 'iface', 'copies', 'receipts', 'stale'])

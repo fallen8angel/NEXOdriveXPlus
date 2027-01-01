@@ -576,10 +576,26 @@ def _sha(value):
 
 def _verified_frames(evidence):
   frames = evidence.get('frame_hashes') if isinstance(evidence, dict) else None
-  if (not isinstance(frames, list) or len(frames) != 8 + FRAMES or not all(_sha(v) for v in frames)
+  # Compare every cycle with the same immutable sequence we actually verified.
+  frames = tuple(frames) if type(frames) is list and len(frames) == 8 + FRAMES else ()
+  if (not frames or not all(_sha(v) for v in frames)
       or evidence.get('machine') != platform.machine() or evidence.get('inputs_sha256') != _history_hash(frames)):
     raise ValueError('Incomplete or foreign FE input history')
   return frames
+
+
+def _verified_baseline(baseline):
+  from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
+  contract, spec, evidence, outputs = baseline
+  if (contract['sha256'] != MODEL_SHA or spec.sha256 != MODEL_SHA
+      or type(outputs) not in (list, tuple) or len(outputs) != 8 + FRAMES):
+    raise ValueError('Incomplete FE baseline')
+  # The paced digest covers only the first cycle. Freeze row references
+  # without duplicating the 762,496 output bytes or accepting mutable buffers.
+  outputs = tuple(outputs)
+  if any(type(row) is not tuple or len(row) != 2 or type(row[1]) is not bytes or len(row[1]) != 5152 for row in outputs):
+    raise ValueError('Invalid FE reference output')
+  return contract, spec, evidence, outputs, _verified_frames(evidence)
 
 
 def checked_cpu_runner(cpu, images, version, *, check_budget=None):
@@ -673,10 +689,7 @@ def _exchange(link, stimulus, execute):
 def compare(baseline, run, *, audit=None, timings=None, jetlink=False):
   import numpy as np
   from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
-  contract, spec, evidence, outputs = baseline
-  if contract['sha256'] != MODEL_SHA or spec.sha256 != MODEL_SHA or len(outputs) != 8 + FRAMES:
-    raise ValueError('Incomplete FE baseline')
-  frames = _verified_frames(evidence)
+  contract, spec, evidence, outputs, frames = _verified_baseline(baseline)
   link = None
   if jetlink:
     from openpilot.tools.jetson.fe_jetlink import Replay
@@ -757,7 +770,7 @@ def compare(baseline, run, *, audit=None, timings=None, jetlink=False):
       report[name] = dict(samples=len(values), maximum=max(values), p95=float(np.percentile(values, 95)))
   report.update(reference_outputs_sha256=reference_hash.hexdigest(), candidate_outputs_sha256=candidate_hash.hexdigest())
   report['inputs_sha256'] = _history_hash(inputs)
-  report['bit_exact'] = (report['inputs_sha256'] == evidence['inputs_sha256']
+  report['bit_exact'] = (report['inputs_sha256'] == report['reference']['inputs_sha256']
                          and reference_hash.digest() == candidate_hash.digest()
                          and all(report[key]['different_values'] == 0 for key in ('static', 'recurrent')))
   return report
@@ -1224,18 +1237,18 @@ def reference_binding(reference):
   return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
 
 
-def paced_binding(reference, outputs_sha256, plan_sha256):
+def paced_binding(reference, outputs_sha256, plan_sha256, *, expected_identity=None):
   """Three fixed-width digests, also checked by the standalone terminal."""
-  return hashlib.sha256((reference_binding(reference) + plan_sha256 + outputs_sha256).encode('ascii')).hexdigest()
+  identity = reference_binding(reference)
+  if expected_identity is not None and identity != expected_identity:
+    raise ValueError('Changed FE replay reference')
+  return hashlib.sha256((identity + plan_sha256 + outputs_sha256).encode('ascii')).hexdigest()
 
 
 def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=time.sleep, observe=None, jetlink=False):
   """Repeat independent FE cases at fixed deadlines. Never reuse a late slot or hide a dropped frame."""
-  from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
-  contract, spec, evidence, outputs = baseline
-  if contract['sha256'] != MODEL_SHA or spec.sha256 != MODEL_SHA or len(outputs) != 8 + FRAMES:
-    raise ValueError('Incomplete FE baseline')
-  frames = _verified_frames(evidence)
+  contract, spec, evidence, outputs, frames = _verified_baseline(baseline)
+  identity = reference_binding(evidence)
   if not _sha(plan_sha256):
     raise ValueError('Missing FE paced plan identity')
 
@@ -1260,7 +1273,7 @@ def paced_replay(baseline, run, *, plan_sha256, clock=time.monotonic_ns, sleep=t
 
   result, output_hash = _paced_frames(spec, run, repeat, len(outputs), clock=clock, sleep=sleep, observe=observe, jetlink=jetlink)
   if output_hash is not None:
-    result['replay_sha256'] = paced_binding(evidence, output_hash, plan_sha256)
+    result['replay_sha256'] = paced_binding(evidence, output_hash, plan_sha256, expected_identity=identity)
   return result
 
 

@@ -1,6 +1,8 @@
 """Isolated 326-frame FE software replay. Use xvfb-run and LIBGL_ALWAYS_SOFTWARE=1 on x86-64.
 Run from the checkout being measured, with that checkout at the front of PYTHONPATH.
 No USB device, service, NCM connection or real vehicle inputs are used.
+For a separate diagnostic run only, CLUSTER_PROFILE_RENDER=1 records
+Carrot's nested render stages. Do not add overlapping stage durations.
 """
 from contextlib import nullcontext
 import hashlib
@@ -82,9 +84,15 @@ def replay(directory, *, asynchronous):
     panel, 462, 1920, 1, 10, '2333k', 1, 'ffmpeg', '', '/usr/bin/ffmpeg', 'libx264', '', 'nv12', 0, 'vbr-cfr',
     False, 202752, False, False, '', False, ffmpeg_threads=1)
   timing['native_panel_heap'] = hud_encoder.native_panel_heap()
+  profile = renderer.profile_enabled
+  stages = {}
   started = now()
   try:
     renderer.open(hidden=True)
+    if profile:
+      stages['open'] = list(renderer.profile_samples())
+      stages['frames'] = []
+      renderer.clear_profile_samples()
     init_peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     pipe.start()
     anchor = now()
@@ -131,6 +139,10 @@ def replay(directory, *, asynchronous):
       del capture, raw
       times.append(now())
       marks.append(times)
+      if profile:
+        # Do not assign the last vehicle's measurements to a waiting screen.
+        stages['frames'].append(list(renderer.profile_samples()))
+        renderer.clear_profile_samples()
       # One digest per complete picture. The asynchronous producer drains only at the end.
       if asynchronous and index != 325:
         continue
@@ -141,7 +153,7 @@ def replay(directory, *, asynchronous):
       if len(packets) != index + 1:
         raise RuntimeError(f'Missing or extra H.264 packet at frame {index}')
     gaps = [b - a for a, b in zip(sent, sent[1:], strict=False)]
-    return dict(asynchronous=asynchronous, render_cpu_ms=render_cpu_ms, stamps=sent, data=marks, packets=packets, hashes=pixels,
+    return dict(render_stages_ms=stages, asynchronous=asynchronous, render_cpu_ms=render_cpu_ms, stamps=sent, data=marks, packets=packets, hashes=pixels,
                 input_format='yuv420p' if pipe._yuv is not None else 'rgba',
                 first=(marks[0][2] - started) * 1000,
                 pss=[anon_kib('self'), anon_kib(pipe._proc.pid)], peak=init_peak, expired=pipe.hud_expired_frames,

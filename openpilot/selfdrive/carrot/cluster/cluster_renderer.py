@@ -656,14 +656,15 @@ def rgba_key(color: tuple[int, int, int] | tuple[int, int, int, int]) -> tuple[i
     else:
         r, g, b = color
         a = 255
+    if type(r) is type(g) is type(b) is type(a) is int:
+        return r, g, b, a
     return int(r), int(g), int(b), int(a)
 
 
 def rl_color(color: tuple[int, int, int] | tuple[int, int, int, int], alpha: int | None = None) -> rl.Color:
+    # rgba_key already normalizes each component to int.
     r, g, b, a = rgba_key(color)
-    if alpha is not None:
-        a = alpha
-    return _cached_rl_color(int(r), int(g), int(b), int(a))
+    return _cached_rl_color(r, g, b, a if alpha is None else int(alpha))
 
 
 def radar_point_distance_label(point: RadarPointMarker, is_metric: bool = True) -> str:
@@ -2853,16 +2854,18 @@ class ClusterUiRenderer:
             Path("/usr/local/share/fonts/JetBrainsMono-Medium.ttf"),
         ]
 
+    _navi_font_ranges = (
+        range(0x20, 0x0250),
+        range(0x2000, 0x2070),
+        range(0x20A9, 0x20AA),
+        range(0x3131, 0x3190),
+        range(0xAC00, 0xD7A4),
+    )
+
     @staticmethod
     @lru_cache(maxsize=1)
     def _navi_font_codepoints() -> tuple[int, ...]:
-        return (
-            *range(0x20, 0x0250),
-            *range(0x2000, 0x2070),
-            0x20A9,
-            *range(0x3131, 0x3190),
-            *range(0xAC00, 0xD7A4),
-        )
+        return tuple(code for block in ClusterUiRenderer._navi_font_ranges for code in block)
 
     def _load_vehicle_model(self) -> None:
         if self._vehicle_model_load_attempted:

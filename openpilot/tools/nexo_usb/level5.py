@@ -5056,8 +5056,12 @@ def home_ncm_snapshot(net=Path('/sys/class/net/usb0'), proc=Path('/proc/net')):
   for name, hosts in (('tcp', ('00000000', local)), ('tcp6', ('0'*32,))):
     try:
       rows = (proc / name).read_text().splitlines()
+    except FileNotFoundError:
+      continue  # An optional table can be absent on this kernel.
     except OSError:
-      continue
+      # A partial set cannot establish a baseline or prove preservation.
+      listeners.clear()
+      break
     observed.append(name)
     for row in rows:
       cols = row.split()
@@ -5073,7 +5077,8 @@ def home_preservation(before, after):
   return dict(before=before, after=after, scope='boundary_samples_only',
               same_usb0=type(index) is int and index > 0 and index == after['usb0_ifindex'] and before['carrier'] is after['carrier'] is True
                         and type(changes) is int and changes >= 0 and changes == after.get('carrier_changes'),
-              same_listener=bool(listeners) and listeners == after['port7000_listeners'])
+              same_listener=bool(listeners) and listeners == after['port7000_listeners']
+                            and set(before.get('tables', ())).issubset(after.get('tables', ())))
 
 
 @contextmanager
@@ -7052,12 +7057,16 @@ def bulk_host(ids):
       try:
         # A blocking claim may span a configuration or endpoint change.
         # Linux binds the claimed interface to usbfs until release.
-        require(handle.getConfiguration() == config and bulk_target(net, ids, claimed=True) == target,
-                'USB changed during AI claim')
-        require(usb_interface() == iface and if_nametoindex(iface) == index, 'NCM changed during AI claim')
+        def check_claim():
+          require(handle.getConfiguration() == config and bulk_target(net, ids, claimed=True) == target,
+                  'USB changed during AI claim')
+          require(usb_interface() == iface and if_nametoindex(iface) == index, 'NCM changed during AI claim')
+        check_claim()
         link = UsbBulkTransport(handle, timeout_ms=OUTAGE_MS, interface=interface, ep_in=ep_in, ep_out=ep_out)
         link.wire_protocol = wire
         yield link
+        # Release hides a lost usbfs binding, so also sample while still claimed.
+        check_claim()
       finally:
         handle.releaseInterface(interface)
     finally:
@@ -7127,6 +7136,8 @@ def bulk_endpoints(ids):
   require(all(stat.S_ISREG(info.st_mode) for info in expected.values()), 'Invalid FunctionFS endpoint')
 
   def verify():
+    # Stable FunctionFS files alone cannot attest the active NCM/ADB composite.
+    require(bulk_gadget() == ids, 'Changed FunctionFS mount')
     require(all(os.path.samestat(info, (mount / name).lstat()) for name, info in expected.items()),
             'Changed FunctionFS endpoint')
 
@@ -7138,7 +7149,6 @@ def bulk_endpoints(ids):
       fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
       return fd
     stream = bulk_ffs(endpoint('ep1', os.O_RDONLY), endpoint('ep2', os.O_WRONLY))
-    require(bulk_gadget() == ids, 'Changed FunctionFS mount')
     verify()
     yield stream
     verify()

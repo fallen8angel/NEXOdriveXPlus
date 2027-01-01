@@ -21,7 +21,7 @@ MASK_LIMIT = 512  # Same LRU length as Carrot world labels, counted in CPU glyph
 HANGUL_FIRST, HANGUL_COUNT = 0xAC00, 11172
 HANGUL_START = 11940 - HANGUL_COUNT
 # Only this FE renderer uses the two guarded ImageDrawTextEx cache paths below.
-FE_RENDERER_SHA = '3027ab00d7837133e0ea33808984344a943c46402f0181afdb4b64b5d91fde11'
+FE_RENDERER_SHA = 'b3ab0ea2ec6b7a76a7e16c4330c8565b854168e7ef0e39047262c899be75c501'
 LATIN_SIZE = (2048, 1024)
 TEXTURE_2D, RG8, R8 = 0x0DE1, 0x822B, 0x8229
 RED, GREEN, RG, UBYTE = 0x1903, 0x1904, 0x8227, 0x1401
@@ -649,6 +649,18 @@ def _atlas_points(renderer, rl):
   if (os.environ.get('NEXO_PANEL_OWNER') == '1' and os.environ.get('NEXO_FE_HUD_RENDERER_TRIAL') in (None, '1')
       and all(getattr(getattr(renderer, name, None), '_fe_masks', None) is rl
               for name in ('_create_stroked_text_texture', '_world_label_texture'))):
+    # The renderer also uses these ranges for its ordinary tuple. The
+    # dedicated upload can instead fill one contiguous int buffer.
+    ranges = getattr(type(renderer), '_navi_font_ranges', None)
+    if (ranges and all(type(block) is range and block.step == 1 for block in ranges)
+        and sum(map(len, ranges)) == 11940 and rl.ffi.sizeof('int') == 4):
+      import numpy as np
+      codes = np.empty(11940, np.int32)
+      i = 0
+      for block in ranges:
+        codes[i:i+len(block)] = np.arange(block.start, block.stop, dtype=np.int32)
+        i += len(block)
+      return codes
     original = getattr(load, '__wrapped__', None)
     if (getattr(original, '__name__', None) == '_navi_font_codepoints'
         and callable(getattr(load, 'cache_info', None)) and not load.cache_info().currsize):
@@ -673,7 +685,9 @@ def direct(renderer, rl, size):
   ttf = candidate.read_bytes()
   if hashlib.sha256(ttf).hexdigest() != 'e1656b065f0249609b86139a30abba71f0a37edb2f0b325f6f7e9f5d35979de1':
     return None
-  points = ffi.new('int[]', _atlas_points(renderer, rl))
+  codes = _atlas_points(renderer, rl)
+  points = ffi.new('int[]', codes) if isinstance(codes, (tuple, list)) else ffi.from_buffer('int[]', codes)
+  del codes
   if hashlib.sha256(ffi.buffer(points)).hexdigest() != '9fd6886fce63f206a1600d923fe5ffaefaa2378822be07649bfe0f61b79d90ae':
     return None
   font = ffi.new('Font *')

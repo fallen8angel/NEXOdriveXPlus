@@ -266,10 +266,11 @@ class PerformanceHistoryMonitor:
           previous = None
         falling = (not boot_pair and previous and type(available) is int
                    and 0 < available < BOOT_RESERVE_KB <= previous['memavailable_kb'])
-        # If the opening procfs read failed, take a fresh baseline before
-        # publication even on a short full poll. Do not pair across the gap.
-        restart = previous is None and 0 < elapsed < .5 and type(available) is int and available >= BOOT_RESERVE_KB
-        if ((elapsed >= .5 or restart or (falling and 0 < elapsed <= .75)) and ready < 90
+        # A high full sample can already be stale at publication. Refresh
+        # the independent baseline even after a short poll, sharing charges
+        # below only if both reserve states agree. Never bridge a missed read.
+        high = type(available) is int and available >= BOOT_RESERVE_KB
+        if ((elapsed >= .5 or (0 < elapsed < .5 and (high or falling))) and ready < 90
             and (not boot_pair or ready <= boot_pair[1]['jetson_mono_s']+5) and not self.stop.is_set()):
           charges = {}
           boot_pair, previous = _observe_boot(boot_pair, previous, window, charges=charges)

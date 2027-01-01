@@ -56,6 +56,36 @@ def test_identical_outputs_cannot_conceal_a_different_input_history(monkeypatch,
   assert not report['bit_exact'] and not fe.accepted(dict(report, bit_exact=True))
 
 
+def test_compare_cannot_adopt_a_rewritten_input_digest(monkeypatch):
+  feeds = {'img': np.zeros(1, np.float16)}
+  ref = history(feeds)
+  out = np.zeros((1, 2576), np.float16)
+  groups = ['static'] * 8 + ['recurrent'] * 140
+  baseline = dict(sha256=MODEL_SHA), SimpleNamespace(sha256=MODEL_SHA), ref, [(group, out.tobytes()) for group in groups]
+
+  def sequence(contract, spec, step, *, original):
+    for index, group in enumerate(groups):
+      if index == 147:
+        feeds['img'][0] = -0.
+        ref['frame_hashes'][index] = fe._input_hash(feeds)
+        ref['inputs_sha256'] = fe._history_hash(ref['frame_hashes'])
+      step(group, feeds)
+
+  monkeypatch.setattr(fe, '_sequence', sequence)
+  report = fe.compare(baseline, lambda _: {'outputs': out})
+  assert report['inputs_sha256'] == ref['inputs_sha256'] != report['reference']['inputs_sha256']
+  assert not report['bit_exact']
+
+
+@pytest.mark.parametrize('payload', [bytearray(5152), memoryview(bytearray(5152)).toreadonly(), bytes(5151)])
+def test_check_reference_before_first_slot(payload):
+  outputs = [('static' if i < 8 else 'recurrent', bytes(5152)) for i in range(148)]
+  outputs[-1] = ('recurrent', payload)
+  baseline = dict(sha256=MODEL_SHA), SimpleNamespace(sha256=MODEL_SHA), history({'img': np.zeros(1, np.float16)}), outputs
+  with pytest.raises(ValueError, match='reference output'):
+    fe.paced_replay(baseline, None, clock=lambda: pytest.fail('started replay'), plan_sha256='f' * 64)
+
+
 class InputTransfers:
   """Separate host and device images. A skipped transfer can leave the previous correct value."""
   def __init__(self, engine, upload, monkeypatch):
