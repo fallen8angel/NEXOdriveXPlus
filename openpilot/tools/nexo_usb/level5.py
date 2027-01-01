@@ -7712,8 +7712,20 @@ def verify_bulk(row, data, control, count):
           and data['service_over_50ms'] <= data['misses'] <= count and data['misses'] <= data['skipped'] <= 4*data['misses']
           and bool(data['misses']) == (worst['total_ns'] > 50_000_000)
           and data['steady_slot_hz'] == round(20*count/(count+data['skipped']), 4)
-          and (count+data['skipped'])*.05 <= data['steady_elapsed_s']+.05 <= (count+data['skipped']+2)*.05,
+          and valid_peak(data['steady_elapsed_s']) and data['steady_elapsed_s'] <= (count+data['skipped']+2)*.05,
           'Inconsistent bulk slot evidence')
+  # Both elapsed time and the release grid start at the end of frame zero.
+  # Skips include the final overrun. A finish exactly on a slot boundary
+  # leaves a full period, never a zero-length final frame.
+  period = 50_000_000
+  tail = round(data['steady_elapsed_s']*1e9) - (count+data['skipped'])*period
+  require(0 < tail <= min(period, worst['total_ns'])
+          and all(tail == (rec['total_ns']-1) % period + 1 for rec in steady if rec['frame'] == count),
+          'Inconsistent bulk final slot')
+  # Jetson reports the maximum of the same integer service intervals in ms.
+  peak_ns = round(service[2]*1e6)
+  require(all(rec['service_ns'] <= peak_ns for rec in steady)
+          and bool(data['service_over_50ms']) == (peak_ns > period), 'Inconsistent bulk service peak')
   # The existing overrun counters record work past a slot. Ending exactly
   # at the next release still fails the stricter sub-50 ms FE criterion.
   row.update(usb=data, inference_executed=True, first_deadline_met=first['total_ns'] < 50_000_000,

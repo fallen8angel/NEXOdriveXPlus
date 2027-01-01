@@ -590,7 +590,9 @@ def supervise(root, release, config, cache, lock, supervisor, report=None, *, pa
   def disk():
     return shutil.disk_usage(cache).free >= (supervisor.DISK_MIN if child.pid is None else supervisor.DISK_FLOOR)
   entry_samples = []
+  total = None
   def read_ram(stage=None):
+    nonlocal total
     # One strict /proc/meminfo parser for admission, pre-fork and runtime.
     # A duplicate or an unknown unit cannot be used as evidence of reserve.
     if stage is not None and report is not None:
@@ -599,11 +601,20 @@ def supervise(root, release, config, cache, lock, supervisor, report=None, *, pa
       report.pop('ram_mib', None)
       report.pop('entry_ram_kib', None)
     sample = fe_host_memory()
-    require(sample, 'RAM_RESERVE')
+    # A different MemTotal invalidates the same-device admission window,
+    # even if both samples in isolation show enough available memory.
+    require(sample and (total is None or total == sample['MemTotal_bytes']), 'RAM_RESERVE')
+    total = sample['MemTotal_bytes']
     if stage is not None and report is not None:
       value = sample['MemAvailable_bytes']
       report.update(ram_mib=value >> 20, entry_ram_kib=value >> 10)
     return sample
+  def final_reserve():
+    # The child watchdog no longer polls while the parent validates the
+    # proof and removes the temporary engine. Keep the same 2 GiB floor.
+    value = read_ram()['MemAvailable_bytes']
+    require(value >= supervisor.RUNTIME_FLOOR, 'RAM_FLOOR')
+    return value
   def read_entry():
     # Never retry in run mode. Admission is a fresh window under this
     # lock, not the high-water mark of an earlier parked inspection.
@@ -638,6 +649,7 @@ def supervise(root, release, config, cache, lock, supervisor, report=None, *, pa
         observer.stop.set()
       require(lease.close() and not lease.failure, 'WATCHDOG_CLOSE')
     require(reverse(port) == port and still_current(root, release, config, lock), 'FINAL_GUARD')
+    final_min = final_reserve()
     check_runtime(root, release, json.loads(config))
     record = json.loads((stage/'result.json').read_text())
     result = verdict(record, paced=paced)
@@ -658,11 +670,13 @@ def supervise(root, release, config, cache, lock, supervisor, report=None, *, pa
       if not result['ort_sidecar_loaded'] and 'cpu_replay' not in record and result.get('reason') not in ('GPU_9001_BUDGET', 'RAM_FLOOR'):
         result['reason'] = 'ORT_OR_CPU_PREPARATION'
       require(not result['synthetic_passed'] or result['ort_sidecar_loaded'], 'ORT_LOAD_UNVERIFIED')
-    result.update(min_ram_mib=stats['minimum_available_bytes'] >> 20, memory_samples=entry['samples'],
+    final_min = min(final_min, final_reserve())
+    result.update(memory_samples=entry['samples'],
                   stable_samples=entry['longest_stable_samples'], entry_available_bytes=entry_samples,
                   entry_min_mib=min(entry_samples) >> 20)
   # The final link/runtime checks and removal of the temporary engine
   # happen after the last child health poll. Never report a late success.
+  result['min_ram_mib'] = min(stats['minimum_available_bytes'], final_min, final_reserve()) >> 20
   closed_ns = time.monotonic_ns()
   if not started_ns <= closed_ns < deadline_ns:
     raise TimeoutError('FE watchdog expired during final validation or cleanup')

@@ -507,7 +507,8 @@ def test_entry_failure_replaces_earlier_sidecar_measurement(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize('fault', ['none', 'first', 'middle', 'last', 'pre_fork_low', 'malformed', 'stale', 'disk', 'lost', 'deadline', 'slow_final', 'units',
-                                   'pre_fork_units', 'pre_fork_duplicate', 'running_units', 'running_duplicate'])
+                                   'pre_fork_units', 'pre_fork_duplicate', 'running_units', 'running_duplicate',
+                                   'middle_total', 'pre_fork_total', 'running_total'])
 def test_fe_entry_requires_fresh_consecutive_headroom(tmp_path, monkeypatch, fault):
   # The existing supervisor accepts >=2 GiB after fork. A transient dip
   # during admission must instead stop the trial before the worker starts.
@@ -524,7 +525,10 @@ def test_fe_entry_requires_fresh_consecutive_headroom(tmp_path, monkeypatch, fau
     samples.append((now[0], value))
     if fault == 'slow_final' and i == 3:
       now[0] += 2.
-    return dict(MemTotal_bytes=8 << 30, MemAvailable_bytes=value)
+    # Each sample is valid in isolation, but the device capacity must not
+    # change within a single supervised experiment.
+    changed = i == {'middle_total': 1, 'pre_fork_total': 3, 'running_total': 4}.get(fault)
+    return dict(MemTotal_bytes=(7 if changed else 8) << 30, MemAvailable_bytes=value)
 
   def advance(seconds):
     now[0] += {'stale': 2, 'deadline': 960}.get(fault, seconds)
@@ -579,7 +583,7 @@ def test_fe_entry_requires_fresh_consecutive_headroom(tmp_path, monkeypatch, fau
     with pytest.raises(TimeoutError if fault == 'deadline' else study.Blocked, match=reason.get(fault, 'RAM_RESERVE')):
       study.supervise(*args)
     assert starts == ([4] if corrupt_read == 5 else [])
-    assert len(samples) == dict(slow_final=4, last=3, middle=2, malformed=2).get(fault, corrupt_read)
+    assert len(samples) == dict(slow_final=4, last=3, middle=2, middle_total=2, malformed=2).get(fault, corrupt_read)
     if fault in ('first', 'middle', 'last', 'pre_fork_low', 'units', 'malformed', 'pre_fork_units', 'pre_fork_duplicate'):
       index = len(samples)
       assert report['entry_ram_stage'] == ('pre_fork' if index == 4 else f'sample_{index}')
@@ -592,7 +596,7 @@ def test_fe_entry_requires_fresh_consecutive_headroom(tmp_path, monkeypatch, fau
 
 @pytest.mark.parametrize('loss', ['before', 'after', 'none', 'timeout', 'cleanup_timeout', 'cleanup_near', 'teardown_reverse', 'history_budget', 'sidecar_low',
                                   'repeat_ok', 'repeat_edge', 'repeat_missing', 'repeat_reversed', 'repeat_origin', 'repeat_last', 'repeat_deadline',
-                                  'repeat_future'])
+                                  'repeat_future', 'validation_low', 'proof_low', 'cleanup_low', 'cleanup_edge', 'final_timeout'])
 def test_one_shot_supervision_and_stage_cleanup(tmp_path, monkeypatch, loss):
   stage = []
   observed = []
@@ -600,7 +604,8 @@ def test_one_shot_supervision_and_stage_cleanup(tmp_path, monkeypatch, loss):
   repeat = loss.startswith('repeat_')
   def current(*_):
     observed.append(True)
-    return (repeat or loss in ('none', 'cleanup_timeout', 'cleanup_near', 'teardown_reverse', 'history_budget', 'sidecar_low')
+    return (repeat or loss in ('none', 'cleanup_timeout', 'cleanup_near', 'teardown_reverse', 'history_budget', 'sidecar_low',
+                                'validation_low', 'proof_low', 'cleanup_low', 'cleanup_edge', 'final_timeout')
             or (loss == 'after' and len(observed) <= supervisor.WARM_STABLE_SAMPLES + 1))
   def child(*, target, args):
     nonlocal now
@@ -660,7 +665,21 @@ def test_one_shot_supervision_and_stage_cleanup(tmp_path, monkeypatch, loss):
   monkeypatch.setattr(study, 'os', SimpleNamespace(listdir=lambda *_: ['1'], getpid=os.getpid))
   monkeypatch.setattr(study, 'sys', SimpleNamespace(modules={}))
   monkeypatch.setattr(study, 'multiprocessing', SimpleNamespace(get_context=lambda _: SimpleNamespace(Process=child)))
-  monkeypatch.setattr('openpilot.tools.jetson.engine_experiments._host_memory', lambda: dict(MemTotal_bytes=8 << 30, MemAvailable_bytes=supervisor.START_MIN))
+  after_worker = []
+  def read_ram():
+    nonlocal now
+    available = supervisor.START_MIN
+    if stage and not stage[0].exists():
+      if loss in ('cleanup_low', 'cleanup_edge'):
+        available = supervisor.RUNTIME_FLOOR - (1024 if loss == 'cleanup_low' else 0)
+      elif loss == 'final_timeout':
+        now += 960 * 10**9
+    elif stage and (stage[0]/'result.json').exists():
+      after_worker.append(True)
+      if len(after_worker) == {'validation_low': 1, 'proof_low': 2}.get(loss):
+        available = supervisor.RUNTIME_FLOOR - 1024
+    return dict(MemTotal_bytes=8 << 30, MemAvailable_bytes=available)
+  monkeypatch.setattr('openpilot.tools.jetson.engine_experiments._host_memory', read_ram)
   monkeypatch.setattr(study, 'shutil', SimpleNamespace(disk_usage=lambda _: SimpleNamespace(free=supervisor.DISK_MIN)))
   monkeypatch.setattr(supervisor, 'supervise', monitor)
   args = (tmp_path, tmp_path, b'{}', tmp_path, None, supervisor)
@@ -679,11 +698,17 @@ def test_one_shot_supervision_and_stage_cleanup(tmp_path, monkeypatch, loss):
     report = study.supervise(*args, sidecar=True)
     assert not report['synthetic_passed'] and report['reason'] == 'RAM_FLOOR'
     assert report['ort_sidecar_loaded'] is False
+  elif loss in ('validation_low', 'proof_low', 'cleanup_low'):
+    with pytest.raises(study.Blocked, match='RAM_FLOOR'):
+      study.supervise(*args)
+  elif loss == 'cleanup_edge':
+    report = study.supervise(*args)
+    assert report['synthetic_passed'] and report['min_ram_mib'] == 2048
   elif loss in ('none', 'cleanup_near'):
     report = study.supervise(*args)
     assert report['watchdog_elapsed_ns'] == (0 if loss == 'none' else 959_999_999_999)
     assert report['synthetic_passed'] and report['min_ram_mib'] == 3072
-  elif loss in ('timeout', 'cleanup_timeout', 'teardown_reverse'):
+  elif loss in ('timeout', 'cleanup_timeout', 'teardown_reverse', 'final_timeout'):
     with pytest.raises(TimeoutError, match='watchdog'):
       study.supervise(*args)
   else:

@@ -24,7 +24,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
 # The detached archive loads the continuous driver under the same pinned package as fe_study.
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink',
          *('nexo_usb/fe_continuous.py' if name == 'fe_continuous' else f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '3ca442e7cb265290fc1a822666d9d356f46bc0aa87156dc1dab11821884669e1'
+PAYLOAD_SHA = '03418650e066c89aa9f3a12f9bc081d13d7df695d49d91b8db6a0f1c41278344'
 
 
 class Stop(RuntimeError):
@@ -955,7 +955,12 @@ def summarize(reply, run, *, paced=False, wait_memory=False):
           if type(setup) is int and 0 <= setup < 1 << 63:
             print('예정 시각 전 입력 준비 소요', f'{setup / 1e6:.6f}ms')
           ready, checked, dispatch = (metrics.get(k) for k in ('ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns'))
-          if (all(type(t) is int and abs(t) < 1 << 63 for t in (ready, checked, dispatch))
+          recheck_ns = None
+          if (type(ready) is int and type(dispatch) is int and 0 <= ready <= dispatch < 1 << 63
+              and 'wait_offset_ns' not in metrics):
+            # Preparation crossed the slot. The worker never entered the sleep branch.
+            recheck_ns = 0
+          elif (all(type(t) is int and abs(t) < 1 << 63 for t in (ready, checked, dispatch))
               and ready < 0 <= dispatch and ready <= checked <= dispatch):
             # Only the portion before the slot is part of early_setup_ns.
             print('준비 후 재확인 구간 중 예정 시각 이전', f'{(min(checked, 0) - ready) / 1e6:.6f}ms')
@@ -963,11 +968,11 @@ def summarize(reply, run, *, paced=False, wait_memory=False):
               print('대기 후 예정 시각 대비 지연', f'{dispatch / 1e6:.6f}ms')
             else:
               print('재확인 시 예정 시각에 도달해 예약 대기 생략')
-            # Work maxima exclude a frame that never reached dispatch.
-            # Its early setup already includes the pre-slot recheck.
-            if (type(setup) is int and min(checked, 0) - ready <= setup < 1 << 63
-                and 50_000_000 <= setup + dispatch < 1 << 63):
-              print('요청 시작 전 시한 소진 · 입력 준비 포함', f'{(setup + dispatch) / 1e6:.6f}ms')
+            recheck_ns = min(checked, 0) - ready
+          # Work maxima exclude undispatched frames. Charge pre-slot work only once.
+          if (recheck_ns is not None and type(setup) is int and recheck_ns <= setup <= 50_000_000
+              and 50_000_000 <= setup + dispatch < 1 << 63):
+            print('요청 시작 전 시한 소진 · 입력 준비 포함', f'{(setup + dispatch) / 1e6:.6f}ms')
           for key, title in (('ready_offset_ns', '입력 준비 후'), ('wait_offset_ns', '대기 직전 재확인'),
                              ('dispatch_offset_ns', '요청 시작'), ('send_start_offset_ns', '상태 복사 후 송신 직전'),
                              ('client_start_offset_ns', '입력 이력 확인 후 Jetlink 호출 직전'),

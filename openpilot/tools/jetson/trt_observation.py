@@ -289,6 +289,11 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
           _clear_load_frames(error)
         finally:
           self.close()
+          # A failed constructor never hands the wrapper to run_trial.
+          # Forward only release diagnostics, preserving the load exception.
+          report_cleanup = getattr(on_fe_load, 'report_cleanup', None)
+          if self.cleanup_errors and report_cleanup is not None:
+            report_cleanup(self.cleanup_errors)
         raise
 
     def _initialize(self, plan_path, log_severity, device, expected_plan_sha256, on_fe_load):

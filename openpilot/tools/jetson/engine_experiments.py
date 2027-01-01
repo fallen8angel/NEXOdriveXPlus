@@ -780,6 +780,10 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
           check_saved_plan()
           check_trial_room()
 
+        def report_cleanup(errors):
+          row['cleanup_error'] = ('CUDA resource cleanup failed: ' + ', '.join(errors))[:600]
+
+        guard_load.report_cleanup = report_cleanup
         guard_load.check_budget = check_load_room
         check_load_room()
         engine = engine_type(str(plan), expected_plan_sha256=row['plan_sha256'], on_fe_load=guard_load)

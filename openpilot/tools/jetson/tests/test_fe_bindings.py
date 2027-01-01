@@ -50,6 +50,7 @@ def fe_engine():
 @pytest.mark.parametrize('fault', [
   'valid', 'vectorized', 'padded', 'nonlinear', 'host_location', 'wrong_address', 'aliased_device',
   'aliased_host', 'wrong_buffer', 'short', 'missing_api', 'extra', 'bad_direction', 'warm_release', 'capture_release',
+  'partial_free', 'partial_host_free', 'partial_stream_destroy', 'partial_clean',
   'low_before', 'low_during', 'low_after', 'missed_read', 'missing_after', 'exit_dip', 'exit_lost', 'export_dtype', 'binding_dtype', 'second_image_oom',
   'digest_skipped', 'finish_skipped', 'finish_repeated',
   *(f'source_{edge}_{issue}' for edge in ('before', 'after') for issue in ('low', 'missing', 'replaced')),
@@ -560,6 +561,11 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, r
   def load(path, *, expected_plan_sha256, on_fe_load=None):
     assert expected_plan_sha256 == hashlib.sha256(b'simulated').hexdigest()
     assert callable(on_fe_load.check_budget)
+    if fault.startswith('partial_'):
+      r = request.getfixturevalue('runtime')
+      r.state['address_ok'] = False
+      r.state['failure'] = (fault.removeprefix('partial_'), 1)
+      return r.checked(path, expected_plan_sha256=expected_plan_sha256, on_fe_load=on_fe_load)
     if fault == 'load_start':
       pytest.fail('low load-entry RAM reached the deserializer')
     disturb_plan('map', Path(path))
@@ -759,6 +765,16 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, r
   elif fault in ('preload_low', 'preload_low_after'):
     assert row['failed_phase'] == 'loading' and calls == []
     assert row['preload_heap'] == heap and 'MemoryError' in row['error']
+  elif fault.startswith('partial_'):
+    r = request.getfixturevalue('runtime')
+    assert row['failed_phase'] == 'loading' and 'failed to bind' in row['error']
+    assert not calls and not images
+    assert r.events[-3:] == ['host_free', 'free', 'stream_destroy']
+    if fault == 'partial_clean':
+      assert 'cleanup_error' not in row and not r.live
+    else:
+      assert len(r.live) == 1  # The failing CUDA release must not be retried.
+      assert fault.removeprefix('partial_') + ': RuntimeError' in row['cleanup_error']
   elif fault.startswith('load_'):
     assert row['failed_phase'] == 'loading' and 'MemoryError' in row['error']
     assert calls == (['close'] if fault in ('load_dip', 'load_lost', 'load_skipped') else [])

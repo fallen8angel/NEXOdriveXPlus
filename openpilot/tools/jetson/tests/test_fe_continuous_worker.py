@@ -243,3 +243,55 @@ def test_only_history_expiry_is_a_replay_budget_failure(tmp_path, monkeypatch, e
   data = json.loads(stream.getvalue())
   assert data['failed'] is True
   assert ('continuous_budget_lost' in data) == (error is fe.ContinuousBudgetError)
+
+
+@pytest.mark.parametrize('phase', ['input', 'cpu', 'output', 'close', 'flush', 'model'])
+def test_history_write_stops_at_exact_replay_reserve(tmp_path, small_spec, monkeypatch, phase):  # noqa: F811
+  now = 0
+  calls = []
+  output = np.zeros((1, 2576), np.float16)
+  def spend(stage):
+    nonlocal now
+    calls.append(stage)
+    if phase == stage:
+      now = 100
+
+  options = SimpleNamespace(intra_op_num_threads=1, inter_op_num_threads=1, graph_optimization_level=0,
+                            enable_cpu_mem_arena=False, enable_mem_pattern=False)
+  cpu = SimpleNamespace(session=SimpleNamespace(get_providers=lambda: ['CPUExecutionProvider'], get_session_options=lambda: options),
+                        run=lambda _: spend('cpu') or {'outputs': output}, fp16_images=set(), close=lambda: spend('close'),
+                        evidence=dict(version='1.23.2', graph_optimization='disabled'))
+  def records(spec, frames, run):
+    spend('input')
+    run({})
+    spend('output')
+    yield bytes(history._ROW_BYTES)
+
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 1)
+  monkeypatch.setattr(fe, 'require_reserve', lambda: None)
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  monkeypatch.setattr(history, 'CPUReference', lambda *args, **kw: cpu)
+  monkeypatch.setattr(history, '_records', records)
+  monkeypatch.setattr(history, 'digest', lambda _: spend('model' if 'close' in calls else 'source') or history.MODEL_SHA)
+  baseline = ({}, small_spec, proof()['cpu_replay']['reference'], ())
+  with closing(history.ContinuousHistory(tmp_path, fe.PERIOD_NS + 100)) as saved:
+    monkeypatch.setattr(history, 'os', SimpleNamespace(getpid=lambda: saved.owner + 1, getppid=lambda: saved.owner))
+    monkeypatch.setattr(saved.stream, 'flush', lambda: spend('flush'))
+    with pytest.raises(fe.ContinuousBudgetError):
+      saved.write(tmp_path, baseline)
+    assert calls == ['source', 'input', 'cpu', 'output', 'close', 'flush', 'model'][:calls.index(phase)+1] + (
+      ['close'] if phase in ('input', 'cpu', 'output') else [])
+    assert saved.stream.tell() == (history._ROW_BYTES if phase in ('close', 'flush', 'model') else 0)
+    assert saved.receipt is None
+
+
+def test_recorded_hidden_words_drive_next_input_even_if_output_is_reused(small_spec):  # noqa: F811
+  buffer = np.zeros((1, 5152), np.float16)[:, ::2]
+  def predict(_):
+    buffer.fill(0)
+    return {'outputs': buffer}
+  expected = tuple(history._records(small_spec, 2, predict))
+  rows = history._records(small_spec, 2, predict)
+  assert next(rows) == expected[0]
+  buffer.view(np.uint16)[0, 1575] ^= 1
+  assert next(rows) == expected[1]

@@ -176,9 +176,12 @@ def _records(spec, frames, run):
     normalized = bytes.fromhex(fe._input_hash(inputs, original=True))
     expected = run(fe._readonly_feeds(inputs))
     validate_outputs(expected, {'outputs': (1, 2576)}, {'outputs': np.float16})
-    values = expected['outputs']
-    yield raw + normalized + values.tobytes()
-    state[12:] = values[0, spec.output_slices['hidden_state']]
+    # Freeze the exact words used for feedback before yielding a reusable backend buffer.
+    row = b''.join((raw, normalized, np.ascontiguousarray(expected['outputs'])))
+    del expected
+    state[12:] = np.frombuffer(row, np.float16, offset=64)[spec.output_slices['hidden_state']]
+    yield row
+    del row
 
 
 def _capture(spec, frames, run):
@@ -213,11 +216,14 @@ class ContinuousHistory:
     self.check_budget()
     fe.require_reserve()
     with closing(CPUReference(source, threads=1, bounded_memory=True)) as cpu:
-      run = fe.checked_cpu_runner(cpu, set(), VERSION)
+      run = fe.checked_cpu_runner(cpu, set(), VERSION, check_budget=self.check_budget)
       receipt = self._transfer(spec, identity, os.getpid(), _records(spec, fe.PACED_FRAMES, run))
+    self.check_budget()
     self.stream.flush()
+    self.check_budget()
     if digest(source) != MODEL_SHA:
       raise ValueError('Continuous CPU model changed')
+    self.check_budget()
     return receipt
 
   def _transfer(self, spec, identity, child, records=None):
@@ -235,10 +241,14 @@ class ContinuousHistory:
       row = self.stream.read(width) if records is None else next(records, None)
       if type(row) is not bytes or len(row) != width:
         raise ValueError('Incomplete FE continuous history')
-      if records is not None and self.stream.write(row) != width:
-        raise OSError('Short continuous reference write')
+      self.check_budget()
+      if records is not None:
+        if self.stream.write(row) != width:
+          raise OSError('Short continuous reference write')
+        self.check_budget()
       reference.update(row)
-      outputs.update(row[64:])
+      outputs.update(memoryview(row)[64:])
+      del row
     extra = self.stream.read(1) if records is None else next(records, None)
     if extra != (b'' if records is None else None):
       raise ValueError('Extra FE continuous history')

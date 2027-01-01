@@ -927,7 +927,9 @@ def test_unusable_bulk_session_never_retries(monkeypatch, fault):
 @pytest.mark.parametrize('fault', ['slot', 'first', 'duplicate', 'digest', 'mode', 'mixed', 'peak', 'stage', 'dispatch',
                                    'partial', 'wake', 'verify', 'overlap', 'auth', 'send_sum',
                                    'peak_missing', 'peak_verify', 'peak_post_write', 'peak_duplicate', 'peak_frame',
-                                   'first_exact', 'steady_exact'])
+                                   'first_exact', 'steady_exact', 'early_end', 'late_end', 'last_mismatch', 'service_peak',
+                                   'late_last', 'late_last_mismatch', 'late_service_exact', 'late_service_over',
+                                   'late_service_missing', 'late_service_spurious'])
 def test_bulk_evidence_cannot_mask_misses(fault):
   def event(i):
     return dict(frame=i, wake_ns=100, guard_ns=100, pack_ns=100, exchange_ns=9_999_700, service_ns=1_000_000, total_ns=10_000_000,
@@ -953,6 +955,31 @@ def test_bulk_evidence_cannot_mask_misses(fault):
     bench.verify_bulk(path, data, control, 9000)
     assert path['first_deadline_met'] is (not first) and path['steady_deadlines_met'] is first
     return
+  if fault == 'early_end':
+    data['steady_elapsed_s'] = 450.
+  if fault == 'late_end':
+    data['steady_elapsed_s'] = 450.010000001
+  if fault == 'last_mismatch':
+    data['trace']['worst']['frame'] = 9000
+    data['steady_elapsed_s'] = 450.009999999
+  if fault == 'service_peak':
+    data['trace']['post_write_peak']['service_ns'] += 1
+  if fault.startswith(('late_last', 'late_service_')):
+    # A final 100 ms frame skips exactly one slot and ends at the next boundary.
+    data['trace']['worst'].update(frame=9000, total_ns=100_000_000, exchange_ns=99_999_700, read_ns=99_499_000)
+    data.update(misses=1, skipped=1, steady_elapsed_s=450.1, steady_slot_hz=round(180000/9001, 4))
+    data['worst_ms']['total'] = 100.
+    if fault.startswith('late_service_'):
+      over = fault in ('late_service_over', 'late_service_missing')
+      data['trace']['worst']['service_ns'] = 50_000_000 + int(over)
+      path['service_ms'][2] = 50.000001 if over else 50.
+      data['service_over_50ms'] = int(fault in ('late_service_over', 'late_service_spurious'))
+    if fault in ('late_last', 'late_service_exact', 'late_service_over'):
+      bench.verify_bulk(path, data, control, 9000)
+      assert not path['steady_deadlines_met']
+      return
+    if fault == 'late_last_mismatch':
+      data['steady_elapsed_s'] -= 1e-9
   if fault == 'peak_missing':
     del data['trace']['verify_peak']
   if fault == 'peak_verify':
