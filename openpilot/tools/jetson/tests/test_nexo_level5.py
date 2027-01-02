@@ -3571,6 +3571,92 @@ def test_folded_source_and_command(monkeypatch, capsys):
     level5.main()
 
 
+@pytest.mark.parametrize('lane', [0, 1])
+@pytest.mark.parametrize('case', ['match', 'conflict', 'fragment', 'timeout', 'late'])
+def test_eager_reserve_checks_ready_requests_before_prediction(monkeypatch, lane, case):
+  from socket import MSG_PEEK, socketpair
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  from openpilot.tools.jetson.transport import base
+
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  with ExitStack() as stack:
+    a, b, c, d, e, f = [level5.bench_tcp(stack.enter_context(sock)) for _ in range(3) for sock in socketpair()]
+    rx = level5.PairedUSB((b, d), 2, eager=True, reserve=f, receive_reserve=True, duplex=True, recovery=True)
+    key, kind, body = os.urandom(32), Msg.INFER_REQ, b'first'
+    level5.usb_send(e, key+b'reserve', kind, 1, (2).to_bytes(4, 'little')+body)
+    for j, sender in enumerate((a, c)):
+      payload = b'wrong' if j == lane and case == 'conflict' else body
+      level5.usb_send(sender, key+b'pair'+bytes([j]), kind, 2, payload)
+      if j == lane and case == 'fragment':
+        packet = rx.links[j].sock.recv(4096)
+        sender.sock.sendall(packet[:1])
+      else:
+        # A new request may already follow the duplicate on this lane.
+        level5.usb_send(sender, key+b'pair'+bytes([j]), kind, 3, b'next')
+    assert rx.next_frame == 2
+    target = rx.links[lane]
+    receive = target.recv
+    calls = []
+    now = 0.
+
+    def checked(timeout):
+      nonlocal now
+      calls.append(timeout)
+      if case == 'timeout':
+        raise base.LinkTimeout('preempted with a complete duplicate queued')
+      result = receive(timeout=timeout)
+      if case == 'late':
+        now = .0005
+      return result
+
+    with monkeypatch.context() as patch:
+      patch.setattr(target, 'recv', checked)
+      patch.setattr(level5, 'time', SimpleNamespace(monotonic=lambda: now))
+      patch.setattr(base, 'time', SimpleNamespace(monotonic=lambda: now))
+      if case in ('conflict', 'timeout', 'late'):
+        reason = {'conflict': 'Conflicting paired copy', 'timeout': 'Unverified paired copy', 'late': 'Paired USB receive expired'}
+        with pytest.raises(ValueError, match=reason[case]):
+          rx.paired_receive(key, kind, 2, len(body), until=.0005)
+        assert calls == [.0005]
+        return
+      assert rx.paired_receive(key, kind, 2, len(body), until=.0005) == body
+    assert rx.rescue_first == 1 and rx.early_copies == 0 and rx.next_frame == 3
+    assert rx.next_rx[1-lane] == 3 and rx.links[1-lane].sock.recv(1, MSG_PEEK) == b'J'
+    if case == 'fragment':
+      assert not calls and rx.next_rx[lane] == 2 and set(rx.pending) == {2}
+      assert target.sock.recv(1, MSG_PEEK) == packet[:1]
+      (a, c)[lane].sock.sendall(packet[1:])
+      level5.usb_send((a, c)[lane], key+b'pair'+bytes([lane]), kind, 3, b'next')
+    else:
+      assert calls == [.0005] and rx.next_rx == [3, 3] and not rx.pending
+    assert rx.paired_receive(key, kind, 3, len(body)) == b'next'
+
+
+@pytest.mark.parametrize('reserve_first', [False, True])
+@pytest.mark.parametrize('buffered', [0, 1, 32])
+def test_eager_short_request_is_not_a_fragment(monkeypatch, reserve_first, buffered):
+  from socket import socketpair
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  from openpilot.tools.jetson.transport import base
+
+  with ExitStack() as stack:
+    a, b, c, d, e, f = [level5.bench_tcp(stack.enter_context(sock)) for _ in range(3) for sock in socketpair()]
+    rx = level5.PairedUSB((b, d), 1, eager=True, reserve=f, receive_reserve=True, duplex=True, recovery=True)
+    rx.three_way = True
+    key, kind = os.urandom(32), Msg.INFER_REQ
+    if reserve_first:
+      level5.usb_send(e, key+b'reserve', kind, 1, (2).to_bytes(4, 'little')+b'first')
+    else:
+      level5.usb_send(a, key+b'pair\x00', kind, 2, b'first')
+    level5.usb_send(c, key+b'pair\x01', kind, 2, b'xx')
+    if buffered:
+      d.rx.writable()[:buffered] = d.sock.recv(buffered)
+      d.rx.committed(buffered)
+    monkeypatch.setattr(base, 'time', SimpleNamespace(monotonic=lambda: 0.))
+    with pytest.raises(ValueError, match='Conflicting paired copy'):
+      rx.paired_receive(key, kind, 2, 5)
+
+
 @pytest.mark.parametrize('prefix', [0, 1, 20, None, 'fragment'])
 @pytest.mark.parametrize('second', [b'one', b'two'])
 def test_eager_timeout_never_returns_while_complete_duplicate_is_unverified(monkeypatch, prefix, second):

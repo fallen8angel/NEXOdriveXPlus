@@ -703,3 +703,89 @@ def test_preflight_history_read_deadline(tmp_path, small_spec, monkeypatch, inde
       with pytest.raises(fe.ContinuousBudgetError):
         history._binding(small_spec, frames, rows)
       assert rows.checks == b'' and reads == list(range(index + 1))
+
+
+@pytest.mark.parametrize('stage', ['start', 'export', 'reference', 'cpu'])
+@pytest.mark.parametrize('stamp', [9, 99, 100])
+def test_cpu_preparation_checks_reserve_before_next_stage(tmp_path, monkeypatch, stage, stamp):
+  # An expired or reversed clock after reclaim must stop before opening
+  # another CPU session, even if a later phase would recover the clock.
+  now = 10
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  phases, events = ['export', 'reference', 'cpu'], []
+  report = proof()['cpu_replay']
+
+  def trim(phase, memory):
+    nonlocal now
+    now = stamp if phase == stage else 99
+
+  monkeypatch.setattr(fe, '_cpu_trim', trim)
+  monkeypatch.setattr(fe, 'require_reserve', lambda: None)
+  monkeypatch.setattr(fe, 'export', lambda *_: events.append('export') or {})
+  monkeypatch.setattr(fe, 'reference', lambda *a, **kw: events.append('reference') or object())
+  monkeypatch.setattr(fe, 'cpu_check', lambda *a, **kw: events.append('cpu') or report)
+  with closing(history.ContinuousHistory(tmp_path, fe.PACED_FRAMES * fe.PERIOD_NS + 100)) as saved:
+    if stage == 'start':
+      now = stamp
+    if stamp == 99:
+      fe.prepare_comparison(tmp_path, tmp_path, {}, check_budget=saved.check_budget)
+      assert events == phases
+    else:
+      with pytest.raises(fe.ContinuousBudgetError):
+        fe.prepare_comparison(tmp_path, tmp_path, {}, check_budget=saved.check_budget)
+      assert events == ([] if stage == 'start' else phases[:phases.index(stage) + 1])
+
+
+@pytest.mark.parametrize('stamp', [9, 99, 100])
+def test_candidate_digest_cannot_spend_session_reserve(tmp_path, monkeypatch, stamp):
+  from openpilot.tools.jetson import model_accuracy, prepare_engine
+
+  now = 10
+  opened = []
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  monkeypatch.setattr(fe, 'require_reserve', lambda: None)
+
+  def digest(_):
+    nonlocal now
+    now = stamp
+    return fe.CANDIDATE
+
+  def session(*args, **kwargs):
+    opened.append(True)
+    raise RuntimeError('session entered')
+
+  monkeypatch.setattr(prepare_engine, 'digest', digest)
+  monkeypatch.setattr(model_accuracy, 'CPUReference', session)
+  with closing(history.ContinuousHistory(tmp_path, fe.PACED_FRAMES * fe.PERIOD_NS + 100)) as saved:
+    with pytest.raises(RuntimeError if stamp == 99 else fe.ContinuousBudgetError):
+      fe.cpu_check({'onnx': tmp_path}, baseline=({}, None, {}, ()), check_budget=saved.check_budget)
+  assert opened == ([True] if stamp == 99 else [])
+
+
+@pytest.mark.parametrize('stamp', [9, 99, 100])
+def test_original_trim_cannot_spend_session_reserve(tmp_path, monkeypatch, small_spec, stamp):  # noqa: F811
+  from jetlink import spec
+  from openpilot.tools.jetson import model_accuracy, onnx_contract
+
+  now = 10
+  opened = []
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  monkeypatch.setattr(fe, 'require_reserve', lambda: None)
+  monkeypatch.setattr(onnx_contract, 'inspect_model', lambda *_: dict(nbytes=small_spec.nbytes, inputs=[], outputs=[], metadata={}))
+  monkeypatch.setattr(spec, 'sha256_file', lambda _: (small_spec.sha256, small_spec.nbytes))
+  monkeypatch.setattr(spec, 'spec_from_meta', lambda *a, **kw: small_spec)
+
+  def trim(*_):
+    nonlocal now
+    now = stamp
+
+  def session(*args, **kwargs):
+    opened.append(True)
+    raise RuntimeError('session entered')
+
+  monkeypatch.setattr(fe, '_cpu_trim', trim)
+  monkeypatch.setattr(model_accuracy, 'CPUReference', session)
+  with closing(history.ContinuousHistory(tmp_path, fe.PACED_FRAMES * fe.PERIOD_NS + 100)) as saved:
+    with pytest.raises(RuntimeError if stamp == 99 else fe.ContinuousBudgetError):
+      fe.reference(tmp_path, check_budget=saved.check_budget)
+  assert opened == ([True] if stamp == 99 else [])

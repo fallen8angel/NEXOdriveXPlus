@@ -875,11 +875,16 @@ def _from_packed(gl, font, rl, *, checksums=None, extra=None, bitmap=None, row_e
       for j in range(first, end):
         if extra is not None and font.glyphs[j].value in extra:
           continue
+        glyph = font.glyphs[j]
+        w, h = glyph.image.width, glyph.image.height
+        if bitmap is not None and w == h == 0:
+          # The pinned bitmap has 399 empty cells. Mirror ImageFromImage's
+          # empty descriptor without making a zero-byte raylib allocation.
+          glyph.image.mipmaps, glyph.image.format = 1, fmt
+          continue
         copy_rect[0] = font.recs[j]
         rect = copy_rect[0]
         rect.y = 0
-        glyph = font.glyphs[j]
-        w, h = glyph.image.width, glyph.image.height
         if extra is not None:
           if w > crop_width:
             return False

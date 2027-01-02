@@ -3770,6 +3770,11 @@ class PairedUSB:
             retry_reply()
         if rescued is not None:
           require(len(rescued) <= maximum, 'Oversized reserve request')
+          # A reserve winner still owes both ordinary requests. Check
+          # complete, queued copies before the caller can run inference.
+          if self.eager and self.receive_reserve:
+            for lane in lanes:
+              self._eager_copy(secret, kind, seq, maximum, deadline, lane, len(rescued), reserve_first=True)
           return rescued
       for j in lanes:
         link, expected = self.links[j], self.next_rx[j]
@@ -3797,31 +3802,52 @@ class PairedUSB:
           self.primary_received = time.monotonic()
         self.secondary_first += j
         self.next_frame += 1
-        # Consume an already readable duplicate before a long compute interval. Never wait for readiness.
-        other = 1-j
-        if self.eager and self.next_rx[other] == seq and select.select([self.links[other].sock], [], [], 0)[0]:
-          if self.three_way and not self.duplicate_available(self.links[other], len(data)):
-            # Keep its pending digest. The idle drain, next request or final receipt must still verify it.
-            self.partial_deferred += 1
-            return data
-          try:
-            copy = self._read_lane(self.links[other], secret + b'pair' + bytes([other]), kind, seq, maximum, deadline)
-          except LinkTimeout:
-            from openpilot.selfdrive.modeld.jetlink.protocol import Msg
-            # A descheduled reader can time out with both inputs queued.
-            # Don't start inference or renew the read window in that case.
-            # Fragments and deferred replies still owe a digest at idle,
-            # on the next request or at the final receipt.
-            if kind == Msg.INFER_REQ:
-              require(not self.duplicate_available(self.links[other], len(data)), 'Unverified paired copy')
-            return data
-          require(self.pending.pop(seq) == hashlib.sha256(copy).digest(), 'Conflicting paired copy')
-          self.acknowledge(self.links[other])
-          self.next_rx[other] += 1
-          self.early_copies += 1
+        if self.eager:
+          self._eager_copy(secret, kind, seq, maximum, deadline, 1-j, len(data))
         return data
     require(self.next_rx == [seq, seq], 'Incomplete paired replay')
     return self._read_lane(self.links[0], secret, kind, seq, maximum, deadline, cap=None)
+
+  def _eager_copy(self, secret, kind, seq, maximum, deadline, lane, size, *, reserve_first=False):
+    from openpilot.tools.jetson.transport.base import LinkTimeout
+    # Do not wait for readiness or consume an older or future request.
+    link = self.links[lane]
+    if self.next_rx[lane] != seq or not select.select([link.sock], [], [], 0)[0]:
+      return
+    if (self.three_way or reserve_first) and not self.duplicate_available(link, size):
+      # A complete but shorter copy is not a fragment. Inspect only the
+      # header without consuming a prefix needed for a later receive.
+      import socket
+      from openpilot.selfdrive.modeld.jetlink import protocol as wire
+      rx = link.rx
+      header = bytes(rx.view[rx.start:min(rx.end, rx.start + wire.HEADER_SIZE)])
+      if len(header) < wire.HEADER_SIZE:
+        try:
+          header += link.sock.recv(wire.HEADER_SIZE - len(header), socket.MSG_PEEK | socket.MSG_DONTWAIT)
+        except (BlockingIOError, InterruptedError):
+          pass
+      if len(header) == wire.HEADER_SIZE:
+        require(wire.unpack_header(header)[5] == size + 32, 'Conflicting paired copy length')
+      # A fragment still owes its digest on the next receive or final receipt.
+      if not reserve_first:
+        self.partial_deferred += 1
+      return
+    try:
+      copy = self._read_lane(link, secret + b'pair' + bytes([lane]), kind, seq, maximum, deadline)
+    except LinkTimeout:
+      from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+      # Do not start inference or renew the read window after preemption
+      # with a complete request still queued.
+      if kind == Msg.INFER_REQ:
+        require(not self.duplicate_available(link, size), 'Unverified paired copy')
+      return
+    require(self.pending[seq] == hashlib.sha256(copy).digest(), 'Conflicting paired copy')
+    self.acknowledge(link)
+    self.next_rx[lane] += 1
+    if min(self.next_rx) > seq:
+      del self.pending[seq]
+    if not reserve_first:  # Reserve winners are counted separately by rescue_first.
+      self.early_copies += 1
 
   def _idle_lanes(self):
     # A reserve winner owes both ordinary copies. Neither lane can

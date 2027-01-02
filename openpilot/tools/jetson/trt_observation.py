@@ -461,9 +461,16 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
         if checked_graph_release:
           self._instantiate = None
         raise
-      except Exception:
+      except Exception as error:
         if checking:
           raise  # An FE admission failure must never select plain fallback.
+        if checked_graph_release and isinstance(error, getattr(cuda, 'CudaError', ())):
+          # Jetlink reports native allocation failure as CudaError. Treat
+          # it like MemoryError, even if MemAvailable has already recovered.
+          from openpilot.tools.jetson.trt_diagnostics import classify_failure
+          if classify_failure(error, ())['memory_failure_observed']:
+            self._instantiate = None
+            raise
         self.graph_exec = None
         return False  # Subsequent real synchronized inference must still pass.
       finally:

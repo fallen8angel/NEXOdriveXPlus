@@ -628,6 +628,45 @@ def test_fe_native_capture_retry_after_failure(runtime, monkeypatch, stage, faul
   assert not runtime.live
 
 
+@pytest.mark.parametrize('stage', ['stream_begin_capture', 'memcpy_h2d_async', 'stream_end_capture', 'graph_instantiate'])
+@pytest.mark.parametrize('status', ['cudaErrorMemoryAllocation: out of memory', 'cudaErrorStreamCaptureUnsupported: not supported'])
+def test_fe_cuda_allocation_failure_never_selects_plain_fallback(runtime, stage, status):
+  # Jetlink's cudart.check raises CudaError(RuntimeError), not Python MemoryError.
+  class CudaError(RuntimeError):
+    pass
+
+  cuda = runtime.vendor.cudart
+  cuda.CudaError = CudaError
+  cuda.check = lambda status: None
+  cuda._rt = SimpleNamespace(cudaGraphDestroy=cuda.graph_destroy, cudaGraphExecDestroy=cuda.graph_exec_destroy)
+  original = getattr(cuda, stage)
+  error = CudaError(status)
+
+  def fail(*args):
+    if stage == 'memcpy_h2d_async' and not runtime.state['capturing']:
+      return original(*args)  # The first plain warmup succeeds.
+    if stage == 'stream_end_capture':
+      runtime.state['capturing'] = False
+    raise error
+
+  setattr(cuda, stage, fail)
+  engine = recovery.engine_class(runtime.vendor, checked_graph_release=True)(runtime.plan)
+  try:
+    if status.startswith('cudaErrorMemoryAllocation'):
+      with pytest.raises(CudaError) as exc:
+        engine.warm()
+      assert exc.value is error
+      with pytest.raises(RuntimeError, match='fresh engine'):
+        engine.capture_graph()
+    else:
+      assert engine.warm() == 'cuda graph unavailable, enqueueing per frame'
+    assert engine.graph_exec is None and not runtime.state['capturing']
+  finally:
+    engine.close()
+  recovery.verify_cleanup(engine)
+  assert not runtime.live
+
+
 @pytest.mark.parametrize('stage', ['capture', 'fallback', 'interrupted'])
 def test_fe_cleanup_failure_blocks_reusing_graph_or_recapturing(runtime, stage):
   cuda = runtime.vendor.cudart

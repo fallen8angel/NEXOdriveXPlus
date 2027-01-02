@@ -92,23 +92,33 @@ def _cpu_trim(stage, memory=None):
     raise MemoryError('FE CPU reserve below 2 GiB or unknown at ' + stage)
 
 
+def _cpu_room(check_budget):
+  # The child must still leave all paced slots after a trim or memory
+  # probe. Checking only inside the runner is too late to avoid ORT setup.
+  require_reserve()
+  if check_budget is not None:
+    check_budget()
+
+
 def prepare_comparison(source, directory, result, *, run_id=None, check_budget=None):
   """Finish both CPU sessions before importing TensorRT or initialising CUDA in this worker."""
   memory = result['heap'] = {}
+  if check_budget is not None:
+    check_budget()
   trial = export(source, directory)
   _cpu_trim('export', memory)
-  require_reserve()
+  _cpu_room(check_budget)
   guards = {} if check_budget is None else {'check_budget': check_budget}
   baseline = reference(source, memory=memory, **guards)
   if run_id is not None:
     baseline[2]['run_id'] = run_id
   _cpu_trim('reference', memory)
-  require_reserve()
+  _cpu_room(check_budget)
   result['cpu_replay'] = cpu_check(trial, baseline=baseline, jetlink=True, **guards)
   _cpu_trim('cpu', memory)
   if not accepted(result['cpu_replay']) or not complete_link(result['cpu_replay']):
     raise ValueError('FE CPU parity failed before TensorRT build')
-  require_reserve()
+  _cpu_room(check_budget)
   return trial, baseline
 
 
@@ -790,7 +800,7 @@ def reference(source, *, check_budget=None, memory=None):
     raise ValueError('Unexpected FE queue specification')
   require_reserve()
   _cpu_trim('reference', memory)
-  require_reserve()
+  _cpu_room(check_budget)
   outputs = []
   frames = []
   with closing(accuracy.CPUReference(source, threads=1, bounded_memory=True)) as original:
@@ -927,6 +937,8 @@ def cpu_check(trial, *, baseline=None, jetlink=False, check_budget=None):
     raise ValueError('FE candidate changed before reference check')
   if baseline is None:
     baseline = reference(Path(trial['source']), check_budget=check_budget)
+  if check_budget is not None:
+    _cpu_room(check_budget)
   with closing(CPUReference(path, threads=1, bounded_memory=True)) as candidate:
     run = checked_cpu_runner(candidate, {'img', 'big_img'}, baseline[2].get('version'), check_budget=check_budget)
     return compare(baseline, lambda inputs: run(_readonly_feeds(inputs)), jetlink=jetlink)

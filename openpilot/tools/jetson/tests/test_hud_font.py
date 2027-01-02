@@ -1073,3 +1073,36 @@ def test_white_atlas_keeps_each_alpha_and_rejects_any_lost_white_bit(layout):
     pair[position, 0] = 255
   assert not atlas._white_alpha(pair[:-1], alpha)
   assert not atlas._white_alpha(pair.astype(np.uint16), alpha)
+
+
+def test_bitmap_empty_cells_keep_metrics_without_allocating_images(monkeypatch):
+  rl = _bitmap_raylib()
+  ffi, lib = rl.ffi, rl.rl
+  points = _bitmap_points(ffi)
+  font = ffi.new('Font *')
+  font.baseSize, font.glyphCount, font.glyphPadding = 32, len(points), 4
+  bitmap = atlas._bitmap_source(ffi)
+  monkeypatch.setattr(atlas, '_upload_strip', lambda *a: True)
+  monkeypatch.setattr(atlas, '_replace', lambda *a, upload: upload(None))
+  try:
+    ends = atlas._restore_metrics(font, rl, points, bitmap)
+    extra = {}
+    assert atlas._from_packed(None, font[0], rl, checksums=atlas._MaskBlocks(ffi),
+                              extra=extra, bitmap=bitmap, row_end=ends) is not None
+    empty = 0
+    resident = []
+    for i in range(atlas.HANGUL_START):
+      glyph = font.glyphs[i]
+      image = glyph.image
+      if image.width == image.height == 0:
+        empty += 1
+        assert not image.data and glyph.value not in extra
+        assert (image.mipmaps, image.format) == (1, rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA)
+      elif image.data:
+        resident.append(glyph.value)
+    assert empty == 399 and len(extra) == 367
+    assert resident == [ord(' '), ord('?')]
+  finally:
+    bitmap.close()
+    lib.UnloadFontData(font.glyphs, len(points))
+    lib.MemFree(font.recs)
