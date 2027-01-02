@@ -2409,6 +2409,70 @@ def test_sim_display_shortens_only_optional_drain(monkeypatch, mode):
   assert reads[-1] == 2
 
 
+@pytest.mark.parametrize('stage', ['before_digest', 'after_digest', 'before_read'])
+@pytest.mark.parametrize('edge', ['reversed', 'same', 'next', 'last', 'expired'])
+def test_bulk_digest_keeps_write_and_fragmented_read_in_order(monkeypatch, stage, edge):
+  # The digest runs between completed send and receive, outside both
+  # FunctionFS syscalls. Its clock can reverse while both still look valid.
+  key, kind = bytes(32), wire.Msg.INFER_RESP
+  body = bench.usb_tag(key, kind, 1, b'ok') + b'ok'
+  pending = [wire.pack_header(kind, 1, len(body)), body]
+  until = bench.OUTAGE_MS*1_000_000
+  calls, now = [], 0
+  owner = threading.get_ident()
+
+  def boundary(start):
+    return {'reversed': start-1, 'same': start, 'next': start+1, 'last': until-1, 'expired': until}[edge]
+
+  def clock():
+    nonlocal now
+    if threading.get_ident() == owner:
+      return 0  # Keep the controller's queue wait independent of worker scheduling.
+    value = now
+    if stage == 'before_read' and calls == ['write', 'digest'] and now == 40:
+      now = boundary(40)
+    return value
+
+  def cpu():
+    nonlocal now
+    if calls == ['write']:
+      now = boundary(20) if stage == 'before_digest' else 30
+    return 0
+
+  def write(fd, bufs):
+    nonlocal now
+    calls.append('write')
+    now = 20
+    return sum(b.nbytes for b in bufs)
+
+  def digest():
+    nonlocal now
+    calls.append('digest')
+    now = boundary(30) if stage == 'after_digest' else max(now, 40)
+
+  def read(fd, bufs):
+    nonlocal now
+    calls.append('read')
+    now = max(now, 50)
+    part = pending.pop(0)
+    bufs[0][:len(part)] = part
+    return len(part)
+
+  @contextmanager
+  def opener(ids):
+    yield bench.bulk_ffs(-1, -1)
+
+  monkeypatch.setattr(bench, 'time', SimpleNamespace(perf_counter_ns=clock, thread_time_ns=cpu))
+  monkeypatch.setattr('openpilot.tools.jetson.transport.base.time', SimpleNamespace(monotonic=lambda: now*1e-9))
+  monkeypatch.setattr(bench.os, 'readv', read)
+  monkeypatch.setattr(bench.os, 'writev', write)
+  bad = edge in ('reversed', 'expired')
+  with pytest.raises(RuntimeError, match='Bulk deadline') if bad else nullcontext():
+    with bench.bulk_io((1, 1), key, opener) as exchange:
+      assert exchange.run(lambda transfer, fd: transfer(1, b'frame', until, digest), until) == b'ok'
+  assert calls == ['write'] + ['digest'] * (not bad or stage != 'before_digest') + ['read'] * (0 if bad else 2)
+
+
 def test_bulk_stalled_post_write_never_reaches_read():
   release, closed = threading.Event(), threading.Event()
   stages = []

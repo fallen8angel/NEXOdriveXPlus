@@ -802,11 +802,15 @@ def reference(source, *, check_budget=None, memory=None):
   from openpilot.tools.jetson.onnx_contract import inspect_model, validate_outputs
   from openpilot.tools.jetson.trt_diagnostics import MODEL_SHA
   contract = inspect_model(source, MODEL_SHA)
+  # Both the contract scan and the independent full-file hash can
+  # consume the remaining replay reserve before the next ORT session.
+  _cpu_room(check_budget)
   # Use Jetlink's metadata entry point with the verified original interface.
   # Keep its independent file hash without a second full ONNX parser/allocator.
   digest, size = sha256_file(str(source))
   if digest != MODEL_SHA or size != contract['nbytes']:
     raise ValueError('FE source changed during contract inspection')
+  _cpu_room(check_budget)
   meta = OnnxMeta(inputs={v['name']: tuple(v['shape']) for v in contract['inputs']},
                   outputs={v['name']: tuple(v['shape']) for v in contract['outputs']},
                   props=contract['metadata'])
@@ -821,8 +825,12 @@ def reference(source, *, check_budget=None, memory=None):
   with closing(accuracy.CPUReference(source, threads=1, bounded_memory=True)) as original:
     run = checked_cpu_runner(original, set(), original.evidence.get('version'), check_budget=check_budget)
 
+    # Like the long oracle, this synchronous session needs one private
+    # normalization buffer, not another allocation per frame.
+    workspace = _reference_workspace()
+
     def step(group, inputs):
-      frames.append(_input_hash(inputs, original=True, check_budget=check_budget))
+      frames.append(_input_hash(inputs, original=True, check_budget=check_budget, workspace=workspace))
       expected = run(_readonly_feeds(inputs))
       validate_outputs(expected, {'outputs': (1, 2576)}, {'outputs': np.float16})
       outputs.append((group, expected['outputs'].tobytes()))

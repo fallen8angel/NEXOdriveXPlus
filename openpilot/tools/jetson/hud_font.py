@@ -715,6 +715,25 @@ def _bitmap_rows(data, *, native=None, checks=None, borrow_strips=False):
     digest = hashlib.sha256() if ctx else None
     prefix = hashlib.sha256() if checks is not None else None
     sizes = (11940*32, 4*WIDTH, *(min(GLYPH_ROWS, HEIGHT//2-y)*WIDTH for y in range(4, HEIGHT//2, GLYPH_ROWS)))
+
+    # Yield the return value directly. A local holding the decoded metrics
+    # in this generator would pin 382,080 bytes until the first GL upload.
+    def decode(chunk, n, scratch):
+      if not ctx:
+        decoder = zlib.decompressobj()
+        decoded = decoder.decompress(chunk, n+1)
+        if not decoder.eof or decoder.unused_data or len(decoded) != n:
+          raise ValueError('Incomplete FE bitmap strip')
+        return np.frombuffer(decoded, np.uint8)
+      source = np.frombuffer(chunk, np.uint8)
+      out = scratch[:n] if scratch is not None else np.empty(n, np.uint8)
+      used = ct.c_size_t()
+      # A null output count requires exactly n bytes. Reject trailing input.
+      if native[2](ctx, source.ctypes.data, len(chunk), out.ctypes.data, n, ct.byref(used), None) or used.value != len(chunk):
+        raise ValueError('Invalid FE bitmap strip')
+      digest.update(out)
+      return out
+
     for i, n in enumerate(sizes):
       if checks is None:
         size = int.from_bytes(data[:4], 'little')
@@ -738,32 +757,11 @@ def _bitmap_rows(data, *, native=None, checks=None, borrow_strips=False):
         if prefix.digest() != expected:
           raise ValueError('Changed FE bitmap strip')
         chunk = raw[4:]
-      if ctx:
-        # Only the synchronous atlas uploader releases each alpha strip
-        # before requesting the next. Keep metrics and all ordinary
-        # iterator results independent. A null output count requires
-        # exactly n bytes, and the input count rejects trailing streams.
-        source = np.frombuffer(chunk, np.uint8)
-        if borrow_strips and i:
-          if scratch is None:
-            scratch = np.empty(max(sizes[1:]), np.uint8)
-          out = scratch[:n]
-        else:
-          out = np.empty(n, np.uint8)
-        used = ct.c_size_t()
-        if native[2](ctx, source.ctypes.data, size, out.ctypes.data, n, ct.byref(used), None) or used.value != size:
-          raise ValueError('Invalid FE bitmap strip')
-        digest.update(out)
-        del source
-        yield out
-        del out
-      else:
-        decoder = zlib.decompressobj()
-        decoded = decoder.decompress(chunk, n+1)
-        if not decoder.eof or decoder.unused_data or len(decoded) != n:
-          raise ValueError('Incomplete FE bitmap strip')
-        yield np.frombuffer(decoded, np.uint8)
-        del decoded, decoder
+      # Only the synchronous atlas upload releases each alpha strip
+      # before the next. Metrics and ordinary results are independent.
+      if ctx and borrow_strips and i and scratch is None:
+        scratch = np.empty(max(sizes[1:]), np.uint8)
+      yield decode(chunk, n, scratch)
     trailing = data if checks is None else data.read(1)
     if trailing:
       raise ValueError('Trailing FE bitmap data')
@@ -796,6 +794,8 @@ def _restore_metrics(font, rl, points, bitmap):
   finally:
     if not font.glyphs:
       lib.MemFree(raw)
+  # The owned glyph table now contains the same verified widths and heights.
+  del metrics
   # Reconstruct directly in the final raylib table. Transfer ownership
   # only after the complete geometry and the strip offsets are available.
   size = font.glyphCount * 16
@@ -804,7 +804,7 @@ def _restore_metrics(font, rl, points, bitmap):
     raise MemoryError
   try:
     rects = np.frombuffer(ffi.buffer(raw, size), np.float32).reshape(-1, 4)
-    if _row_layout(metrics[:, 4:6], rects) is None or not _verified_rects(rects):
+    if _row_layout(block[:, 6:8], rects) is None or not _verified_rects(rects):
       raise ValueError('Unexpected FE bitmap rectangles')
     ends = rects[:, 1].searchsorted(np.asarray(_strip_tops(), np.float32), side='right')
     font.recs = ffi.cast('Rectangle *', raw)

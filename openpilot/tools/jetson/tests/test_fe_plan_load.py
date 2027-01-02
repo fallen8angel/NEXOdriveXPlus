@@ -357,6 +357,8 @@ def test_fe_load_checkpoints_before_next_allocation(runtime, blocked):  # noqa: 
 
 
 @pytest.mark.parametrize('fault', ('ok', 'timeout_bind', 'timeout_mask', 'low_context', 'low_buffers', 'stream_pressure', 'lost_sample', 'negative', 'missing',
+                                    *(f'interrupted_{stage}_{when}_{issue}' for stage in ('stream', 'device', 'host', 'mask')
+                                      for when in ('before', 'after') for issue in ('oom', 'cancel', 'exit')),
                                     *(f'allocated_{kind}_{count}_{issue}' for kind, count in (
                                       ('malloc', 1), ('malloc', 7), ('host', 1), ('host', 7), ('host', 8))
                                       for issue in ('low', 'short', 'missing', 'timeout', 'exact')),
@@ -527,7 +529,35 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
     monkeypatch.setattr('openpilot.tools.jetson.engine_experiments._host_memory',
                         lambda: dict(MemTotal_bytes=8 << 30, MemAvailable_bytes=available()))
   checked = trt_observation.engine_class(r.vendor, fe_spec=spec)
-  if fault.startswith('allocated_'):
+  if fault.startswith('interrupted_'):
+    _, stage, when, issue = fault.split('_')
+    kind, release, occurrence = {'stream': ('stream_create', 'stream_destroy', 1), 'device': ('malloc', 'free', 7),
+                                 'host': ('host_alloc', 'host_free', 7), 'mask': ('host_alloc', 'host_free', 8)}[stage]
+    error = {'oom': MemoryError, 'cancel': KeyboardInterrupt, 'exit': SystemExit}[issue]('interrupted allocation')
+    allocate = getattr(r.vendor.cudart, kind)
+    orphaned, errors = [], []
+
+    def interrupted(*args):
+      if r.events.count(kind) + 1 != occurrence:
+        return allocate(*args)
+      if when == 'after':
+        orphaned.append(allocate(*args))  # Only the fake runtime knows the unreturned handle.
+      raise error
+
+    def observe(step):
+      r.events.append(step)
+
+    observe.report_cleanup = errors.extend
+    monkeypatch.setattr(r.vendor.cudart, kind, interrupted)
+    with pytest.raises(type(error)) as caught:
+      checked(r.plan, expected_plan_sha256=plan, on_fe_load=observe)
+    assert caught.value is error
+    assert r.events.count(release) == occurrence - 1 and len(r.live) == len(orphaned)
+    if orphaned:
+      getattr(r.vendor.cudart, release)(orphaned[0])
+    assert not r.live
+    assert errors == [f'FE CUDA allocation unconfirmed: {type(error).__name__}']
+  elif fault.startswith('allocated_'):
     # Simulate a dip that is already gone after registration or host view
     # creation. The last host allocation is the independent FE audit mask.
     import ctypes

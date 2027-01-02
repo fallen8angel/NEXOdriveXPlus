@@ -64,6 +64,9 @@ def test_reference_reuses_contract_with_vendor_spec_and_independent_digest(monke
 
   expected = vendor.spec_from_onnx(str(MODEL), frame_skip=4)
   calls = []
+  digest, from_meta = vendor.sha256_file, vendor.spec_from_meta
+  monkeypatch.setattr(vendor, 'sha256_file', lambda path: calls.append('hash') or digest(path))
+  monkeypatch.setattr(vendor, 'spec_from_meta', lambda *a, **kw: calls.append('spec') or from_meta(*a, **kw))
   monkeypatch.setattr(vendor, 'parse_file', lambda *_: pytest.fail('duplicate model parse'))
   monkeypatch.setattr(fe_gelu, 'require_reserve', lambda: calls.append('reserve'))
   memory = dict(available_before_kib=2 << 20, available_after_kib=2 << 20)
@@ -74,7 +77,7 @@ def test_reference_reuses_contract_with_vendor_spec_and_independent_digest(monke
                                                         session=_session(), fp16_images=set(), close=lambda: calls.append('close')))
   contract, spec, _, _ = fe_gelu.reference(MODEL)
   assert spec.to_dict() == expected.to_dict()
-  assert calls == ['reserve', 'release', 'reserve', 'close']
+  assert calls == ['reserve', 'hash', 'reserve', 'spec', 'reserve', 'release', 'reserve', 'close']
   monkeypatch.setattr(onnx_contract, 'inspect_model', lambda *a: contract)
   for bad in (('0' * 64, expected.nbytes), (MODEL_SHA, expected.nbytes - 1)):
     monkeypatch.setattr(vendor, 'sha256_file', lambda _, answer=bad: answer)

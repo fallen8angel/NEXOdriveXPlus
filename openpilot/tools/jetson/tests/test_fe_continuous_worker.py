@@ -762,33 +762,73 @@ def test_candidate_digest_cannot_spend_session_reserve(tmp_path, monkeypatch, st
   assert opened == ([True] if stamp == 99 else [])
 
 
+@pytest.mark.parametrize('stage', ['contract', 'digest', 'trim'])
 @pytest.mark.parametrize('stamp', [9, 99, 100])
-def test_original_trim_cannot_spend_session_reserve(tmp_path, monkeypatch, small_spec, stamp):  # noqa: F811
+def test_original_preparation_reserve(tmp_path, monkeypatch, small_spec, stage, stamp):  # noqa: F811
   from jetlink import spec
   from openpilot.tools.jetson import model_accuracy, onnx_contract
 
   now = 10
-  opened = []
+  events = []
   monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic_ns=lambda: now))
   monkeypatch.setattr(fe, 'require_reserve', lambda: None)
-  monkeypatch.setattr(onnx_contract, 'inspect_model', lambda *_: dict(nbytes=small_spec.nbytes, inputs=[], outputs=[], metadata={}))
-  monkeypatch.setattr(spec, 'sha256_file', lambda _: (small_spec.sha256, small_spec.nbytes))
-  monkeypatch.setattr(spec, 'spec_from_meta', lambda *a, **kw: small_spec)
 
-  def trim(*_):
+  def finish(name, value=None):
     nonlocal now
-    now = stamp
+    events.append(name)
+    now = stamp if name == stage or now == 99 else 10
+    return value
 
   def session(*args, **kwargs):
-    opened.append(True)
+    events.append('session')
     raise RuntimeError('session entered')
 
-  monkeypatch.setattr(fe, '_cpu_trim', trim)
+  contract = dict(nbytes=small_spec.nbytes, inputs=[], outputs=[], metadata={})
+  monkeypatch.setattr(onnx_contract, 'inspect_model', lambda *_: finish('contract', contract))
+  monkeypatch.setattr(spec, 'sha256_file', lambda _: finish('digest', (small_spec.sha256, small_spec.nbytes)))
+  monkeypatch.setattr(spec, 'spec_from_meta', lambda *a, **kw: finish('spec', small_spec))
+  monkeypatch.setattr(fe, '_cpu_trim', lambda *_: finish('trim'))
   monkeypatch.setattr(model_accuracy, 'CPUReference', session)
   with closing(history.ContinuousHistory(tmp_path, fe.PACED_FRAMES * fe.PERIOD_NS + 100)) as saved:
     with pytest.raises(RuntimeError if stamp == 99 else fe.ContinuousBudgetError):
       fe.reference(tmp_path, check_budget=saved.check_budget)
-  assert opened == ([True] if stamp == 99 else [])
+  stages = ['contract', 'digest', 'spec', 'trim', 'session']
+  assert events == (stages if stamp == 99 else stages[:stages.index(stage) + 1])
+
+
+def test_short_reference_reuses_only_private_scratch(tmp_path, monkeypatch, small_spec):  # noqa: F811
+  from jetlink import spec
+  from openpilot.tools.jetson import model_accuracy, onnx_contract
+
+  contract = dict(nbytes=small_spec.nbytes, inputs=[], outputs=[], metadata={})
+  monkeypatch.setattr(onnx_contract, 'inspect_model', lambda *_: contract)
+  monkeypatch.setattr(spec, 'sha256_file', lambda _: (small_spec.sha256, small_spec.nbytes))
+  monkeypatch.setattr(spec, 'spec_from_meta', lambda *a, **kw: small_spec)
+  monkeypatch.setattr(fe, 'require_reserve', lambda: None)
+  monkeypatch.setattr(fe, '_cpu_trim', lambda *_: None)
+  monkeypatch.setattr(model_accuracy, 'CPUReference', lambda *a, **kw: SimpleNamespace(close=lambda: None, evidence={}))
+  output = {'outputs': np.zeros((1, 2576), np.float16)}
+  monkeypatch.setattr(fe, 'checked_cpu_runner', lambda *a, **kw: lambda _: output)
+  buffers = []
+  allocate = fe._reference_workspace
+
+  def workspace():
+    space = allocate()
+    buffers.append(space[2])
+    return space
+
+  def sequence(contract, spec, step, *, original):
+    assert original
+    for i in range(8 + fe.FRAMES):
+      step('static' if i < 8 else 'recurrent', {'img': np.full(6145, i, np.uint8)})
+      buffers[-1].fill(65535)
+
+  monkeypatch.setattr(fe, '_reference_workspace', workspace)
+  monkeypatch.setattr(fe, '_sequence', sequence)
+  expected = [fe._input_hash({'img': np.full(6145, i, np.float16)}) for i in range(8 + fe.FRAMES)]
+  for _ in range(2):
+    assert fe.reference(tmp_path)[2]['frame_hashes'] == expected
+  assert len(buffers) == 2 and not np.shares_memory(*buffers)
 
 
 @pytest.mark.parametrize('writing', [True, False])

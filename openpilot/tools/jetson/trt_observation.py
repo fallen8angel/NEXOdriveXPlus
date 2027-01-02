@@ -76,7 +76,14 @@ def _reserve_release(cleanup, errors, release, *, fe_ranges=None, fe_stream=Fals
     nonlocal value
     if value is not None:
       raise RuntimeError('CUDA resource already acquired')
-    value = allocate(*args)
+    try:
+      value = allocate(*args)
+    except (MemoryError, KeyboardInterrupt, SystemExit) as error:
+      # The native allocation may have completed before Jetlink returned
+      # its handle. Only roll back known resources and flag the FE load.
+      if value is None and (fe_stream or fe_ranges is not None):
+        errors.append(f'FE CUDA allocation unconfirmed: {type(error).__name__}')
+      raise
     if fe_graph and not _valid_cuda_handle(value):
       value = None
       raise _InvalidGraph('Invalid FE CUDA graph executable')

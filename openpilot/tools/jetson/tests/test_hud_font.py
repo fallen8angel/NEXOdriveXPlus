@@ -933,6 +933,58 @@ def test_native_bitmap_scratch_only_for_synchronous_upload(monkeypatch, borrow, 
   assert released == [123]
 
 
+@pytest.mark.parametrize('native', [False, True])
+def test_bitmap_drops_decoded_metrics_before_rectangle_allocation(monkeypatch, native):
+  from weakref import ref
+  from zlib import decompress, decompressobj
+  rl = _bitmap_raylib()
+  ffi, lib = rl.ffi, rl.rl
+  points = _bitmap_points(ffi)
+  font = ffi.new('Font *')
+  font.glyphCount = len(points)
+  tracked = []
+  empty = np.empty
+
+  def allocate(size, dtype):
+    out = empty(size, dtype)
+    tracked.append(ref(out))
+    return out
+
+  def inflate(ctx, src, size, dest, n, consumed, actual):
+    raw = decompress(ct.string_at(src, size))
+    assert len(raw) == n
+    ct.memmove(dest, raw, n)
+    consumed._obj.value = size
+    return 0
+
+  class Decoder:
+    def decompress(self, data, limit):
+      decoder = decompressobj()
+      out = np.frombuffer(decoder.decompress(data, limit), np.uint8)
+      self.eof, self.unused_data = decoder.eof, decoder.unused_data
+      tracked.append(ref(out))
+      return out
+
+  def reserve(size):
+    if size == len(points)*ffi.sizeof('Rectangle'):
+      assert len(tracked) == 1 and tracked[0]() is None
+    return lib.MemAlloc(size)
+
+  monkeypatch.setattr(atlas, '_bitmap_decoder', lambda: (lambda: 1, lambda _: None, inflate) if native else None)
+  monkeypatch.setattr(atlas.zlib, 'decompressobj', Decoder)
+  monkeypatch.setattr(np, 'empty', allocate)
+  bitmap = atlas._bitmap_source(ffi, borrow_strips=True)
+  proxy = NS(ffi=ffi, rl=NS(MemAlloc=reserve, MemFree=lib.MemFree))
+  try:
+    ends = atlas._restore_metrics(font, proxy, points, bitmap)
+    assert ends[-1] == len(points)
+    assert next(bitmap).size == 4*atlas.WIDTH
+  finally:
+    bitmap.close()
+    lib.MemFree(font.recs)
+    lib.MemFree(font.glyphs)
+
+
 def test_decoder_releases_discarded_strip_before_allocating_next(monkeypatch):
   from weakref import ref
   original = np.empty

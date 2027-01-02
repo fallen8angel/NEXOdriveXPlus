@@ -7408,6 +7408,12 @@ def bulk_io(ids, secret, opener=bulk_endpoints):
           transfer.stage = roundtrip.stage = stage
           return deadline
 
+        def stamp(previous, until):
+          # A later read can hide a reversed clock during the image digest.
+          now = time.perf_counter_ns()
+          require(previous <= now < until, 'Bulk deadline exceeded')
+          return now
+
         def transfer(seq, packet, until, after_write=None):
           nonlocal deadline
           entered = time.perf_counter_ns()
@@ -7420,22 +7426,22 @@ def bulk_io(ids, secret, opener=bulk_endpoints):
           if hasattr(stream, 'frame_until'):
             stream.frame_until = until
           usb_send(stream, secret, Msg.INFER_REQ, seq, packet, timeout=bulk_remaining(until))
-          written = time.perf_counter_ns()
+          written = ready = stamp(entered, until)
           transfer.write_parts = (stream.auth_ns, stream.writev_ns) if hasattr(stream, 'auth_ns') else None
           read_cpu = time.thread_time_ns()
           read_queue = home_runqueue_ns(fd) if fd is not None else None
-          transfer.after_write_ns = 0
           if after_write is not None:
             transfer.stage = roundtrip.stage = 'image_digest'
             require(not stop.is_set(), 'Abandoned bulk session')
-            bulk_remaining(until)
+            digesting = stamp(written, until)
             after_write()
-            transfer.after_write_ns = time.perf_counter_ns()-written
+            ready = stamp(digesting, until)
+          transfer.after_write_ns = ready-written
           require(not stop.is_set(), 'Abandoned bulk session')
-          timeout = bulk_remaining(until)
+          reading = stamp(ready, until)
           transfer.stage = roundtrip.stage = 'read'
-          reply = usb_receive(stream, secret, Msg.INFER_RESP, seq, 5164, timeout=timeout)
-          received = time.perf_counter_ns()
+          reply = usb_receive(stream, secret, Msg.INFER_RESP, seq, 5164, timeout=(until-reading)*1e-9)
+          received = stamp(reading, until)
           finish_cpu = time.thread_time_ns()
           finish_queue = home_runqueue_ns(fd) if fd is not None else None
           bulk_remaining(until)
