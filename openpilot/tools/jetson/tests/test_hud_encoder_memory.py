@@ -1283,3 +1283,93 @@ def test_warning_priming_rechecks_replaced_files_before_tile_decode(monkeypatch,
     f.seek(0)
     f.write(bytes([bit]))
   assert encoder._warning_archive(font) is None
+
+
+@pytest.mark.parametrize('case', ['warning_first', 'glyphs_first', 'replace', 'overwrite', 'corrupt'])
+def test_panel_bitmap_shares_only_one_opening_font_check(monkeypatch, tmp_path, case):
+  import shutil
+  import sys
+  import threading
+  from pathlib import Path
+  from openpilot.tools.jetson import hud_font
+
+  if sys.byteorder != 'little':
+    pytest.skip('FE tile cache is for little-endian hosts only')
+  font = tmp_path / 'font'
+  shutil.copyfile(encoder._WARNING_FONT, font)
+  monkeypatch.setattr(encoder, '_WARNING_FONT', font)
+  monkeypatch.setattr(encoder, '_compact_warnings', True)
+  monkeypatch.setenv('NEXO_PANEL_OWNER', '1')
+  monkeypatch.delenv('NEXO_FE_HUD_RENDERER_TRIAL', raising=False)
+  monkeypatch.setattr(encoder.os, 'access', lambda *_: True)
+  monkeypatch.setattr(encoder, '_binary_id', lambda path, real=encoder._binary_id: (1,) if isinstance(path, str) else real(path))
+
+  # Stop before allocating the GL font. Exercise both real file checks.
+  class Verified(Exception):
+    pass
+
+  def stop(*args):
+    raise Verified
+
+  lib = SimpleNamespace(GetFontDefault=lambda: SimpleNamespace(texture=SimpleNamespace(id=5)))
+  rl = SimpleNamespace(ffi=object(), rl=lib)
+  mask = SimpleNamespace(_fe_masks=rl)
+  renderer = SimpleNamespace(_font_candidates=lambda: [font], _create_stroked_text_texture=mask, _world_label_texture=mask)
+  monkeypatch.setitem(sys.modules, 'raylib', SimpleNamespace(rl=lib, __version__='5.5.0.4'))
+  monkeypatch.setattr(hud_font, '_desktop_gl', lambda: SimpleNamespace(glGetIntegerv=None, glGetError=lambda: 0))
+  monkeypatch.setattr(hud_font, '_integer', lambda *_: 0)
+  monkeypatch.setattr(hud_font, '_bitmap_source', lambda _: iter(()))
+  monkeypatch.setattr(hud_font, '_atlas_points', stop)
+  done, proceed = threading.Event(), threading.Event()
+  reads, warnings = [], []
+
+  def opened(path, *args, real=Path.open, **kwargs):
+    if path == font and args == ('rb',):
+      reads.append(threading.current_thread().name)
+    return real(path, *args, **kwargs)
+
+  def check(path, real=encoder._warning_archive):
+    if case == 'glyphs_first' and not proceed.wait(10):
+      return
+    warnings.append(real(path) is not None)
+    done.set()
+
+  def damage(path):
+    with path.open('r+b') as stream:
+      bit = stream.read(1)[0] ^ 1
+      stream.seek(0)
+      stream.write(bytes([bit]))
+
+  base = SimpleNamespace(_available_ffmpeg_muxers=lambda *_: {'avi'})
+  monkeypatch.setitem(sys.modules, 'cluster_h264_pipeline', SimpleNamespace(H264UsbPipeline=base))
+  monkeypatch.setattr(Path, 'open', opened)
+  monkeypatch.setattr(encoder, '_warning_archive', check)
+  if case == 'corrupt':
+    damage(font)
+  with encoder.prepare_muxer(dict(native_panel_heap=True)):
+    try:
+      if case != 'glyphs_first':
+        assert done.wait(10)
+      if case == 'replace':
+        new = tmp_path / 'new'
+        shutil.copyfile(encoder._WARNING_FILE, new)
+        with new.open('ab') as stream:
+          stream.truncate(font.stat().st_size)
+        new.replace(font)
+      if case == 'overwrite':
+        damage(font)
+      if case in ('replace', 'overwrite', 'corrupt'):
+        assert hud_font.direct(renderer, rl, 32) is None
+      else:
+        with pytest.raises(Verified):
+          hud_font.direct(renderer, rl, 32)
+    finally:
+      proceed.set()
+  assert warnings == [case != 'corrupt']
+  if case.endswith('_first'):
+    assert len(reads) == 1
+    with pytest.raises(Verified):
+      hud_font.direct(renderer, rl, 32)
+    assert len(reads) == 2  # An independent open must recheck the same file.
+  elif case != 'corrupt':
+    assert len(reads) == 2

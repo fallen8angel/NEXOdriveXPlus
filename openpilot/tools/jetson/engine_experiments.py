@@ -679,11 +679,11 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         # original ONNX need a read buffer, even after CUDA teardown.
         # Revalidate the same private plan across each file read.
         check_trial_room(replay_done=replay_done)
-        _reserve_fe_load(DIGEST_BLOCK_BYTES, samples)
+        _reserve_fe_load(DIGEST_BLOCK_BYTES, samples, trial=row)
         check_saved_plan()
         check_trial_room(replay_done=replay_done)
         value = digest(path)
-        _reserve_fe_load(0, samples)
+        _reserve_fe_load(0, samples, trial=row)
         check_saved_plan()
         check_trial_room(replay_done=replay_done)
         return value
@@ -862,7 +862,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       if trial['name'] == fe_gelu.TRIAL:
         image = name in ('img', 'big_img')
         images_ready = 'big_img' in feeds and 'img' in feeds
-        _reserve_fe_load(pending + (0 if images_ready else FP16_IMAGE_SCRATCH_BYTES))
+        _reserve_fe_load(pending + (0 if images_ready else FP16_IMAGE_SCRATCH_BYTES), trial=row)
         check_trial_room()
         # A float64 zero temporary for features_buffer otherwise remains
         # live through the second image draw. Preserve positive FP16 zeros.
@@ -1116,7 +1116,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
           if type(remaining) is not int or not 2 << 30 <= remaining <= 16 << 30:
             raise MemoryError('FE cleanup 2 GiB reserve lost or unknown')
           check_trial_room(replay_done=True)
-          _reserve_fe_load(BuildSummary.READ_BYTES)
+          _reserve_fe_load(BuildSummary.READ_BYTES, trial=row)
           check_trial_room(replay_done=True)
           detail = summary.verified(diagnostic)
           if detail is not None:

@@ -672,3 +672,34 @@ def test_reserve_probe_cannot_consume_next_history_row(tmp_path, monkeypatch, sm
       count = frames
     assert saved.stream.tell() == count * history._ROW_BYTES
     assert generated == (count if writing else 0)
+
+
+@pytest.mark.parametrize('fault', ['late', 'reverse', 'last_ns'])
+@pytest.mark.parametrize('index', [0, 30, 31, 32, 148, 149])
+def test_preflight_history_read_deadline(tmp_path, small_spec, monkeypatch, index, fault):  # noqa: F811
+  # A slow pread must not be hidden by the next row or by a subsequent
+  # memory probe. Do not publish any row hashes after an aborted scan.
+  now, frames, reads = 10, 150, []
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  monkeypatch.setattr(fe, 'require_reserve', lambda: None)
+  with closing(history.ContinuousHistory(tmp_path, fe.PACED_FRAMES * fe.PERIOD_NS + 100)) as saved:
+    row = bytes(history._ROW_BYTES)
+    saved.stream.write(row * frames)
+    rows = history._FileRows(saved)
+    original = rows._read
+
+    def read(i, count):
+      nonlocal now
+      result = original(i, count)
+      reads.append(i)
+      now = dict(late=100, reverse=9, last_ns=99)[fault] if i == index else 99 if i > index else 10
+      return result
+
+    monkeypatch.setattr(rows, '_read', read)
+    if fault == 'last_ns':
+      assert history._binding(small_spec, frames, rows) == history._binding(small_spec, frames, (row,) * frames)
+      assert len(rows.checks) == 32 * frames
+    else:
+      with pytest.raises(fe.ContinuousBudgetError):
+        history._binding(small_spec, frames, rows)
+      assert rows.checks == b'' and reads == list(range(index + 1))

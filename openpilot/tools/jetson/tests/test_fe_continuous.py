@@ -2744,7 +2744,7 @@ def test_independent_prepare_boundary(tmp_path, small_spec, monkeypatch, stage, 
   monkeypatch.setattr(engine_experiments, 'time', SimpleNamespace(monotonic_ns=lambda: now))
   with (tmp_path/'rows').open('w+b') as stream:
     stream.writelines(saved.rows)
-    rows = bench._FileRows(SimpleNamespace(stream=stream, check_room=lambda: None))
+    rows = bench._FileRows(SimpleNamespace(stream=stream, check_room=lambda: None, check_budget=lambda: None))
     ref = saved._replace(rows=rows)
     r = bench.paced_continuous(small_spec, ref, run, plan_sha256='e'*64, deadline_ns=960 * 10**9, sleep=wait)
   for key, cost in [('history_read', 17), ('stimulus_hash', 31)]:

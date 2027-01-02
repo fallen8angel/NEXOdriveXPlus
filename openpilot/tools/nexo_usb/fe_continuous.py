@@ -107,8 +107,12 @@ class _FileRows:
       if index % 32 == 0:
         self.history.check_room()
       row = self._read(index, frames)
+      # The file and its digests must still leave room for all 9,001 slots.
+      # Do not read another row after a slow read or checksum.
+      self.history.check_budget()
       digest.update(row)
       checks.write(hashlib.sha256(row).digest())
+      self.history.check_budget()
     # Publish only after all rows (including the final EOF check) have been checked.
     data = checks.getvalue()
     self.history.check_room()

@@ -99,23 +99,32 @@ def _verified_warning_archive(font_path, font_id, archive_id):
     data = stream.read(65537)
   if hashlib.sha256(data).hexdigest() != _WARNING_SHA:
     return None
+  if not verified_panel_font(font_path) or font_id != _binary_id(font_path) or archive_id != _binary_id(_WARNING_FILE):
+    return None
+  return data
+
+
+def verified_panel_font(font_path):
+  identity = _binary_id(font_path)
+  check = getattr(_opening, 'font_check', _check_panel_font)
+  return identity[2] == 11409572 and check(font_path, identity) and identity == _binary_id(font_path)
+
+
+def _check_panel_font(font_path, identity):
+  import hashlib
   digest = hashlib.sha256()
   with font_path.open('rb', buffering=0) as stream:
     block = memoryview(bytearray(65536))
-    remaining = 11409572
+    remaining = identity[2]
     while remaining:
       size = stream.readinto(block[:remaining])
       if not size:
-        return None
+        return False
       digest.update(block[:size])
       remaining -= size
     if stream.read(1):
-      return None
-  if digest.hexdigest() != 'e1656b065f0249609b86139a30abba71f0a37edb2f0b325f6f7e9f5d35979de1':
-    return None
-  if font_id != _binary_id(font_path) or archive_id != _binary_id(_WARNING_FILE):
-    return None
-  return data
+      return False
+  return digest.hexdigest() == 'e1656b065f0249609b86139a30abba71f0a37edb2f0b325f6f7e9f5d35979de1'
 
 
 class _WarningTiles:
@@ -444,8 +453,12 @@ def prepare_muxer(timing):
     yield
     return
   result = []
+  # The two pinned archives use the same 11 MiB font. Share only this
+  # opening's completed hash result, never the bytes or any GL state.
+  font_check = lru_cache(maxsize=1)(_check_panel_font)
 
   def read():
+    _opening.font_check = font_check
     try:
       before = _binary_id(path)
       # This upstream method uses only its path argument and a five-second
@@ -467,9 +480,12 @@ def prepare_muxer(timing):
   except (RuntimeError, MemoryError):
     yield
     return
+  previous = getattr(_opening, 'font_check', _check_panel_font)
+  _opening.font_check = font_check
   try:
     yield
   finally:
+    _opening.font_check = previous
     worker.join()
   if result:
     _opening.avi = timing, *result[0]

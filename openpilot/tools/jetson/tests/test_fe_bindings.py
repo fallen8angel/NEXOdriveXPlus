@@ -53,13 +53,14 @@ def fe_engine():
   'partial_free', 'partial_host_free', 'partial_stream_destroy', 'partial_clean',
   'low_before', 'low_during', 'low_after', 'missed_read', 'missing_after', 'exit_dip', 'exit_lost', 'export_dtype', 'binding_dtype', 'second_image_oom',
   'digest_skipped', 'finish_skipped', 'finish_repeated',
-  *(f'source_{edge}_{issue}' for edge in ('before', 'after') for issue in ('low', 'missing', 'replaced')),
+  *(f'source_{edge}_{issue}' for edge in ('before', 'after') for issue in ('low', 'missing', 'replaced', 'drift')),
   'timeout_source_before', 'timeout_source_after',
   *(f'hash_{stage}_{edge}_{fault}' for stage in ('build', 'postload') for edge in ('before', 'after') for fault in ('low', 'missing')),
   *(f'plan_{stage}_{op}' for stage in ('saved', 'map', 'loaded', 'final') for op in ('linked', 'replaced')),
   *(f'{mode}_plan_{issue}' for mode in ('repeat', 'continuous')
     for issue in ('unchanged', 'budget_low', 'budget_missing', 'short_buffer', 'close_buffer', 'close_in_time', 'close_deadline',
                   'short_retained', 'paced_retained', 'paced_cancel_retained',
+                  'close_summary_drift', *(f'{stage}_drift_{edge}' for stage in ('short', 'close') for edge in ('before', 'after')),
                   *(f'close_summary_{op}' for op in ('total', 'dirty', 'deadline', 'low', 'missing', 'exact', 'after', 'lost_proof', 'snapshot', 'unknown')),
                   *(f'{stage}_{op}' for stage in ('short', 'paced', 'close') for op in ('linked', 'replaced', 'lost', 'truncated', 'dirty')))),
   'repeat_warmup', 'repeat_sample', 'repeat_final', 'repeat_signed_zero', 'repeat_detached', 'repeat_mode',
@@ -84,7 +85,7 @@ def fe_engine():
     for step in ('raw', 'graph', 'first', 'sample', 'final', 'replay', 'control', 'repeat')),
   *(f'{kind}_partial{sent}_reset_{step}' for kind in ('transient', 'timeout') for sent in (1, 6)
     for step in ('raw', 'graph', 'first', 'sample', 'final', 'replay', 'control', 'repeat')),
-  'feed_entry', 'feed_second', 'feed_unknown', 'feed_precision', 'feed_partial_model',
+  'feed_entry', 'feed_second', 'feed_unknown', 'feed_drift', 'feed_precision', 'feed_partial_model',
   'postload_changed', 'drift_after_build', 'drift_warm_entry', 'drift_benchmark',
   'preload_low', 'preload_low_after', 'postload_low', 'postload_units', 'postload_duplicate', 'dip_warm_entry', 'dip_warm', 'dip_benchmark',
   'load_start', 'load_plan', 'load_deserialized', 'load_context', 'load_dip', 'load_lost', 'load_skipped', 'load_reordered', 'load_total',
@@ -424,12 +425,23 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, r
       hash_probes.append(stage)
       needed = (floor >> 10) + (128 if edge == 'before' else 0)
       label = f'source_{edge}' if stage == 'source' else f'hash_{stage}_{edge}'
+      if fault == f'{label}_drift':
+        sample = sample.replace('8388608', '7340032')
       if fault == f'{label}_missing':
         return ''
       return sample.replace('2097152', str(needed - int(fault == f'{label}_low')))
     if calls[-1:] == ['accepted'] and fault.startswith('plan_budget_'):
       return '' if fault.endswith('missing') else sample.replace('2097152', '2097151')
     if late_plan and calls[-1:] in (['accepted'], ['close']):
+      # First read is either the paced entry or the cleanup summary.
+      # The next two bracket the plan digest. Change only one sample.
+      stage = 'short' if calls[-1] == 'accepted' else 'close'
+      if '_drift' in fault:
+        index = hash_probes.count(stage)
+        hash_probes.append(stage)
+        labels = (f'plan_{stage}_summary_drift', f'plan_{stage}_drift_before', f'plan_{stage}_drift_after')
+        if fault == labels[index]:
+          sample = sample.replace('8388608', '7340032')
       if calls[-1] == 'close' and fault.startswith('plan_close_summary_'):
         if not summary_reads and fault.endswith(('_low', '_missing', '_exact')):
           # The final build summary reader needs 64 KiB. Releasing its
@@ -440,10 +452,11 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, r
         if summary_reads and fault.endswith('_after'):
           return sample.replace('2097152', '2097151')
       # Reserve the 128 KiB hash buffer on top of the runtime floor.
-      step = 'short' if calls[-1] == 'accepted' else 'close'
-      return sample.replace('2097152', str((floor >> 10) + 128 - int(fault == f'plan_{step}_buffer')))
+      return sample.replace('2097152', str((floor >> 10) + 128 - int(fault == f'plan_{stage}_buffer')))
     if phase[-1] == 'postload' and not calls and not items['img'].host.any():
       # Before the first upload. The output staging buffers already exist.
+      if fault == 'feed_drift':
+        sample = sample.replace('8388608', '7340032')
       if fault == 'feed_unknown':
         return sample.removesuffix('kB') + 'bytes'
       # Include the int64 draw block and FP16 lookup table. The first
@@ -706,7 +719,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, r
       return
     assert row['vehicle_approved'] is False and row['production_cache_published'] is False
     if fault.startswith('plan_close_summary_'):
-      assert len(summary_reads) == int(not fault.endswith(('_low', '_missing', '_snapshot', '_unknown', '_total')))
+      assert len(summary_reads) == int(not fault.endswith(('_low', '_missing', '_snapshot', '_unknown', '_total', '_drift')))
     if fault in ('plan_unchanged', 'plan_close_in_time', 'plan_close_summary_exact'):
       assert row['state'] == 'fe_replay_passed' and output is not None and 'paced' in calls
     else:
@@ -717,8 +730,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, r
         assert 'MemoryError' in row['error'] and row['inference_checkpoints']['paced'] == expected
       elif fault.endswith('_retained'):
         assert 'preserve FE diagnostic' in row['error']
-      elif fault.endswith('_buffer'):
-        key = 'cleanup_error' if fault == 'plan_close_buffer' else 'error'
+      elif '_drift' in fault or fault.endswith('_buffer'):
+        key = 'cleanup_error' if fault.startswith('plan_close_') else 'error'
         assert '2 GiB reserve' in row[key]
       elif fault in ('plan_close_deadline', 'plan_close_summary_deadline'):
         assert 'watchdog expired' in row['cleanup_error']
@@ -769,7 +782,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, r
   elif fault == 'feed_partial_model':
     assert row['failed_phase'] == 'building' and 'incompatible memory profile' in row['error']
     assert not calls and not images
-  elif fault in ('feed_entry', 'feed_second', 'feed_unknown'):
+  elif fault in ('feed_entry', 'feed_second', 'feed_unknown', 'feed_drift'):
     assert row['fe_bindings_verified'] is True
     assert len(images) == int(fault == 'feed_second') and calls == ['close']
     assert 'MemoryError' in row['error'] and '2 GiB' in row['error']

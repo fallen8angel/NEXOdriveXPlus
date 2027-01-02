@@ -986,16 +986,12 @@ def direct(renderer, rl, size):
   ttf = None
   if bitmap is None:
     ttf = candidate.read_bytes()
-    digest = hashlib.sha256(ttf)
+    if hashlib.sha256(ttf).hexdigest() != 'e1656b065f0249609b86139a30abba71f0a37edb2f0b325f6f7e9f5d35979de1':
+      return None
   else:
-    digest = hashlib.sha256()
-    with candidate.open('rb') as stream:
-      for _ in range(11409572//65536 + 1):
-        digest.update(stream.read(65536))
-      if stream.read(1):
-        return None
-  if digest.hexdigest() != 'e1656b065f0249609b86139a30abba71f0a37edb2f0b325f6f7e9f5d35979de1':
-    return None
+    from openpilot.tools.jetson.hud_encoder import verified_panel_font
+    if not verified_panel_font(candidate):
+      return None
   codes = _atlas_points(renderer, rl)
   points = ffi.new('int[]', codes) if isinstance(codes, (tuple, list)) else ffi.from_buffer('int[]', codes)
   del codes

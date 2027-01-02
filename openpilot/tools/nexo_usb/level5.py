@@ -3823,24 +3823,35 @@ class PairedUSB:
     require(self.next_rx == [seq, seq], 'Incomplete paired replay')
     return self._read_lane(self.links[0], secret, kind, seq, maximum, deadline, cap=None)
 
+  def _idle_lanes(self):
+    # A reserve winner owes both ordinary copies. Neither lane can
+    # block verification of the other or expose the next request.
+    return sorted((j for j in (0, 1) if self.next_rx[j] < self.next_frame), key=self.next_rx.__getitem__)
+
   def drain_idle(self, secret, kind, scheduled):
     # Verify delayed copies in the existing inter-frame slack. Never consume a new frame.
     from openpilot.tools.jetson.transport.base import LinkTimeout
     verified = 0
+    deferred = set()
     while self.pending:
+      self.idle_lane = None
       if scheduled-time.perf_counter_ns() <= 2_000_000:
         break
-      lane = self.next_rx.index(min(self.next_rx))
-      seq = self.next_rx[lane]
-      require(seq < self.next_frame and seq in self.pending, 'Invalid idle duplicate sequence')
-      link = self.links[lane]
+      lanes = self._idle_lanes()
+      require(lanes and all(self.next_rx[j] in self.pending for j in lanes), 'Invalid idle duplicate sequence')
+      sockets = [self.links[j].sock for j in lanes if j not in deferred]
       # Never wait for a redundant response. Leave the next wake-up to the normal frame clock.
-      if not select.select([link.sock], [], [], 0)[0] or scheduled-time.perf_counter_ns() <= 2_000_000:
+      ready = select.select(sockets, [], [], 0)[0] if sockets else []
+      if not ready or scheduled-time.perf_counter_ns() <= 2_000_000:
         break
+      lane = self.idle_lane = next(j for j in lanes if self.links[j].sock in ready)
+      seq = self.next_rx[lane]
+      link = self.links[lane]
       try:
         data = usb_receive(link, secret + b'pair' + bytes([lane]), kind, seq, 8192, timeout=.0008)
       except LinkTimeout:
-        break  # leave the buffered prefix for the normal receive path
+        deferred.add(lane)  # Keep its prefix. Never restart its allowance in this drain.
+        continue
       require(self.pending[seq] == hashlib.sha256(data).digest(), 'Conflicting paired copy')
       self.acknowledge(link)
       self.next_rx[lane] += 1
@@ -8306,7 +8317,7 @@ def home_idle(link, secret, kind, scheduled, previous_release, journal):
       link.fault_until_ns = previous_release+OUTAGE_MS*1_000_000-HOME_ABORT_RESERVE_NS
       lane = 2 if link.idle_stage == 'reserve' else None
       if link.idle_stage == 'primary':
-        lane = link.next_rx.index(min(link.next_rx))
+        lane = link.idle_lane
       journal['idle_receive'] = dict(reason=home_reference_error(exc), stage=link.idle_stage, lane=lane,
                                      pending=len(link.pending), next_rx=list(link.next_rx), last_intake=link.last_intake,
                                      buffered=[s.rx.available for s in lanes], **reserve_evidence(link, journal['last_frame']))
@@ -8330,7 +8341,7 @@ def panel_idle(link, secret, kind, scheduled):
     left = (drain_until if HOME_HUD and getattr(link, 'early_wake', False) else scheduled)-now
     sockets = [link.reserve.sock]
     if link.pending:
-      sockets.append(link.links[link.next_rx.index(min(link.next_rx))].sock)
+      sockets.extend(link.links[j].sock for j in link._idle_lanes())
     if HOME_HUD:
       link.idle_stage = 'select'
     ready = select.select(sockets, [], [], left*1e-9)[0]
@@ -8345,7 +8356,7 @@ def panel_idle(link, secret, kind, scheduled):
       except LinkTimeout:
         break  # Framing retains a partial message for the next normal receive.
       require(data is None and link.last_intake < seq and not link.reserve_done, 'Unsolicited idle response')
-    if len(sockets) == 2 and sockets[1] in ready:
+    if any(sock in ready for sock in sockets[1:]):
       if HOME_HUD:
         link.idle_stage = 'primary'
       drained = link.drain_idle(secret, kind, drain_until)

@@ -958,3 +958,21 @@ def test_frozen_reference_compares_exact_logical_words(monkeypatch, fault):
   assert row['elements'] == 2576 and row['different_values'] == int(fault != 'none')
   assert row.get('first_index') == {'none': None, 'signed_zero': 1575}.get(fault, 2575)
   assert row.get('hidden_differences', 0) == row.get('signed_zeros', 0) == int(fault == 'signed_zero')
+
+
+@pytest.mark.parametrize('bit_generator,pending', [(np.random.PCG64, False), (np.random.PCG64, True), (np.random.Philox, False)])
+def test_static_camera_generation_preserves_draws(bit_generator, pending):
+  # Advancing by the right number of uint64 words is insufficient when a
+  # half-word is already pending or the generator has a separate word buffer.
+  for index in range(2, 8):
+    rng = np.random.Generator(bit_generator(20261118 + index))
+    oracle = np.random.Generator(bit_generator(20261118 + index))
+    if pending:
+      assert rng.integers(0, 256) == oracle.integers(0, 256)
+    for shape in ((1, 12, 128, 256), (65537,)):
+      expected = oracle.integers(0, 256, shape).astype(np.uint8)
+      actual = model_accuracy.random_image(rng, shape, np.uint8, candidate=True)
+      assert actual.shape == shape and actual.dtype == expected.dtype and actual.tobytes() == expected.tobytes()
+      if bit_generator is np.random.PCG64:
+        assert rng.bit_generator.state == oracle.bit_generator.state
+      assert rng.bytes(256) == oracle.bytes(256)

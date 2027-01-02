@@ -2800,6 +2800,49 @@ def test_tuned_idle_duplicate_never_waits_for_readiness(monkeypatch):
   assert polls == [([sock], 0)] and pair.next_rx == [2, 3] and 2 in pair.pending
 
 
+@pytest.mark.parametrize('panel', [False, True])
+@pytest.mark.parametrize('fragment', [False, True])
+@pytest.mark.parametrize('conflict', [False, True])
+def test_idle_checks_ready_secondary_after_reserve_reply(monkeypatch, panel, fragment, conflict):
+  import time
+  from socket import MSG_PEEK, socketpair
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+
+  monkeypatch.setattr(level5, 'HOME_HUD', panel)
+  transport = level5.bench_tcp if panel else Link
+  with ExitStack() as stack:
+    a, b, c, d, e, f = [transport(stack.enter_context(s)) for _ in range(3) for s in socketpair()]
+    rx = level5.PairedUSB((b, d), 2, eager=True, reserve=f, duplex=True)
+    key, kind = os.urandom(32), Msg.INFER_RESP
+    level5.usb_send(e, key+b'reserve', kind, 1, (2).to_bytes(4, 'little')+b'body')
+    assert level5.usb_receive(rx, key, kind, 2, 4) == b'body'
+    assert rx.next_rx == [2, 2] and 2 in rx.pending
+    if fragment:
+      a.sock.sendall(b'J')
+    level5.usb_send(c, key+b'pair\x01', kind, 2, b'diff' if conflict else b'body')
+    # Leave a future frame queued on the same lane. Idle must never consume it.
+    level5.usb_send(c, key+b'pair\x01', kind, 3, b'next')
+    deadline = time.perf_counter_ns() + 100_000_000
+    if panel:
+      journal = dict(last_frame=1)
+      def drain():
+        return level5.home_idle(rx, key, kind, deadline, deadline-50_000_000, journal)[0]
+    else:
+      def drain():
+        return rx.drain_idle(key, kind, deadline)
+    if conflict:
+      with pytest.raises(ValueError, match='Conflicting paired copy'):
+        drain()
+      if panel:
+        assert journal['idle_receive']['lane'] == 1
+      return
+    assert drain() == 1
+    assert rx.next_rx == [2, 3] and rx.next_frame == 3 and 2 in rx.pending
+    assert d.sock.recv(1, MSG_PEEK) == b'J'
+    assert b.rx.available == int(fragment)
+
+
 @pytest.mark.parametrize('fault', ['none', 'conflict', 'partial'])
 def test_tuned_idle_drain_preserves_deadline_and_checks_duplicate(fault):
   import time

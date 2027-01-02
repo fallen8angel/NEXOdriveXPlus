@@ -430,7 +430,7 @@ def _sequence(contract, spec, step, *, original, jetlink=False):
   import numpy as np
   from openpilot.tools.jetson import model_accuracy as accuracy
   for i in range(accuracy.CASES):
-    feeds = accuracy.feeds_for_case(contract, i, bounded_memory=True)
+    feeds = accuracy.feeds_for_case(contract, i, bounded_memory=True, candidate=not original)
     if not original:
       for name in ('img', 'big_img'):
         feeds[name] = _convert_image(feeds[name], np.empty(feeds[name].shape, np.float16))

@@ -66,11 +66,24 @@ class CPUReference:
     self.session = None
 
 
-def random_image(rng, shape, dtype):
+def random_image(rng, shape, dtype, *, candidate=False):
   """Preserve the original int64 draw sequence. Direct uint8 draws differ."""
   import numpy as np
   values = np.empty(shape, dtype)
   flat = values.reshape(-1)
+  # Only the fixed FE candidate uses this shortcut. Keep the independent
+  # CPU oracle on integers(0, 256) and check the candidate digest before use.
+  if (candidate and values.dtype == np.uint8 and values.shape == (1, 12, 128, 256) and np.little_endian
+      and type(rng) is np.random.Generator and type(rng.bit_generator) is np.random.PCG64
+      and not rng.bit_generator.state['has_uint32']):
+    # NumPy draws one uint32 per int64 in this range, selecting its high
+    # byte. Two draws share a PCG64 word. Let NumPy consume the final pair
+    # so the cached uint32 and subsequent draws also match the oracle.
+    for start in range(0, flat.size - 2, 65536):
+      part = flat[start:min(start + 65536, flat.size - 2)]
+      part[:] = rng.bit_generator.random_raw(part.size // 2).view(np.uint8)[3::4]
+    flat[-2:] = rng.integers(0, _IMAGE_LEVELS, 2)
+    return values
   # FE warmup uses the Jetlink queues.py lookup pattern. Keep the same
   # int64 draws, bounded to 128 KiB, and an independent table as in the
   # FE reference digest. The original UINT8 stimulus stays unchanged.
@@ -85,7 +98,7 @@ def random_image(rng, shape, dtype):
   return values
 
 
-def feeds_for_case(contract, index, *, bounded_memory=False):
+def feeds_for_case(contract, index, *, bounded_memory=False, candidate=False):
   """Diverse but synthetic frames/contexts; never described as recorded driving."""
   import numpy as np
   if type(index) is not int or not 0 <= index < CASES:
@@ -105,7 +118,8 @@ def feeds_for_case(contract, index, *, bounded_memory=False):
     else:
       dtype = onnx.helper.tensor_dtype_to_np_dtype(getattr(onnx.TensorProto, item['dtype']))
     if image and bounded_memory:
-      values = np.full(shape, 0 if index == 0 else 255, dtype=dtype) if index < 2 else random_image(rng, shape, dtype)
+      values = (np.full(shape, 0 if index == 0 else 255, dtype=dtype) if index < 2
+                else random_image(rng, shape, dtype, candidate=candidate))
     elif image:
       values = np.full(shape, 0 if index == 0 else 255) if index < 2 else rng.integers(0, 256, shape)
     elif name == 'features_buffer':
