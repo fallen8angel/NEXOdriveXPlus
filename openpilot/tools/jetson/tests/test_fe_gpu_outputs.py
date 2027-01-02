@@ -976,3 +976,30 @@ def test_static_camera_generation_preserves_draws(bit_generator, pending):
       if bit_generator is np.random.PCG64:
         assert rng.bit_generator.state == oracle.bit_generator.state
       assert rng.bytes(256) == oracle.bytes(256)
+
+
+@pytest.mark.parametrize('jetlink', [False, True])
+def test_static_candidate_reuses_only_jetlink_pair_table(monkeypatch, jetlink):
+  # The fixed controls have no live queue, but the Jetlink path already
+  # owns the paired conversion table used in the ensuing recurrent slots.
+  contract = {'inputs': [dict(name=k, shape=(1, 12, 128, 256), dtype='UINT8') for k in ('img', 'big_img')]}
+  paired, calls, seen = fe._paired_image_lut, [], []
+
+  def record():
+    calls.append(len(seen))
+    return paired()
+
+  def step(group, values):
+    assert group == 'static'
+    original = model_accuracy.feeds_for_case(contract, len(seen), bounded_memory=True)
+    for name in ('img', 'big_img'):
+      assert values[name].dtype == np.float16
+      assert values[name].tobytes() == original[name].astype(np.float16).tobytes()
+    seen.append(group)
+
+  monkeypatch.setattr(fe, '_paired_image_lut', record)
+  monkeypatch.setattr(fe, 'recurrent_buffers', lambda *a, **kw: (None, None))
+  monkeypatch.setattr(fe, 'recurrent_stimuli', lambda *a: ())
+  fe._sequence(contract, SimpleNamespace(packed_nelem=12), step, original=False, jetlink=jetlink)
+  assert len(seen) == 8
+  assert calls == ([i for i in range(8) for _ in range(2)] if jetlink else [])

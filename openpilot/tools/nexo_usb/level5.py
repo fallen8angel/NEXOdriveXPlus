@@ -3828,11 +3828,12 @@ class PairedUSB:
     # block verification of the other or expose the next request.
     return sorted((j for j in (0, 1) if self.next_rx[j] < self.next_frame), key=self.next_rx.__getitem__)
 
-  def drain_idle(self, secret, kind, scheduled):
+  def drain_idle(self, secret, kind, scheduled, *, deferred=None):
     # Verify delayed copies in the existing inter-frame slack. Never consume a new frame.
     from openpilot.tools.jetson.transport.base import LinkTimeout
     verified = 0
-    deferred = set()
+    if deferred is None:
+      deferred = set()
     while self.pending:
       self.idle_lane = None
       if scheduled-time.perf_counter_ns() <= 2_000_000:
@@ -8334,6 +8335,7 @@ def panel_idle(link, secret, kind, scheduled):
   drain_until = scheduled - (3_000_000 if HOME_HUD else 0)
   primary = 0
   replies, receipts = link.reply_count, link.receipts
+  deferred = set()
   for _ in range(4):
     now = time.perf_counter_ns()
     if drain_until-now <= 2_000_000:
@@ -8354,15 +8356,22 @@ def panel_idle(link, secret, kind, scheduled):
       try:
         data = link.read_reserve(secret, kind, seq)
       except LinkTimeout:
-        break  # Framing retains a partial message for the next normal receive.
-      require(data is None and link.last_intake < seq and not link.reserve_done, 'Unsolicited idle response')
+        # Nonblocking home probes retain a partial reserve prefix. Check
+        # already readable primary duplicates before leaving this slot.
+        if not (HOME_HUD and getattr(link.reserve, 'idle_probe', False)):
+          break
+        deferred.add(2)
+      else:
+        require(data is None and link.last_intake < seq and not link.reserve_done, 'Unsolicited idle response')
     if any(sock in ready for sock in sockets[1:]):
       if HOME_HUD:
         link.idle_stage = 'primary'
-      drained = link.drain_idle(secret, kind, drain_until)
+      drained = link.drain_idle(secret, kind, drain_until, deferred=deferred)
       primary += drained
       if not drained:
         break
+    if deferred:
+      break  # Do not renew a timed-out lane's allowance after its peer succeeded.
   return primary, link.reply_count-replies, link.receipts-receipts
 
 

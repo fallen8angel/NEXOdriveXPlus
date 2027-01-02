@@ -56,7 +56,7 @@ def test_wrong_gpu_stops_before_builder(monkeypatch, tmp_path, device, l4t, dip)
 
   monkeypatch.setattr(fe, 'isolated_comparison', fake_comparison)
   monkeypatch.setattr(experiments, 'run_trial', run)
-  monkeypatch.setattr(experiments, 'fe_host_memory', lambda: dict(MemAvailable_bytes=3 << 30))
+  monkeypatch.setattr(experiments, 'fe_host_memory', lambda: dict(MemAvailable_bytes=3 << 30, MemTotal_bytes=8 << 30))
   monkeypatch.setattr(trt_observation, 'engine_class', lambda *a, **kw: object)
   monkeypatch.setattr(os, 'getsid', lambda _: os.getpid())
   monkeypatch.setattr(sys, 'path', sys.path.copy())
@@ -88,24 +88,32 @@ RUNTIME_STEPS = ('trt', 'jetlink', 'device', 'model', 'trial')
 
 
 @pytest.mark.parametrize(('boundary', 'fault'), [(step, fault) for step in RUNTIME_STEPS for fault in ('low', 'missing', 'late')]
-                         + [('trial', 'exact'), ('device', 'expired'), ('model', 'short')])
+                         + [('trial', 'exact'), ('device', 'expired'), ('model', 'short'), ('trt', 'missing_total')]
+                         + [(step, 'changed_total') for step in (*RUNTIME_STEPS[1:], 'workspace', 'diagnostic', 'log')])
 def test_runtime_startup_stops_at_first_bad_boundary(monkeypatch, tmp_path, boundary, fault):
   import builtins
   events = []
-  steps = ['trt', 'jetlink', 'device', 'model', 'workspace', 'trial']
+  steps = ['trt', 'jetlink', 'device', 'model', 'workspace', 'trial', 'diagnostic', 'log']
   index = steps.index(boundary)
   floor, slots = 2 << 30, fe.PACED_FRAMES * fe.PERIOD_NS
   deadline = 960 * 10**9
 
   def read():
+    # A one-read change in total RAM can leave available RAM at the exact floor.
+    sample = dict(MemAvailable_bytes=floor, MemTotal_bytes=8 << 30)
     if len(events) == index:
       if fault == 'missing':
         return {}
       if fault == 'low':
-        return {'MemAvailable_bytes': floor - 1}
+        sample['MemAvailable_bytes'] -= 1
+        return sample
+      if fault == 'missing_total':
+        del sample['MemTotal_bytes']
+      if fault == 'changed_total':
+        sample['MemTotal_bytes'] = 7 << 30
     if len(events) == steps.index('model'):
-      return {'MemAvailable_bytes': floor + prepare_engine.DIGEST_BLOCK_BYTES - 1024 * (fault == 'short')}
-    return {'MemAvailable_bytes': floor}
+      sample['MemAvailable_bytes'] += prepare_engine.DIGEST_BLOCK_BYTES - 1024 * (fault == 'short')
+    return sample
 
   def compare(source, directory, result, **settings):
     sample = proof()
@@ -115,7 +123,9 @@ def test_runtime_startup_stops_at_first_bad_boundary(monkeypatch, tmp_path, boun
   def run(*a, **kw):
     events.append('trial')
     build.available_bytes()
+    events.append('diagnostic')
     build.available_bytes()
+    events.append('log')
     return {'state': 'fe_replay_passed'}, None
 
   def workspace():
@@ -162,6 +172,12 @@ def test_runtime_startup_stops_at_first_bad_boundary(monkeypatch, tmp_path, boun
     assert result['runtime_checkpoints'] == dict(dict.fromkeys(RUNTIME_STEPS, floor), model=floor+prepare_engine.DIGEST_BLOCK_BYTES)
   else:
     assert not result['trials'] and result['state'] == 'failed'
+    if fault.endswith('_total'):
+      assert result['error'].startswith('MemoryError:')
+      if boundary in RUNTIME_STEPS:
+        assert result['runtime_checkpoints'][boundary] is None
+      else:
+        assert result['builder_available_bytes'][-1] is None
     if fault == 'expired':
       assert result['error'].startswith('TimeoutError:')
       return
@@ -171,6 +187,23 @@ def test_runtime_startup_stops_at_first_bad_boundary(monkeypatch, tmp_path, boun
       assert report['paced_remaining_ns'] == slots - 1
     if fault == 'low':
       assert report['sampled_build_min_mib'] == 2047
+
+
+@pytest.mark.parametrize('before', [7, 9])
+def test_trial_handoff_total(monkeypatch, tmp_path, before):
+  from openpilot.tools.jetson import trt_diagnostics
+
+  calls = []
+  sample = dict(MemTotal_bytes=before << 30, MemAvailable_bytes=3 << 30)
+  monkeypatch.setattr(experiments, 'memory_snapshot', lambda: sample)
+  monkeypatch.setattr(experiments, 'build_memory', lambda *a, **kw: calls.append('build'))
+  monkeypatch.setattr(trt_diagnostics, 'instrument_builder', lambda *a, **kw: None)
+  trial = dict(name=fe.TRIAL, onnx='unused', sha256=fe.CANDIDATE, full_model=True, strict_fp32=True, fp16_flag=False,
+               runtime_total_bytes=8 << 30)
+  row, output = experiments.run_trial(trial, tmp_path/'stage', 1, builder=object(), engine_type=None, trt=None,
+                                      workspace=256 << 20, fe_reference=[object()])
+  assert not calls and output is None and row['state'] == 'failed'
+  assert row['failed_phase'] == 'building' and row['error'].startswith('MemoryError:')
 
 
 @pytest.mark.parametrize(('boundary', 'offset'), [

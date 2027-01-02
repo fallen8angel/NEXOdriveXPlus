@@ -2843,6 +2843,86 @@ def test_idle_checks_ready_secondary_after_reserve_reply(monkeypatch, panel, fra
     assert b.rx.available == int(fragment)
 
 
+@pytest.mark.parametrize('lane', [0, 1])
+@pytest.mark.parametrize('conflict', [False, True])
+def test_home_partial_reserve_keeps_ready_duplicate_check(monkeypatch, lane, conflict):
+  import time
+  from socket import socketpair
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  from openpilot.tools.jetson.transport import base
+
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  with ExitStack() as stack:
+    a, b, c, d, e, f = [level5.bench_tcp(stack.enter_context(sock)) for _ in range(3) for sock in socketpair()]
+    rx = level5.PairedUSB((b, d), 2, eager=True, reserve=f, duplex=True)
+    key, kind, body = os.urandom(32), Msg.INFER_RESP, b'first'
+    senders = (a, c)
+    level5.usb_send(senders[1-lane], key+b'pair'+bytes([1-lane]), kind, 2, body)
+    assert level5.usb_receive(rx, key, kind, 2, len(body)) == body
+    level5.usb_send(senders[lane], key+b'pair'+bytes([lane]), kind, 2, b'other' if conflict else body)
+    level5.usb_send(e, key+b'reserve', kind, 1, (2).to_bytes(4, 'little')+body)
+    packet = f.sock.recv(4096)
+    e.sock.sendall(packet[:1])
+    journal = dict(last_frame=1)
+    now = time.perf_counter_ns()
+    # Only the reserve prefix is incomplete. Do not depend on host scheduling.
+    monkeypatch.setattr(base, 'time', SimpleNamespace(monotonic=lambda: 0))
+    if conflict:
+      with pytest.raises(ValueError, match='Conflicting paired copy'):
+        level5.home_idle(rx, key, kind, now+50_000_000, now, journal)
+      assert journal['idle_receive']['lane'] == lane
+    else:
+      assert level5.home_idle(rx, key, kind, now+50_000_000, now, journal) == (1, 0, 0)
+      assert not rx.pending and rx.next_rx == [3, 3]
+    assert f.rx.available == 1 and not f.wait_reads and rx.next_frame == 3
+    e.sock.sendall(packet[1:])
+    assert rx.read_reserve(key, kind, 3) is None and rx.reply_count == 1
+
+
+@pytest.mark.parametrize('lane', [0, 1])
+@pytest.mark.parametrize('conflict', [False, True])
+def test_home_primary_timeout_not_renewed_after_other_copy(monkeypatch, lane, conflict):
+  import time
+  from socket import socketpair
+  from openpilot.selfdrive.modeld.jetlink.protocol import HEADER_SIZE, Msg
+  from openpilot.tools.jetson.transport import base
+
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  with ExitStack() as stack:
+    a, b, c, d, e, f = [level5.bench_tcp(stack.enter_context(sock)) for _ in range(3) for sock in socketpair()]
+    rx = level5.PairedUSB((b, d), 2, eager=True, reserve=f, duplex=True)
+    key, kind, body = os.urandom(32), Msg.INFER_RESP, b'first'
+    level5.usb_send(e, key+b'reserve', kind, 1, (2).to_bytes(4, 'little')+body)
+    assert level5.usb_receive(rx, key, kind, 2, len(body)) == body
+    for j, sender in enumerate((a, c)):
+      level5.usb_send(sender, key+b'pair'+bytes([j]), kind, 2, b'other' if conflict and j == lane else body)
+    # The first read uses up the entire per-lane allowance while another
+    # duplicate is ready. A new outer poll must not restart that clock.
+    receiver = rx.links[lane]
+    read = receiver._read_into
+    elapsed = 0.
+
+    def pause(dest, timeout):
+      nonlocal elapsed
+      size = read(dest, timeout)
+      elapsed = .0008
+      return size
+
+    now = time.perf_counter_ns()
+    monkeypatch.setattr(base, 'time', SimpleNamespace(monotonic=lambda: elapsed))
+    with monkeypatch.context() as patch:
+      patch.setattr(receiver, '_read_into', pause)
+      assert level5.home_idle(rx, key, kind, now+50_000_000, now, dict(last_frame=1)) == (1, 0, 0)
+    assert rx.next_rx[lane] == 2 and rx.next_rx[1-lane] == 3 and set(rx.pending) == {2}
+    assert receiver.rx.available == HEADER_SIZE+33 and not receiver.idle_probe
+    if conflict:
+      with pytest.raises(ValueError, match='Conflicting paired copy'):
+        rx.drain_idle(key, kind, time.perf_counter_ns()+50_000_000)
+    else:
+      assert rx.drain_idle(key, kind, time.perf_counter_ns()+50_000_000) == 1
+      assert not rx.pending and rx.next_rx == [3, 3]
+
+
 @pytest.mark.parametrize('fault', ['none', 'conflict', 'partial'])
 def test_tuned_idle_drain_preserves_deadline_and_checks_duplicate(fault):
   import time

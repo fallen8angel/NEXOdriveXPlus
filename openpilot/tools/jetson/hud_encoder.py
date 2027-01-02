@@ -158,13 +158,15 @@ class _WarningTiles:
     result.pixels = decoder.unused_data
     return result
 
-  def expand(self, width):
+  def _palette(self, width):
     import zlib
     if width != self.width:
       raise ValueError('Invalid FE warning width')
     raw = zlib.decompress(self.pixels)
-    tiles = [raw[i:i+width] for i in range(0, len(raw), width)]
-    return tuple(map(tiles.__getitem__, self.offsets))
+    return [raw[i:i+width] for i in range(0, len(raw), width)]
+
+  def expand(self, width):
+    return tuple(map(self._palette(width).__getitem__, self.offsets))
 
 
 def _neutral_rows(width, height, offline=False):
@@ -368,10 +370,17 @@ class _YuvInput:
     pixels = self.width * 1920
     # A private IDR primer never needs a contiguous 3.4 MiB RGBA image.
     # Ordinary read-only views still use the eight-row scratch below.
-    tiles = data.expand(self.width) if isinstance(data, _WarningTiles) else None
-    frame = memoryview(data).cast('B') if tiles is None else None
-    if tiles is not None and (len(tiles) != 4 * 1920 or any(len(tile) != self.width for tile in tiles)):
-      raise ValueError('Invalid FE primer tiles')
+    if isinstance(data, _WarningTiles):
+      # Snapshot the compact indices before the first swscale call, not
+      # 7,680 object references. Validate even the very last tile up front.
+      palette = data._palette(self.width)
+      offsets = data.offsets[:]
+      if len(offsets) != 4 * 1920 or max(offsets) >= len(palette) or any(len(tile) != self.width for tile in palette):
+        raise ValueError('Invalid FE primer tiles')
+      frame = None
+    else:
+      offsets = None
+      frame = memoryview(data).cast('B')
     if size != pixels * 4 or (frame is not None and frame.nbytes != size):
       raise ValueError('Invalid FE RGBA input length')
     # The renderer owns the buffer through the synchronous call. Keep the
@@ -401,19 +410,24 @@ class _YuvInput:
           raise RuntimeError('FFmpeg scaler failed')
       # The neutral primer is synchronous. Give swscale 64 rows per call
       # directly from the joined bytes. Keep the SIMD guard in the same
-      # allocation and never retain a pointer after the call.
-      block = 64 if tiles is not None else 8
+      # allocation and never retain a pointer beyond this frame.
+      block = 64 if offsets is not None else 8
+      previous = None
       for line in range(first_row, 1920, block):
-        if tiles is None:
+        if offsets is None:
           offset = line * self.width * 4
           rows[:] = frame[offset:offset + len(rows)]
           src = self._src
         else:
-          pixels_rgba = b''.join(tiles[line * 4:(line + block) * 4] + (b'\0' * 128,))
-          src = (c.c_void_p * 4)(c.cast(pixels_rgba, c.c_void_p))
+          # The neutral primer has long runs of identical background.
+          # Keep one padded source alive for those synchronous calls.
+          batch = offsets[line * 4:(line + block) * 4]
+          if batch != previous:
+            src = pixels_rgba = None  # Release the old block before the next join.
+            pixels_rgba = b''.join(tuple(map(palette.__getitem__, batch)) + (b'\0' * 128,))
+            src = (c.c_void_p * 4)(c.cast(pixels_rgba, c.c_void_p))
+            previous = batch
         count = self._lib.sws_scale(self._context, src, self._src_stride, line, block, dst, self._dst_stride)
-        if tiles is not None:
-          del src, pixels_rgba
         if count < 0 or written + count > 1920:
           raise RuntimeError('FFmpeg scaler failed')
         written += count

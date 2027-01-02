@@ -24,7 +24,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
 # The detached archive loads the continuous driver under the same pinned package as fe_study.
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink',
          *('nexo_usb/fe_continuous.py' if name == 'fe_continuous' else f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'c37774f46ba1818f519cd0c8f05554de10abafca47ddbc133085eca8615c7a94'
+PAYLOAD_SHA = '19ac3eb253e51b562f00f36227df2cc612504968aeee9eee8d8395be8548951a'
 
 
 class Stop(RuntimeError):

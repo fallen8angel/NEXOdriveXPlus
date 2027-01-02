@@ -392,7 +392,7 @@ def _convert_image(value, dest, *, camera=None, checkpoint=None):
     raise ValueError('Unexpected FE camera conversion table')
   src, bits = value.reshape(-1), dest.reshape(-1).view(np.uint16)
   table = _U8_TO_F16_BITS
-  # Only the live two-camera queue amortizes the extra 256 KiB. Never
+  # The Jetlink queue and its fixed inputs share the same 256 KiB. Never
   # reinterpret an unaligned input, an odd tail or a strided plane.
   if camera is not None and src.size % 2 == 0:
     indices, out = src.view(np.uint16), bits.view(np.uint32)
@@ -433,7 +433,7 @@ def _sequence(contract, spec, step, *, original, jetlink=False):
     feeds = accuracy.feeds_for_case(contract, i, bounded_memory=True, candidate=not original)
     if not original:
       for name in ('img', 'big_img'):
-        feeds[name] = _convert_image(feeds[name], np.empty(feeds[name].shape, np.float16))
+        feeds[name] = _convert_image(feeds[name], np.empty(feeds[name].shape, np.float16), camera=name if jetlink else None)
     step('static', feeds)
     del feeds
   if not jetlink:

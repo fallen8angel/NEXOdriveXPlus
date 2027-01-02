@@ -1160,6 +1160,54 @@ def test_neutral_tile_batches_are_bounded(width, bad):
   assert calls == [64] * 30
 
 
+@pytest.mark.parametrize('width', [462, 464])
+@pytest.mark.parametrize('changed', [None, 0, -1])
+def test_contiguous_primer_batches_reuse_only_identical_pixels(monkeypatch, width, changed):
+  import ctypes
+  import threading
+
+  joins = []
+  cast = ctypes.cast
+
+  def count(data, kind):
+    if isinstance(data, bytes):
+      joins.append(len(data))
+    return cast(data, kind)
+
+  calls = []
+  chunks = [bytes(width)] * (1920*4)
+  if changed is not None:
+    # A single changed byte at either edge of the middle block forces
+    # both it and the following (unchanged) run to be rebuilt.
+    start = 14*64*4
+    pixel = bytearray(width)
+    pixel[changed] = 1
+    chunks[start if changed == 0 else start + 64*4 - 1] = bytes(pixel)
+  source = encoder._WarningTiles(chunks)
+
+  def scale(ctx, data, stride, line, rows, dest, dest_stride):
+    assert line == sum(calls) and rows == 64
+    assert ctypes.string_at(data[0], width*4*rows+128) == b''.join(chunks[line*4:(line+rows)*4]) + bytes(128)
+    source.offsets[-1] = 65535  # The running converter must own a snapshot.
+    calls.append(rows)
+    return rows
+
+  scaler = object.__new__(encoder._YuvInput)
+  scaler.width = width
+  scaler._context = True
+  scaler._lock = threading.Lock()
+  scaler._src_stride = scaler._dst_stride = None
+  scaler._rgba = bytearray(width * 8 * 4 + 128)
+  scaler._lib = SimpleNamespace(sws_scale=scale)
+  monkeypatch.setattr(ctypes, 'cast', count)
+  assert len(scaler.convert(source, width * 4 * 1920)) == width * 1920 * 3 // 2
+  # The following frame must reject even a bad final index before sending row 0.
+  with pytest.raises(ValueError, match='primer tiles'):
+    scaler.convert(source, width * 4 * 1920)
+  assert calls == [64] * 30
+  assert joins == [width * 4 * 64 + 128] * (1 if changed is None else 3)
+
+
 def warning_fixture():
   """Regenerate hud_warnings.bin with the FE font, Pillow 13.0.0, little endian."""
   import struct

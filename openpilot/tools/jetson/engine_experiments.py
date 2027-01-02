@@ -653,6 +653,8 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
           or trial['fp16_flag'] or trial['sha256'] != fe_gelu.CANDIDATE or type(workspace) is not int or workspace < 256 << 20):
         raise ValueError('Missing FE reference or incompatible memory profile')
 
+      if 'runtime_total_bytes' in trial and trial['runtime_total_bytes'] != row['memory_before'].get('MemTotal_bytes'):
+        raise MemoryError('FE RAM total changed before build')
       if trial.get('paced') == 'continuous':
         row['paced_mode'] = 'continuous'
         if fe_history is None or fe_history.receipt is None or fe_history.deadline_ns != trial.get('fe_deadline_ns'):
@@ -1146,9 +1148,11 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
 
 
 @contextmanager
-def _fe_builder_reads(build, result):
+def _fe_builder_reads(build, result, *, read_host=None):
   """Guard the pinned workspace, diagnostic and Jetlink log reads in this isolated worker."""
   read = build.available_bytes
+  if read_host is None:
+    read_host = fe_host_memory
   samples = result['builder_available_bytes'] = []
 
   def checked():
@@ -1162,7 +1166,7 @@ def _fe_builder_reads(build, result):
     # Cross-check each against a fresh strict FE read before returning.
     # A later recovery cannot erase a low value from either observation.
     if value >= 2 << 30:
-      current = fe_host_memory().get('MemAvailable_bytes')
+      current = read_host().get('MemAvailable_bytes')
       if current is None:
         raise MemoryError('FE builder available RAM unknown')
       value = min(value, current)
@@ -1197,6 +1201,18 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
   store(report, result)
   history = None
   last_admission = 0
+  runtime_total = None
+
+  def runtime_memory():
+    # Use the same RAM total from the first pre-import sample through
+    # Jetlink's three builder reads and the subsequent build/load windows.
+    nonlocal runtime_total
+    sample = fe_host_memory()
+    total = sample.get('MemTotal_bytes')
+    if type(total) is not int or (runtime_total is not None and total != runtime_total):
+      return {}
+    runtime_total = total
+    return sample
 
   def guard_runtime(step):
     # The builder's sampler starts after these imports and CUDA discovery.
@@ -1204,7 +1220,7 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
     nonlocal last_admission
     if selected_trial != fe_gelu.TRIAL:
       return
-    available = fe_host_memory().get('MemAvailable_bytes')
+    available = runtime_memory().get('MemAvailable_bytes')
     result.setdefault('runtime_checkpoints', {})[step] = available
     pending = DIGEST_BLOCK_BYTES if step == 'model' else 0
     if type(available) is not int or not (2 << 30) + pending <= available <= 16 << 30:
@@ -1260,7 +1276,7 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
     checked = engine_class(engine, checked_graph_release=selected_trial == fe_gelu.TRIAL,
                            fe_spec=fe_reference[1] if selected_trial == fe_gelu.TRIAL else None)
     baseline = None
-    with _fe_builder_reads(build, result) if selected_trial == fe_gelu.TRIAL else nullcontext():
+    with _fe_builder_reads(build, result, read_host=runtime_memory) if selected_trial == fe_gelu.TRIAL else nullcontext():
       workspace = build.workspace_bytes()  # Same upstream policy, one fixed budget for the comparison.
       result['matrix_workspace_bytes'] = workspace
       for trial in trials:
@@ -1269,6 +1285,8 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
         result['current_trial'] = trial['name']
         store(report, result)
         guard_runtime('trial')
+        if selected_trial == fe_gelu.TRIAL:
+          trial['runtime_total_bytes'] = runtime_total
         row, values = run_trial(trial, stage / trial['name'], samples, builder=build, engine_type=checked, trt=trt,
                                 native_reference=baseline, workspace=workspace, fe_reference=fe_reference, fe_history=history)
         result['trials'].append(row)
