@@ -1836,6 +1836,33 @@ def test_ncm_monitor_must_cover_bulk_replay(samples, gap, elapsed, valid):
   assert bench.home_verdict(report)['ncm_during_bulk'] is valid
 
 
+@pytest.mark.parametrize('field, change', [
+  ('baseline', {}), ('baseline', {'carrier_changes': 6}), ('baseline', {'usb0_ifindex': 12}),
+  ('baseline', {'port7000_listeners': [233, 234]}), ('baseline', {'tables': ['tcp']}), ('baseline', {'carrier': 1}),
+  ('before', {'port7000_listeners': [234]}), ('after', {'carrier_changes': 6}),
+  ('span_ns', 450_000_999_999), ('span_ns', 450_001_000_000), ('span_ns', 472_500_000_000), ('span_ns', 472_500_000_001),
+  ('span_ns', None), ('baseline', None), ('steady_elapsed_s', None),
+])
+def test_ncm_monitor_must_match_outer_samples_and_duration(field, change):
+  # A different listener set can be stable throughout Bulk and disappear
+  # before the final sample. Both checks used to pass independently.
+  row = dict(usb0_ifindex=11, carrier=True, carrier_changes=4, tables=['tcp', 'tcp6'], port7000_listeners=[233])
+  keep = bench.home_preservation(row.copy(), row.copy())
+  monitor = dict(passed=True, samples=451, max_gap_ns=1_050_000_000, baseline=row.copy(), span_ns=453_000_000_000)
+  usb = dict(ncm_monitor=monitor, steady_elapsed_s=450.001)
+  target = keep if field in ('before', 'after') else usb if field == 'steady_elapsed_s' else monitor
+  if change is None:
+    target.pop(field)
+  elif isinstance(change, dict):
+    target[field].update(change)
+  else:
+    target[field] = change
+  report = dict(bulk_probe=True, agnos_owner_required=True, paths=dict(native_tuned=dict(usb=usb)), ncm_preservation=keep)
+  verdict = bench.home_verdict(report)
+  assert verdict['ncm_during_bulk'] and verdict['ncm'] and verdict['listener_7000']
+  assert verdict['ncm_window'] is (change in ({}, 450_001_000_000, 472_500_000_000))
+
+
 @pytest.mark.parametrize('boundary', [1, 2, 3, 4])
 @pytest.mark.parametrize('delta', [-1, 0, 1])
 def test_ncm_monitor_clock_order(monkeypatch, boundary, delta):
@@ -1851,6 +1878,8 @@ def test_ncm_monitor_clock_order(monkeypatch, boundary, delta):
     with bench.home_bulk_monitor({'id': 1}, lambda: True, evidence) as check:
       assert check()
   assert evidence['passed'] is (delta >= 0)
+  if delta >= 0:
+    assert evidence['baseline'] == snapshot and evidence['span_ns'] == ticks[-1]-ticks[1]
 
 
 @pytest.mark.parametrize('mode', ['bulk', 'ncm', 'aborted', 'partial', 'mixed', 'digest', 'missing', 'iface', 'copies', 'receipts', 'stale'])

@@ -301,12 +301,14 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
         try:
           _clear_load_frames(error)
         finally:
-          self.close()
-          # A failed constructor never hands the wrapper to run_trial.
-          # Forward only release diagnostics, preserving the load exception.
-          report_cleanup = getattr(on_fe_load, 'report_cleanup', None)
-          if self.cleanup_errors and report_cleanup is not None:
-            report_cleanup(self.cleanup_errors)
+          try:
+            self.close()
+          finally:
+            # A failed constructor never hands the wrapper to run_trial.
+            # Forward release diagnostics even if rollback was interrupted.
+            report_cleanup = getattr(on_fe_load, 'report_cleanup', None)
+            if self.cleanup_errors and report_cleanup is not None:
+              report_cleanup(self.cleanup_errors)
         raise
 
     def _initialize(self, plan_path, log_severity, device, expected_plan_sha256, on_fe_load):
@@ -511,6 +513,12 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
               # be repeated. Drain once more before releasing pinned buffers.
               _release(self.cleanup_errors, cuda.stream_sync, self._owned_stream)
               raise
+      except (KeyboardInterrupt, SystemExit) as error:
+        # ExitStack drains the remaining callbacks. An interrupted native
+        # release may already have run, so neither retry nor certify it.
+        if checked_graph_release or fe_spec is not None:
+          self.cleanup_errors.append(f'FE CUDA close: {type(error).__name__}')
+        raise
       finally:
         self._instantiate = self._owned_stream = self.graph_exec = self.stream = None
         self._fe_reset_ptr = self.fe_reset_mask = None

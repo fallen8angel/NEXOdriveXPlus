@@ -39,6 +39,18 @@ PIXEL_STATE = (0x88ED, 0x88EF, 0x0D02, 0x0D03, 0x0D04, 0x0CF2, 0x0CF3, 0x0CF4,
 _bound_gl = None
 
 
+def asset_digest(path):
+  """Check every byte again without holding the renderer or full TPMS PNG in the startup heap."""
+  digest = hashlib.sha256()
+  with path.open('rb', buffering=0) as stream:
+    block = memoryview(bytearray(65536))
+    while (size := stream.readinto(block)) != 0:
+      if size is None:
+        raise OSError('Incomplete HUD asset read')
+      digest.update(block[:size])
+  return digest.hexdigest()
+
+
 def _desktop_gl():
   global _bound_gl
   gl = _bound_gl
@@ -598,7 +610,7 @@ def _trim_masks(renderer, rl):
 def defer_hangul(module, rl):
   """Defer the CPU images for 11,172 syllables in the single render thread."""
   cls = module.ClusterUiRenderer
-  if hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest() != FE_RENDERER_SHA:
+  if asset_digest(Path(module.__file__)) != FE_RENDERER_SHA:
     return
   stroke, label = cls._create_stroked_text_texture, cls._world_label_texture
   if getattr(stroke, '_fe_masks', None) is rl:

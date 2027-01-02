@@ -362,6 +362,17 @@ class _BuildSamples(dict):
   def __init__(self):
     super().__init__(samples=0, host_memavailable_min_bytes=None, scope='host/unified MemAvailable, not CUDA peak')
     self.read_lock = threading.Lock()
+    self.total = None
+
+  def available(self, sample):
+    # Both readers hold read_lock. Keep a changed MemTotal visible even
+    # if the next read recovers before the parent watchdog runs again.
+    total = sample.get('MemTotal_bytes')
+    if self.total is None:
+      self.total = total
+    elif total != self.total:
+      self['incomplete'] = True
+    return sample.get('MemAvailable_bytes')
 
 
 @contextmanager
@@ -377,7 +388,7 @@ def build_memory(path=None):
     try:
       with result.read_lock:
         try:
-          value = _host_memory().get('MemAvailable_bytes')
+          value = result.available(_host_memory())
           if value is None:
             result['incomplete'] = True
           else:
@@ -437,9 +448,10 @@ def _sampled_ram(stats, required, *, read=None):
     stats['incomplete'] = True
     return None, None
   try:
-    current = read().get('MemAvailable_bytes') if read is not None else None
     if not periodic:
+      current = read().get('MemAvailable_bytes') if read is not None else None
       return current, current if stats is None else _validated_minimum(stats, required)
+    current = stats.available(read()) if read is not None else None
     # A missing allocation check must survive a healthy final read.
     if read is not None and (type(current) is not int or not 0 <= current <= 16 << 30):
       stats['incomplete'] = True

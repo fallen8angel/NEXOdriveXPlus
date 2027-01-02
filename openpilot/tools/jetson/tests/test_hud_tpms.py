@@ -1,4 +1,5 @@
 """Fault injection for the dedicated renderer. No display, USB or GPU access."""
+import hashlib
 from types import SimpleNamespace as NS
 
 import pytest
@@ -60,9 +61,9 @@ def test_private_renderer_selects_verified_slot_or_reloads_original(monkeypatch,
   path = tmp_path/'test-icon'
   path.write_bytes(b'icon')
   monkeypatch.setitem(globals(), 'TPMS_CAR_ICON_PATH', path)
-  monkeypatch.setattr(cache, 'ICON_SHA', cache.hashlib.sha256(b'icon').hexdigest())
+  monkeypatch.setattr(cache, 'ICON_SHA', hashlib.sha256(b'icon').hexdigest())
   if fault != 'file':
-    monkeypatch.setattr(cache.atlas, 'FE_RENDERER_SHA', cache.hashlib.sha256(cache.Path(__file__).read_bytes()).hexdigest())
+    monkeypatch.setattr(cache.atlas, 'FE_RENDERER_SHA', hashlib.sha256(cache.Path(__file__).read_bytes()).hexdigest())
   if fault == 'changed':
     path.write_bytes(b'new icon')
 
@@ -185,3 +186,40 @@ def test_incomplete_candidate_sample_rejects_even_a_black_byte(monkeypatch, miss
   assert reads == 15
   assert result is (texture if missing is None else None)
   assert unloaded == ([] if missing is None else [texture])
+
+
+@pytest.mark.parametrize('size', [65535, 65536, 65537, 1183226])
+def test_renderer_asset_digest_rechecks_tail_after_replacement(tmp_path, size):
+  path = tmp_path / 'icon'
+  pixels = b'x' * size
+  path.write_bytes(pixels)
+  original = cache.atlas.asset_digest(path)
+  assert original == hashlib.sha256(pixels).hexdigest()
+  path.write_bytes(pixels[:-1] + b'y')
+  assert cache.atlas.asset_digest(path) != original
+  path.unlink()
+  with pytest.raises(FileNotFoundError):
+    cache.atlas.asset_digest(path)
+
+
+@pytest.mark.parametrize('terminal', [0, None])
+def test_asset_digest_short_reads_require_real_eof(terminal):
+  from contextlib import nullcontext
+  chunks = iter([b'large', b'x', b'y'])
+  blocks = []
+
+  def readinto(block):
+    blocks.append(block)
+    data = next(chunks, None)
+    if data is None:
+      return terminal
+    block[:len(data)] = data
+    return len(data)
+
+  path = NS(open=lambda *a, **kw: nullcontext(NS(readinto=readinto)))
+  if terminal is None:
+    with pytest.raises(OSError, match='Incomplete HUD asset'):
+      cache.atlas.asset_digest(path)
+  else:
+    assert cache.atlas.asset_digest(path) == hashlib.sha256(b'largexy').hexdigest()
+  assert len(blocks) == 4 and len(blocks[0]) <= 65536 and all(block is blocks[0] for block in blocks)

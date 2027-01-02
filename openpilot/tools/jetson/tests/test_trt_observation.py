@@ -701,6 +701,65 @@ def test_fe_cancelled_graph_teardown_cannot_approve_cleanup_or_retry(runtime, st
   assert not runtime.live and not runtime.state['capturing']
 
 
+@pytest.mark.parametrize('stage', ['stream_destroy', 'free', 'host_free', 'graph_exec_destroy'])
+@pytest.mark.parametrize('cancel', [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize('completed', [False, True])
+def test_fe_cancelled_release_is_not_approved_or_retried(runtime, stage, cancel, completed):
+  cuda = runtime.vendor.cudart
+  cuda.check = lambda status: None
+  original = getattr(cuda, stage)
+  calls = []
+
+  def interrupted(handle):
+    calls.append(handle)
+    if completed or len(calls) > 1:
+      original(handle)
+    if len(calls) == 1:
+      raise cancel('native release interrupted')
+
+  setattr(cuda, stage, interrupted)
+  cuda._rt = SimpleNamespace(cudaGraphDestroy=cuda.graph_destroy, cudaGraphExecDestroy=cuda.graph_exec_destroy)
+  engine = recovery.engine_class(runtime.vendor, checked_graph_release=True)(runtime.plan)
+  assert engine.capture_graph()
+  with pytest.raises(cancel, match='native release interrupted'):
+    engine.close()
+  engine.close()
+  # The original call may already have freed its handle. Do not retry it.
+  assert len(calls) == len(set(calls)) == (2 if stage in ('free', 'host_free') else 1)
+  assert engine.context is engine.engine is engine.runtime is None
+  assert len(runtime.live) == int(not completed)
+  if not completed:
+    original(calls[0])  # Only the fake CUDA oracle knows it is still live.
+  assert not runtime.live
+  with pytest.raises(RuntimeError, match=cancel.__name__):
+    recovery.verify_cleanup(engine)
+
+
+@pytest.mark.parametrize('cancel', [KeyboardInterrupt, SystemExit])
+def test_fe_interrupted_constructor_rollback_reports_cleanup(runtime, cancel):
+  cuda = runtime.vendor.cudart
+  cuda.check = lambda status: None
+  cuda._rt = SimpleNamespace(cudaGraphDestroy=cuda.graph_destroy, cudaGraphExecDestroy=cuda.graph_exec_destroy)
+  release = cuda.stream_destroy
+  errors = []
+
+  def interrupted(stream):
+    release(stream)
+    raise cancel('rollback interrupted')
+
+  cuda.stream_destroy = interrupted
+  runtime.state['failure'] = ('bind', 2)
+
+  def observe(step):
+    pass
+  observe.report_cleanup = errors.extend
+  checked = recovery.engine_class(runtime.vendor, checked_graph_release=True)
+  with pytest.raises(cancel, match='rollback interrupted'):
+    checked(runtime.plan, expected_plan_sha256=hashlib.sha256(runtime.plan.read_bytes()).hexdigest(), on_fe_load=observe)
+  assert not runtime.live and runtime.events.count('stream_destroy') == 1
+  assert len(errors) == 1 and cancel.__name__ in errors[0]
+
+
 def test_failed_graph_retries_do_not_grow_cleanup_list(runtime, monkeypatch):
   engine = runtime.checked(runtime.plan)
   cuda = runtime.vendor.cudart

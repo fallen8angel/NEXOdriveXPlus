@@ -393,7 +393,14 @@ def _convert_image(value, dest, *, camera=None, checkpoint=None):
     if paired_take is None:
       np.take(table, src[start:start+block], out=bits[start:start+block], mode='wrap')
     else:
-      paired_take(src[start:start+block], out=bits[start:start+block], mode='wrap')
+      # A repeated byte pair needs a single lookup. Prove every word
+      # within this checkpoint first, including the short final block.
+      part = src[start:start+block]
+      target = bits[start:start+block]
+      if part[0] == part[-1] and part.min() == part.max():
+        target.fill(table[part[0]])
+      else:
+        paired_take(part, out=target, mode='wrap')
     if checkpoint is not None:
       checkpoint(partial, min(start + block, src.size) * src.itemsize)
   return dest

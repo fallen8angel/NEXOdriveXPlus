@@ -992,3 +992,22 @@ def test_missing_allocation_read_survives_healthy_periodic_samples(tmp_path, mon
   assert record['host_memavailable_min_bytes'] == 3 << 30
   assert record['incomplete'] is True
   assert experiments._sampled_minimum(record, 2) is None
+
+
+@pytest.mark.parametrize('where', ('allocation', 'final'))
+@pytest.mark.parametrize('other', (7, 9))
+def test_fe_total_drift_invalidates_sample_window(monkeypatch, where, other):
+  from openpilot.tools.jetson import trt_observation
+
+  sample = dict(MemTotal_bytes=8 << 30, MemAvailable_bytes=4 << 30)
+  monkeypatch.setattr(experiments, '_host_memory', lambda: sample)
+  changed = dict(sample, MemTotal_bytes=other << 30)
+  with experiments.build_memory() as stats:
+    assert experiments._sampled_minimum(stats, 1) == 4 << 30
+    if where == 'allocation':
+      monkeypatch.setattr(experiments, 'fe_host_memory', lambda: changed)
+      with pytest.raises(MemoryError, match='2 GiB'):
+        trt_observation._reserve_fe_load(0, stats)
+    else:
+      sample.update(changed)
+  assert experiments._sampled_minimum(stats, 2) is None

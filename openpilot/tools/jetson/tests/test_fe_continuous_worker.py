@@ -618,3 +618,41 @@ def test_solid_reference_checks_every_pixel_and_tail(level):
     checkpoints = []
     assert fe._input_hash(source, original=True, check_budget=lambda marks=checkpoints: marks.append(1)) == expected
     assert len(checkpoints) == 8
+
+
+@pytest.mark.parametrize('writing', [False, True])
+@pytest.mark.parametrize('boundary', [0, 32])
+@pytest.mark.parametrize('remaining', [-1, 0, 1])
+def test_reserve_probe_cannot_consume_next_history_row(tmp_path, monkeypatch, small_spec, writing, boundary, remaining):  # noqa: F811
+  frames = 34
+  now = probes = generated = 0
+  deadline = study.WATCHDOG_S * 10**9
+  monkeypatch.setattr(fe, 'PACED_FRAMES', frames)
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+
+  def probe():
+    nonlocal now, probes
+    if probes * 32 == boundary:
+      now = deadline - frames * fe.PERIOD_NS - remaining
+    probes += 1
+
+  def records():
+    nonlocal generated
+    for _ in range(frames):
+      generated += 1
+      yield bytes(history._ROW_BYTES)
+
+  monkeypatch.setattr(fe, 'require_reserve', probe)
+  with closing(history.ContinuousHistory(tmp_path, deadline)) as saved:
+    if not writing:
+      saved.stream.write(bytes(frames * history._ROW_BYTES))
+    source = records() if writing else None
+    if remaining <= 0:
+      with pytest.raises(fe.ContinuousBudgetError):
+        saved._transfer(small_spec, {}, os.getpid() + 1, source)
+      count = boundary
+    else:
+      saved._transfer(small_spec, {}, os.getpid() + 1, source)
+      count = frames
+    assert saved.stream.tell() == count * history._ROW_BYTES
+    assert generated == (count if writing else 0)

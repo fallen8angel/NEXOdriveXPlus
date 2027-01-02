@@ -1007,9 +1007,8 @@ def observe_font(load, rl=None):
 
 def _defer_follow_icon(renderer):
   """Only the optional gap widget uses this texture in the pinned FE renderer."""
-  import hashlib
   import weakref
-  from openpilot.tools.jetson.hud_font import FE_RENDERER_SHA
+  from openpilot.tools.jetson.hud_font import FE_RENDERER_SHA, asset_digest
 
   load = getattr(type(renderer), '_load_follow_vehicle_texture', None)
   draw = getattr(type(renderer), '_draw_follow_vehicle_icon', None)
@@ -1017,7 +1016,7 @@ def _defer_follow_icon(renderer):
       or (renderer.width, renderer.height) != (1920, 480)
       or '_draw_follow_vehicle_icon' in vars(renderer) or '_load_follow_vehicle_texture' in vars(renderer)
       or load.__code__.co_filename != draw.__code__.co_filename
-      or hashlib.sha256(Path(load.__code__.co_filename).read_bytes()).hexdigest() != FE_RENDERER_SHA):
+      or asset_digest(Path(load.__code__.co_filename)) != FE_RENDERER_SHA):
     return
   owner = weakref.ref(renderer)
 
@@ -1037,8 +1036,7 @@ def _defer_follow_icon(renderer):
 
 def _install_quad_buffer(renderer, rl):
   """Use Carrot's strip vertex layout for the FE renderer's two-triangle faces."""
-  import hashlib
-  from openpilot.tools.jetson.hud_font import FE_RENDERER_SHA
+  from openpilot.tools.jetson.hud_font import FE_RENDERER_SHA, asset_digest
 
   trial = os.environ.get('NEXO_FE_HUD_RENDERER_TRIAL')
   native = (trial is None and os.environ.get('NEXO_PANEL_OWNER') == '1'
@@ -1048,7 +1046,7 @@ def _install_quad_buffer(renderer, rl):
   draw = type(renderer)._draw_quad
   triangle, allocate = rl.rl.DrawTriangle3D, rl.ffi.new
   if (not callable(triangle) or not callable(allocate) or draw.__globals__.get('rl') is not rl
-      or hashlib.sha256(Path(draw.__code__.co_filename).read_bytes()).hexdigest() != FE_RENDERER_SHA):
+      or asset_digest(Path(draw.__code__.co_filename)) != FE_RENDERER_SHA):
     return
   rl_color = draw.__globals__['rl_color']
 
@@ -1293,19 +1291,18 @@ def _empty_panel_background(renderer):
   # returns on None, before drawing speed, gear or any other overlay.
   if RENDER_TIMING.get('native_panel_heap') is not True:
     return None
-  import hashlib
-  from openpilot.tools.jetson.hud_font import FE_RENDERER_SHA
+  from openpilot.tools.jetson.hud_font import FE_RENDERER_SHA, asset_digest
   try:
     loader = type(renderer)._load_icon_texture
     draw = type(renderer)._draw_speed_panel_bg
     if ((renderer.width, renderer.height) != (1920, 480)
         or '_load_icon_texture' in vars(renderer) or '_draw_speed_panel_bg' in vars(renderer)
         or renderer._speed_bg_texture is not None or draw.__code__.co_filename != loader.__code__.co_filename
-        or hashlib.sha256(Path(draw.__code__.co_filename).read_bytes()).hexdigest() != FE_RENDERER_SHA):
+        or asset_digest(Path(draw.__code__.co_filename)) != FE_RENDERER_SHA):
       return None
     path = draw.__globals__['SPEED_BG_PATH']
     if (path.stat().st_size == 3329 and
-        hashlib.sha256(path.read_bytes()).hexdigest() == '95f069c3afa810e6f4fb0f78cfe9509837c9e333bd7f7a16b90d094535b7eef1'):
+        asset_digest(path) == '95f069c3afa810e6f4fb0f78cfe9509837c9e333bd7f7a16b90d094535b7eef1'):
       return path
   except (AttributeError, KeyError, OSError, TypeError):
     pass
@@ -1385,11 +1382,10 @@ def portrait_target(get_target, rl):
         lib.rlUnloadFramebuffer(frame)
     return get_target(renderer, width, height)
   try:
-    import hashlib
-    from openpilot.tools.jetson.hud_font import FE_RENDERER_SHA
+    from openpilot.tools.jetson.hud_font import FE_RENDERER_SHA, asset_digest
     load._fe_guard = (os.environ.get('NEXO_FE_HUD_RENDERER_TRIAL') == '1'
                       and all(callable(getattr(rl.rl, name, None)) for name in ('rlReadScreenPixels', 'MemFree', 'rlGetActiveFramebuffer'))
-                      and hashlib.sha256(Path(get_target.__code__.co_filename).read_bytes()).hexdigest() == FE_RENDERER_SHA)
+                      and asset_digest(Path(get_target.__code__.co_filename)) == FE_RENDERER_SHA)
   except (OSError, AttributeError, TypeError, ImportError):
     load._fe_guard = False
   return load

@@ -5,7 +5,6 @@ and full-width panels. Keep one row set per placement, including both edges
 of the half-pixel Y origin. Pressure values and alerts stay live.
 """
 import ctypes as ct
-import hashlib
 from pathlib import Path
 import weakref
 
@@ -116,8 +115,8 @@ def compact(renderer, rl):
     return False
   draw = type(renderer)._draw_tpms_car_icon
   path = draw.__globals__['TPMS_CAR_ICON_PATH']
-  if (hashlib.sha256(Path(draw.__code__.co_filename).read_bytes()).hexdigest() != atlas.FE_RENDERER_SHA
-      or hashlib.sha256(path.read_bytes()).hexdigest() != ICON_SHA):
+  if (atlas.asset_digest(Path(draw.__code__.co_filename)) != atlas.FE_RENDERER_SHA
+      or atlas.asset_digest(path) != ICON_SHA):
     return False
   gl = atlas._desktop_gl()
   if not gl or rl.rl.rlGetActiveFramebuffer() or renderer._capture_target is not None:

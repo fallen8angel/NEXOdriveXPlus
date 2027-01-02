@@ -5116,9 +5116,10 @@ def home_bulk_monitor(proof, frame_check, evidence):
   errors = []
   stamp_lock = threading.Lock()
   last = seen = time.monotonic_ns()
-  evidence.update(samples=0, max_gap_ns=0, passed=False)
+  first = None
+  evidence.update(samples=0, max_gap_ns=0, passed=False, baseline=before, span_ns=0)
   def stamp(*, sampled):
-    nonlocal last, seen
+    nonlocal first, last, seen
     # The frame and monitor threads share one time line. Keep I/O outside
     # the lock, and never let a frame check refresh the sample deadline.
     with stamp_lock:
@@ -5127,6 +5128,9 @@ def home_bulk_monitor(proof, frame_check, evidence):
       seen = now
       gap = now-last
       if sampled:
+        if first is None:
+          first = now
+        evidence['span_ns'] = now-first
         evidence['max_gap_ns'] = max(evidence['max_gap_ns'], gap)
         evidence['samples'] += 1
         last = now
@@ -5168,6 +5172,24 @@ def home_bulk_monitor(proof, frame_check, evidence):
   evidence['passed'] = True
 
 
+def home_monitor_window(keep, monitor, elapsed):
+  """Tie the in-stream monitor to the same endpoints and the measured replay duration."""
+  # The outer samples can agree with each other even if a different listener
+  # set was present for the entire monitored interval.
+  baseline = monitor.get('baseline')
+  for row in (baseline, keep.get('before'), keep.get('after')):
+    if not (isinstance(row, dict) and row == baseline and row.get('carrier') is True
+            and type(row.get('usb0_ifindex')) is int and row['usb0_ifindex'] > 0
+            and type(row.get('carrier_changes')) is int and row['carrier_changes'] >= 0
+            and row.get('tables') in (['tcp'], ['tcp6'], ['tcp', 'tcp6'])
+            and isinstance(row.get('port7000_listeners'), list) and row['port7000_listeners']
+            and all(type(v) is int and v > 0 for v in row['port7000_listeners'])):
+      return False
+  span = monitor.get('span_ns')
+  return (type(span) is int and 0 < span <= (monitor['samples']-1) * monitor['max_gap_ns']
+          and valid_peak(elapsed) and 450 < elapsed <= span*1e-9)
+
+
 def home_verdict(report):
   """Strict detached result, independent of service status and driving approval."""
   paths = report.get('paths', {})
@@ -5192,6 +5214,7 @@ def home_verdict(report):
                 recovery=recovery.get('before_237ms') is True and recovery.get('before_700ms') is True)
   if 'bulk_probe' in report:
     path = home_ai_path(report)
+    keep = report.get('ncm_preservation', {})
     if report.get('agnos_owner_required'):
       continuity = usb.get('ncm_monitor')
       checks['ncm_during_bulk'] = (isinstance(continuity, dict) and continuity.get('passed') is True
@@ -5204,13 +5227,13 @@ def home_verdict(report):
         elapsed = usb.get('steady_elapsed_s')
         checks['ncm_during_bulk'] = (span_limit > 450_000_000_000 and
                                      ('steady_elapsed_s' not in usb or valid_peak(elapsed) and 450 < elapsed <= span_limit*1e-9))
+      checks['ncm_window'] = checks['ncm_during_bulk'] and home_monitor_window(keep, continuity, elapsed)
       hello = usb.get('bulk_hello')
       proof = hello.get('agnos_owner') if isinstance(hello, dict) else None
       checks['boot_mapping'] = (path == 'ffs_bulk' and isinstance(proof, dict) and proof.get('mapped') is True
                                 and proof.get('profile') == '18.4' and type(proof.get('mapped_since_ns')) is int
                                 and proof['mapped_since_ns'] > 0 and type(proof.get('interface')) is int
                                 and proof.get('interface') == tuned.get('bulk', {}).get('interface') == 3)
-    keep = report.get('ncm_preservation', {})
     checks.update(transport=path is not None and report.get('ai_path_measured') == report.get('ai_path_requested') == path,
                   ncm=keep.get('same_usb0') is True, listener_7000=keep.get('same_listener') is True)
     if path == 'ncm_tcp':

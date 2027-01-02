@@ -2765,3 +2765,31 @@ def test_independent_prepare_boundary(tmp_path, small_spec, monkeypatch, stage, 
     assert r['max_slot_ns'] == (fe.PERIOD_NS if frame == 1 and fault == 'expired' else previous_max)
     assert stage + '_offset_ns' in r and 'dispatch_offset_ns' not in r
     assert not any(k in r for k in ('copy_begin_offset_ns', 'cast_peak_ns', 'hash_peak_ns', 'wait_offset_ns'))
+
+
+@pytest.mark.parametrize('narrow', [False, True])
+@pytest.mark.parametrize('flip', [None, 0, 1, 8191, 16385, 32767, 32768, 65537])
+def test_repeated_pair_cast_checks_every_word_and_checkpoint(monkeypatch, narrow, flip):
+  pytest.importorskip('jetlink')
+  src = np.tile(np.array([7, 249], np.uint8), 32769)
+  if flip is not None:
+    src[flip] ^= 1
+  out = np.empty(src.size, np.float16)
+  block = fe._SHORT_CAST_INDICES if narrow else fe._CAST_INDICES
+  positions, lookups = [], []
+  take = np.take
+
+  def record(table, indices, **kwargs):
+    lookups.append(len(indices))
+    return take(table, indices, **kwargs)
+
+  def check(key, offset):
+    assert key == 'img_cast_offset_ns'
+    positions.append(offset)
+    return narrow
+
+  _observe_camera_lookup(monkeypatch, record)
+  fe._convert_image(src, out, camera='img', checkpoint=check)
+  assert out.tobytes() == src.astype(np.float16).tobytes()
+  assert positions == [*range(0, src.size, 2 * block), src.size]
+  assert lookups == ([] if flip is None or flip >= 65536 else [block])

@@ -268,7 +268,9 @@ class ContinuousHistory:
     for i in range(fe.PACED_FRAMES):
       self.check_budget()
       if i % 32 == 0:
-        fe.require_reserve()
+        # A slow memory probe can exhaust the preparation budget. Stop
+        # before drawing the next CPU input or reading the parent's row.
+        self.check_room()
       row = self.stream.read(width) if records is None else next(records, None)
       if type(row) is not bytes or len(row) != width:
         raise ValueError('Incomplete FE continuous history')
