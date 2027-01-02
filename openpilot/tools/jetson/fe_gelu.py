@@ -1286,7 +1286,8 @@ _REPLY_TIMES = ('reply_copy_offset_ns', 'reply_copied_offset_ns', 'reply_ready_o
 TIMING_FAILURE_KEYS = ('timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
                        'copy_begin_offset_ns', 'copy_image_offset_ns', 'copy_second_offset_ns', 'copy_state_offset_ns', 'copy_end_offset_ns',
                        'copy_thread_ns', 'compare_thread_ns', 'terminal_offset_ns',
-                       *_PREPARE_TIMES, *_REQUEST_TIMES, *_REPLY_TIMES, 'request_thread_ns', 'hash_thread_ns',
+                       *_PREPARE_TIMES, 'history_read_thread_ns', 'stimulus_hash_thread_ns',
+                       *_REQUEST_TIMES, *_REPLY_TIMES, 'request_thread_ns', 'hash_thread_ns',
                        'send_copy_offset_ns', 'img_cast_offset_ns', 'big_img_cast_offset_ns',
                        'cast_peak_ns', 'cast_peak_thread_ns', 'cast_peak_camera', 'cast_peak_bytes',
                        'hash_peak_ns', 'hash_peak_thread_ns', 'hash_peak_camera', 'hash_peak_bytes',
@@ -1464,6 +1465,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
   result = dict(physical_hud_verified=False, vehicle_fallback_verified=False, late=0, max_slot_ns=0, max_work_ns=0, max_gap_ns=0)
   previous = wait_offset = copy_interval = cast_peak = hash_peak = None
   prepared = {}
+  prepare_cpu = []
   copy_marks = {}
   reply_stamps = []
   wait_until = _slot_waiter(clock, sleep)
@@ -1520,6 +1522,9 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     i = len(prepared)
     if i >= len(_PREPARE_TIMES) or key != _PREPARE_TIMES[i]:
       raise ValueError('Unexpected FE input preparation order')
+    # As for the camera conversion probes, sample CPU first so that any
+    # preemption during the sample is charged to the same wall deadline.
+    prepare_cpu.append(thread_time_ns())
     stamp = tick()
     slot = start + count * PERIOD_NS
     origin = start if previous is None else previous
@@ -1913,6 +1918,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
       raise Finished
     # Preparation can fail before the next step is called. Retire this frame's marks here.
     prepared.clear()
+    prepare_cpu.clear()
     wait_offset = copy_interval = cast_peak = hash_peak = None
     copy_marks.clear()
     reply_stamps.clear()
@@ -1931,6 +1937,11 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
   except Finished:
     if result['late']:
       result.update(prepared)
+      # A missing checkpoint leaves no complete interval. CPU deltas
+      # describe the failed frame only and never change the wall verdict.
+      for i, key in enumerate(('history_read_thread_ns', 'stimulus_hash_thread_ns'), 1):
+        if i < len(prepare_cpu) and prepare_cpu[i] >= prepare_cpu[i-1]:
+          result[key] = prepare_cpu[i] - prepare_cpu[i-1]
       if wait_offset is not None:
         result['wait_offset_ns'] = wait_offset
       # Export only the failed frame. A later stage can cross the deadline

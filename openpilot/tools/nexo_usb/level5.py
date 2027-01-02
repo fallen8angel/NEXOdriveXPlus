@@ -5114,18 +5114,28 @@ def home_bulk_monitor(proof, frame_check, evidence):
   stop = threading.Event()
   due = threading.Event()
   errors = []
-  last = time.monotonic_ns()
+  stamp_lock = threading.Lock()
+  last = seen = time.monotonic_ns()
   evidence.update(samples=0, max_gap_ns=0, passed=False)
+  def stamp(*, sampled):
+    nonlocal last, seen
+    # The frame and monitor threads share one time line. Keep I/O outside
+    # the lock, and never let a frame check refresh the sample deadline.
+    with stamp_lock:
+      now = time.monotonic_ns()
+      require(now >= seen, 'NCM monitor clock reversed')
+      seen = now
+      gap = now-last
+      if sampled:
+        evidence['max_gap_ns'] = max(evidence['max_gap_ns'], gap)
+        evidence['samples'] += 1
+        last = now
+      require(gap <= 3_000_000_000, 'NCM monitor stalled')
   def sample():
-    nonlocal last
     status = home_preservation(before, home_ncm_snapshot())
     require(status['same_usb0'] and status['same_listener'], 'NCM or 7000 listener changed')
     require(agnos_owner_proof(3) == proof, 'AGNOS holder changed')
-    now = time.monotonic_ns()
-    evidence['max_gap_ns'] = max(evidence['max_gap_ns'], now-last)
-    evidence['samples'] += 1
-    last = now
-    require(evidence['max_gap_ns'] <= 3_000_000_000, 'NCM monitor stalled')
+    stamp(sampled=True)
   def monitor():
     try:
       while not stop.is_set():
@@ -5140,7 +5150,7 @@ def home_bulk_monitor(proof, frame_check, evidence):
   def checked():
     if errors:
       raise RuntimeError(str(errors[0])) from errors[0]
-    require(time.monotonic_ns()-last <= 3_000_000_000, 'NCM monitor stalled')
+    stamp(sampled=False)
     return frame_check()
   checked.request_sample = due.set
   sample()
@@ -5187,6 +5197,13 @@ def home_verdict(report):
       checks['ncm_during_bulk'] = (isinstance(continuity, dict) and continuity.get('passed') is True
                                    and type(continuity.get('samples')) is int and continuity['samples'] >= 151
                                    and type(continuity.get('max_gap_ns')) is int and 0 < continuity['max_gap_ns'] <= 3_000_000_000)
+      if checks['ncm_during_bulk']:
+        # First and last samples enclose the stream. Even with every gap
+        # at its maximum, they must cover 9000 slots plus the final work.
+        span_limit = (continuity['samples']-1) * continuity['max_gap_ns']
+        elapsed = usb.get('steady_elapsed_s')
+        checks['ncm_during_bulk'] = (span_limit > 450_000_000_000 and
+                                     ('steady_elapsed_s' not in usb or valid_peak(elapsed) and 450 < elapsed <= span_limit*1e-9))
       hello = usb.get('bulk_hello')
       proof = hello.get('agnos_owner') if isinstance(hello, dict) else None
       checks['boot_mapping'] = (path == 'ffs_bulk' and isinstance(proof, dict) and proof.get('mapped') is True

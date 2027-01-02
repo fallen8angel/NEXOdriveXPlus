@@ -1819,6 +1819,40 @@ def test_management_rejects_incomplete_tables(tmp_path, table, fault):
   assert keep['same_listener'] is (fault == 'ok')
 
 
+@pytest.mark.parametrize('samples, gap, elapsed, valid', [
+  (151, 3_000_000_000, 450.000000001, False),
+  (151, 1_050_000_000, 450.001, False),
+  (451, 900_000_000, 450.001, False),
+  (451, 1_000_000_001, 450.000000450, True),
+  (451, 1_000_000_001, 450.000000451, False),
+  (451, 1_050_000_000, 450.001, True),
+  (152, 3_000_000_000, 450.001, True),
+  (451, 1_050_000_000, float('nan'), False),
+])
+def test_ncm_monitor_must_cover_bulk_replay(samples, gap, elapsed, valid):
+  monitor = dict(passed=True, samples=samples, max_gap_ns=gap)
+  usb = dict(ncm_monitor=monitor, steady_elapsed_s=elapsed)
+  report = dict(bulk_probe=True, agnos_owner_required=True, paths=dict(native_tuned=dict(usb=usb)))
+  assert bench.home_verdict(report)['ncm_during_bulk'] is valid
+
+
+@pytest.mark.parametrize('boundary', [1, 2, 3, 4])
+@pytest.mark.parametrize('delta', [-1, 0, 1])
+def test_ncm_monitor_clock_order(monkeypatch, boundary, delta):
+  # Baseline, first sample, frame guard, exit guard, final sample.
+  ticks = [100, 200, 300, 400, 500]
+  ticks[boundary] = ticks[boundary-1] + delta
+  monkeypatch.setattr(bench, 'time', SimpleNamespace(monotonic_ns=iter(ticks).__next__))
+  snapshot = dict(usb0_ifindex=11, carrier=True, carrier_changes=4, port7000_listeners=[233])
+  monkeypatch.setattr(bench, 'home_ncm_snapshot', lambda: snapshot)
+  monkeypatch.setattr(bench, 'agnos_owner_proof', lambda _: {'id': 1})
+  evidence = {}
+  with (pytest.raises(ValueError, match='NCM monitor') if delta < 0 else nullcontext()):
+    with bench.home_bulk_monitor({'id': 1}, lambda: True, evidence) as check:
+      assert check()
+  assert evidence['passed'] is (delta >= 0)
+
+
 @pytest.mark.parametrize('mode', ['bulk', 'ncm', 'aborted', 'partial', 'mixed', 'digest', 'missing', 'iface', 'copies', 'receipts', 'stale'])
 def test_home_measured_transport_requires_receipts(mode):
   digest = bench.RENDERER_BASELINE

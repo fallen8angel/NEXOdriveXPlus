@@ -24,7 +24,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
 # The detached archive loads the continuous driver under the same pinned package as fe_study.
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink',
          *('nexo_usb/fe_continuous.py' if name == 'fe_continuous' else f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = '3087095373d969330b902ad045550ae162668882b56aa94d3eea42cb1e5a19b5'
+PAYLOAD_SHA = 'ef8471d292aad79ec542b24a2ebf4c5779743eb4c0455f3acd24506535a91bc3'
 
 
 class Stop(RuntimeError):
@@ -705,7 +705,8 @@ def validate_paced(reply, *, paced=True):
       or type(metrics.get('io_readbacks')) is not int or metrics['io_readbacks'] != 9001
       or type(metrics.get('late')) is not int or metrics['late'] != 0
       or any(k in metrics for k in ('stimulus_offset_ns', 'history_read_offset_ns', 'stimulus_hash_offset_ns',
-                                    'timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
+                                     'history_read_thread_ns', 'stimulus_hash_thread_ns',
+                                     'timing_failure_frame', 'early_setup_ns', 'ready_offset_ns', 'wait_offset_ns', 'dispatch_offset_ns',
                                      'copy_begin_offset_ns', 'copy_image_offset_ns', 'copy_second_offset_ns', 'copy_state_offset_ns', 'copy_end_offset_ns',
                                      'copy_thread_ns', 'compare_thread_ns', 'terminal_offset_ns',
                                      'request_thread_ns', 'hash_thread_ns', 'send_copy_offset_ns', 'img_cast_offset_ns', 'big_img_cast_offset_ns',
@@ -1024,7 +1025,8 @@ def summarize(reply, run, *, paced=False, wait_memory=False):
             delta = metrics.get(key)
             if type(delta) is int and abs(delta) < 1 << 63:
               print(title, f'{delta / 1e6:.6f}ms')
-          for key, stage in (('request_thread_ns', 'Jetlink 요청 시작부터 큐 검사 중단까지'), ('hash_thread_ns', '입력 지문 검사 중단까지'),
+          for key, stage in (('history_read_thread_ns', '원본 이력 읽기 구간'), ('stimulus_hash_thread_ns', '독립 입력 지문 구간'),
+                             ('request_thread_ns', 'Jetlink 요청 시작부터 큐 검사 중단까지'), ('hash_thread_ns', '입력 지문 검사 중단까지'),
                              ('copy_thread_ns', '로컬 요청 복사 구간'), ('compare_thread_ns', '출력 비교 구간')):
             cpu = metrics.get(key)
             if type(cpu) is int and 0 <= cpu < 1 << 63:

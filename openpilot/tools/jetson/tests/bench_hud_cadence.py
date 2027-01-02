@@ -2,7 +2,7 @@
 Run from the checkout being measured, with that checkout at the front of PYTHONPATH.
 No USB device, service, NCM connection or real vehicle inputs are used.
 For a separate diagnostic run only, CLUSTER_PROFILE_RENDER=1 records
-Carrot's nested render stages and main-thread CPU and runnable wait.
+the first-pixel timeline, Carrot's nested render stages and producer CPU and runnable wait.
 Never add these counters to elapsed times or attribute them to FFmpeg.
 """
 from contextlib import nullcontext
@@ -72,7 +72,20 @@ def replay(directory, *, asynchronous):
 
   cls = cluster.ClusterUiRenderer
   cls._get_portrait_upload_target = hud.portrait_target(cls._get_portrait_upload_target, cluster.rl)
-  cls.open = hud.trim_after_assets(cls.open, cluster.rl)
+  open_renderer = cls.open
+  if os.environ.get('CLUSTER_PROFILE_RENDER') == '1':
+    def measured_open(renderer, *args, **kwargs):
+      nonlocal inner_start, inner_end
+      # Rendering calls open again on an already initialized window.
+      if inner_start is not None:
+        return open_renderer(renderer, *args, **kwargs)
+      inner_start = time.monotonic()
+      result = open_renderer(renderer, *args, **kwargs)
+      inner_end = time.monotonic()
+      return result
+    cls.open = hud.trim_after_assets(measured_open, cluster.rl)
+  else:
+    cls.open = hud.trim_after_assets(open_renderer, cluster.rl)
   hud_font.defer_hangul(cluster, cluster.rl)
   cls._load_korean_font = hud.observe_font(cls._load_korean_font, cluster.rl)
   renderer, sim = cls(theme_mode='dark'), ClusterSimulator()
@@ -101,14 +114,18 @@ def replay(directory, *, asynchronous):
     def thread_point():
       return time.thread_time_ns(), home_runqueue_ns()
     stages['thread'] = []
+  inner_start = inner_end = None
   started = now()
   try:
     renderer.open(hidden=True)
     if profile:
+      wrapper_end = now()
       stages['open'] = list(renderer.profile_samples())
       stages['frames'] = []
       renderer.clear_profile_samples()
     init_peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    if profile:
+      pipe_start = now()
     pipe.start()
     anchor = now()
     for index in range(326):
@@ -176,6 +193,14 @@ def replay(directory, *, asynchronous):
         time.sleep(.0005)
       if len(packets) != index + 1:
         raise RuntimeError(f'Missing or extra H.264 packet at frame {index}')
+    if profile:
+      # Disjoint intervals on the same clock as 'first'. The nested renderer
+      # samples in 'open' need not cover the outer FE asset preparation.
+      stamps = (started, inner_start, inner_end, wrapper_end, pipe_start, anchor, marks[0][1], marks[0][2])
+      names = ('before_open', 'renderer_open', 'after_open', 'sample_setup', 'encoder_start', 'first_wake', 'first_draw')
+      if None in stamps or any(b < a for a, b in zip(stamps[:-1], stamps[1:], strict=True)):
+        raise RuntimeError('Missing or reversed first-pixel timestamp')
+      stages['first_pixel'] = {name: (b - a) * 1000 for name, a, b in zip(names, stamps[:-1], stamps[1:], strict=True)}
     gaps = [b - a for a, b in zip(sent, sent[1:], strict=False)]
     return dict(render_stages_ms=stages, asynchronous=asynchronous, render_cpu_ms=render_cpu_ms, stamps=sent, data=marks, packets=packets, hashes=pixels,
                 input_format='yuv420p' if pipe._yuv is not None else 'rgba',

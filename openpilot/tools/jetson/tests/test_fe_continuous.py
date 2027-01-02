@@ -2694,11 +2694,12 @@ def test_independent_prepare_boundary(tmp_path, small_spec, monkeypatch, stage, 
   monkeypatch.setattr(fe, 'PACED_FRAMES', frame)
   saved = bench._capture(small_spec, frame, _zero)
   generate, read, original = bench._stimuli, bench._FileRows.__getitem__, bench._stimulus_hash
-  now, calls, seen = 1, 0, []
+  now, cpu, calls, seen = 1, 0, 0, []
   keys = ['stimulus', 'history_read', 'stimulus_hash']
 
   def mark(key):
-    nonlocal now
+    nonlocal now, cpu
+    cpu += (17 if key == 'history_read' else 31) if calls == frame - 1 else 1
     if calls == frame - 1:
       seen.append(key)
       if key == stage:
@@ -2736,6 +2737,7 @@ def test_independent_prepare_boundary(tmp_path, small_spec, monkeypatch, stage, 
 
   run.targeted_reset = True
   run.io_readbacks = lambda: calls
+  monkeypatch.setattr(fe, 'thread_time_ns', lambda: cpu)
   monkeypatch.setattr(bench, '_stimuli', stimuli)
   monkeypatch.setattr(bench._FileRows, '__getitem__', row)
   monkeypatch.setattr(bench, '_stimulus_hash', fingerprint)
@@ -2745,6 +2747,12 @@ def test_independent_prepare_boundary(tmp_path, small_spec, monkeypatch, stage, 
     rows = bench._FileRows(SimpleNamespace(stream=stream, check_room=lambda: None))
     ref = saved._replace(rows=rows)
     r = bench.paced_continuous(small_spec, ref, run, plan_sha256='e'*64, deadline_ns=960 * 10**9, sleep=wait)
+  for key, cost in [('history_read', 17), ('stimulus_hash', 31)]:
+    field = key + '_thread_ns'
+    if fault != 'in_time' and key in seen:
+      assert r[field] == cost
+    else:
+      assert field not in r
   if fault == 'in_time':
     assert calls == frame and seen == keys and r['continuous_checks_passed']
     assert r['max_work_ns'] == fe.PERIOD_NS - 1

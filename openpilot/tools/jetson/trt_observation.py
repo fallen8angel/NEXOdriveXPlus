@@ -465,19 +465,26 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
         if checking:
           self._instantiate = None
         # An interrupted enqueue must also end capture before close synchronizes.
-        if capturing:
-          try:
-            graph = cuda.stream_end_capture(self.stream)
-            if checked_graph_release and not _valid_cuda_handle(graph):
-              graph = None
-              self.cleanup_errors.append('Invalid FE CUDA graph after interrupted capture')
-          except Exception as error:
-            # A failed enqueue may fall back to plain inference, but FE
-            # must also prove that its interrupted capture was cleaned up.
-            if checked_graph_release:
-              self.cleanup_errors.append(f'stream_end_capture: {type(error).__name__}')
-        if graph is not None:
-          _release(self.cleanup_errors, graph_destroy, graph)
+        try:
+          if capturing:
+            try:
+              graph = cuda.stream_end_capture(self.stream)
+              if checked_graph_release and not _valid_cuda_handle(graph):
+                graph = None
+                self.cleanup_errors.append('Invalid FE CUDA graph after interrupted capture')
+            except Exception as error:
+              # A failed enqueue may fall back to plain inference, but FE
+              # must also prove that its interrupted capture was cleaned up.
+              if checked_graph_release:
+                self.cleanup_errors.append(f'stream_end_capture: {type(error).__name__}')
+          if graph is not None:
+            _release(self.cleanup_errors, graph_destroy, graph)
+        except (KeyboardInterrupt, SystemExit) as error:
+          # An interrupted native teardown has no reliable completion
+          # signal. Preserve cancellation and refuse to reuse this engine.
+          if checked_graph_release:
+            self.cleanup_errors.append(f'CUDA graph teardown: {type(error).__name__}')
+          raise
       self.graph_exec = executable
       return True
 

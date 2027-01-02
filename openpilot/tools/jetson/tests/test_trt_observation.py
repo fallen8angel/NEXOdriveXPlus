@@ -657,6 +657,50 @@ def test_fe_cleanup_failure_blocks_reusing_graph_or_recapturing(runtime, stage):
   assert not runtime.live
 
 
+@pytest.mark.parametrize('stage', ['end', 'destroy_after_enqueue', 'destroy_after_instantiate', 'destroy_after_success'])
+@pytest.mark.parametrize('cancel', [KeyboardInterrupt, SystemExit])
+def test_fe_cancelled_graph_teardown_cannot_approve_cleanup_or_retry(runtime, stage, cancel):
+  cuda = runtime.vendor.cudart
+  cuda.check = lambda status: None
+
+  def destroy(graph):
+    cuda._rt.cudaGraphDestroy = cuda.graph_destroy
+    cuda.graph_destroy(graph)
+    raise cancel('graph teardown interrupted')
+
+  original_end = cuda.stream_end_capture
+
+  def end(stream):
+    cuda.stream_end_capture = original_end
+    # Native capture has stopped but no handle was returned to the caller.
+    runtime.state['capturing'] = False
+    runtime.events.append('end')
+    raise cancel('graph teardown interrupted')
+
+  cuda._rt = SimpleNamespace(cudaGraphDestroy=destroy, cudaGraphExecDestroy=cuda.graph_exec_destroy)
+  if stage == 'end':
+    cuda.stream_end_capture = end
+    cuda._rt.cudaGraphDestroy = cuda.graph_destroy
+  if stage != 'destroy_after_success':
+    runtime.state['failure'] = ('instantiate' if stage == 'destroy_after_instantiate' else 'execute', 1)
+  engine = recovery.engine_class(runtime.vendor, checked_graph_release=True)(runtime.plan)
+  try:
+    with pytest.raises(cancel, match='graph teardown interrupted'):
+      engine.capture_graph()
+    assert engine.graph_exec is None
+    with pytest.raises(RuntimeError, match='CUDA resource cleanup failed'):
+      engine.capture_graph()
+    assert runtime.events.count('begin') == runtime.events.count('end') == 1
+  finally:
+    engine.close()
+    engine.close()
+  with pytest.raises(RuntimeError, match=cancel.__name__):
+    recovery.verify_cleanup(engine)
+  assert runtime.events.count('graph_destroy') == int(stage != 'end')
+  assert runtime.events.count('exec_destroy') == int(stage == 'destroy_after_success')
+  assert not runtime.live and not runtime.state['capturing']
+
+
 def test_failed_graph_retries_do_not_grow_cleanup_list(runtime, monkeypatch):
   engine = runtime.checked(runtime.plan)
   cuda = runtime.vendor.cudart
