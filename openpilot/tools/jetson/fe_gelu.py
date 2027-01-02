@@ -613,25 +613,28 @@ def _hash_block_bytes(narrow):
   return (64 if narrow else 256) * 1024
 
 
-def _input_hash(feeds, *, original=False, hash_progress=None, check_budget=None):
+def _reference_workspace():
+  """Private to one synchronous UINT8 oracle, never the Jetlink candidate."""
+  import numpy as np
+  table = np.arange(256, dtype=np.float16).view(np.uint16)
+  if table.shape != (256,):
+    raise ValueError('Incomplete FE reference camera table')
+  table.flags.writeable = False
+  # Bound conversion and intp indices to 60 KiB on 64-bit. A full
+  # lookup overwrites the indices before use, including on the next row.
+  scratch = np.empty(6144, np.uint16)
+  index_bytes = bytearray(scratch.size * np.dtype(np.intp).itemsize)
+  indices = np.ndarray(scratch.size, np.intp, buffer=index_bytes)
+  # A full view and the short tail must share the same ndarray base.
+  return table, table.take, scratch, index_bytes, indices[:]
+
+
+def _input_hash(feeds, *, original=False, hash_progress=None, check_budget=None, workspace=None):
   """Hash every tensor as supplied to the candidate, before it can be overwritten."""
   import numpy as np
   digest = hashlib.sha256()
   if original:
-    # Build the reference table independently from Jetlink's candidate LUT.
-    # Reuse 6144 uint16 results and intp indices across both cameras.
-    # This avoids an implicit intp allocation per take within 60 KiB on 64-bit.
-    table = np.arange(256, dtype=np.float16).view(np.uint16)
-    # As for the candidate, wrap is safe only for a complete byte domain.
-    if table.shape != (256,):
-      raise ValueError('Incomplete FE reference camera table')
-    scratch = np.empty(6144, np.uint16)
-    # Reuse the idle index storage for an exact copy of one constant
-    # block. It never aliases the converted words or the candidate LUT.
-    index_bytes = bytearray(scratch.size * np.dtype(np.intp).itemsize)
-    indices = np.ndarray(scratch.size, np.intp, buffer=index_bytes)
-    full_index = indices[:]
-    lookup = table.take
+    table, lookup, scratch, index_bytes, indices = _reference_workspace() if workspace is None else workspace
   for name, value in sorted(feeds.items()):
     image = original and name in ('img', 'big_img')
     if not value.flags.c_contiguous or value.dtype != (np.uint8 if image else np.float16):
@@ -659,8 +662,8 @@ def _input_hash(feeds, *, original=False, hash_progress=None, check_budget=None)
             scratch.fill(table[part[0]])
             memoryview(index_bytes)[:part.size] = part
           else:
-            full_index[:] = part
-            lookup(full_index, out=scratch, mode='wrap')
+            indices[:] = part
+            lookup(indices, out=scratch, mode='wrap')
         digest.update(scratch)
         if check_budget is not None:
           check_budget()

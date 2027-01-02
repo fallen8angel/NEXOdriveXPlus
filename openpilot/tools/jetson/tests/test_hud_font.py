@@ -955,17 +955,28 @@ def test_decoder_releases_discarded_strip_before_allocating_next(monkeypatch):
   assert released == [123]
 
 
-@pytest.mark.parametrize('fault', ['none', 'changed', 'short', 'trailing', 'close'])
+@pytest.mark.parametrize('fault', ['none', 'changed', 'short', 'trailing', 'close', 'verify_count', 'decode_count'])
 def test_bitmap_stream_bounds_reads_and_rechecks_before_decoding(monkeypatch, fault):
   from io import BytesIO
   data = atlas._BITMAP.read_bytes()
   ffi = _bitmap_raylib().ffi
   opened, sizes = [], []
+  blocks = [[], []]
 
   class Tracked(BytesIO):
     def read(self, size=-1):
       sizes.append(size)
       return super().read(size)
+
+    def readinto(self, dest):
+      sizes.append(len(dest))
+      phase = len(opened) - 1
+      blocks[phase].append(dest.obj)
+      n = super().readinto(dest)
+      # The final bytes are correct, but a short count must still fail.
+      if self.tell() == len(data) and fault == ('verify_count', 'decode_count')[phase]:
+        return n - 1
+      return n
 
   def reopen(mode):
     assert mode == 'rb'
@@ -983,12 +994,15 @@ def test_bitmap_stream_bounds_reads_and_rechecks_before_decoding(monkeypatch, fa
   monkeypatch.setattr(atlas, '_BITMAP', NS(open=reopen))
   monkeypatch.setattr(atlas, '_bitmap_decoder', lambda: None)
   rows = atlas._bitmap_source(ffi)
+  if fault == 'verify_count':
+    assert rows is None and len(opened) == 1 and opened[0].closed
+    return
   assert rows is not None and opened[0].closed
   if fault in ('changed', 'short'):
     monkeypatch.setattr(atlas.zlib, 'decompressobj', lambda: pytest.fail('Unverified data reached zlib'))
     with pytest.raises(ValueError):
       next(rows)
-  elif fault == 'trailing':
+  elif fault in ('trailing', 'decode_count'):
     with pytest.raises(ValueError):
       for _ in rows:
         pass
@@ -997,6 +1011,11 @@ def test_bitmap_stream_bounds_reads_and_rechecks_before_decoding(monkeypatch, fa
     rows.close()
   else:
     assert sum(row.nbytes for row in rows) == 11940*32 + atlas.WIDTH*atlas.HEIGHT//2
+    verify, decode = blocks
+    assert len(verify) == len(decode) == 1 + len(atlas._strip_tops())
+    assert all(block is verify[0] for block in verify)
+    assert len(decode[0]) < len(decode[1]) <= 65536
+    assert all(block is decode[1] for block in decode[1:])
   assert all(0 < size <= 65536 for size in sizes)
   assert len(opened) == 2 and all(stream.closed for stream in opened)
 

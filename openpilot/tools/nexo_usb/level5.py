@@ -7406,6 +7406,7 @@ def bulk_io(ids, secret, opener=bulk_endpoints):
           # A timeout between frames belongs to the new slot, not the last reply.
           roundtrip.started_ns = started
           transfer.stage = roundtrip.stage = stage
+          return deadline
 
         def transfer(seq, packet, until, after_write=None):
           nonlocal deadline
@@ -7730,7 +7731,7 @@ def bulk_stream(control, secret, planes, check, reference, journal):
 
     first = worst = verify_peak = post_write_peak = None
     warm_digest = None
-    missed = skipped = slow = 0
+    missed = skipped = slow = end = 0
     for i in range(-PANEL_WARMUPS, count+1):
       seq = i + PANEL_WARMUPS + 1
       if i <= 0:
@@ -7742,16 +7743,20 @@ def bulk_stream(control, secret, planes, check, reference, journal):
         exchange.progress('wait', wait_entry)
         home_wait(released)
       awake = time.perf_counter_ns()
-      exchange.progress('guard', awake)
+      until = released + OUTAGE_MS*1_000_000
+      # The previous reply's idle deadline still applies until dispatch.
+      # Check every slot here, including those not retained as timing peaks.
+      preparing = min(until, exchange.progress('guard', awake))
+      require(end <= wait_entry <= awake and released <= awake < preparing, 'Abandoned bulk session during wake')
       guard_queue = home_runqueue_ns(queue_fd) if queue_fd is not None else None
       cpu = time.thread_time_ns()
       check()
       guard_cpu = time.thread_time_ns()-cpu
       checked = time.perf_counter_ns()
+      require(awake <= checked < preparing, 'Abandoned bulk session during guard')
       exchange.progress('pack', checked)
       pack_queue = home_runqueue_ns(queue_fd) if queue_fd is not None else None
       cpu = time.thread_time_ns()
-      until = released + OUTAGE_MS*1_000_000
       journal.update(phase='bulk', frame=i, completed=max(0, i), matched=max(0, i), misses=missed, skipped=skipped,
                      wake_ns=awake-released, guard_ns=checked-awake)
       if i >= 0:
@@ -7761,6 +7766,7 @@ def bulk_stream(control, secret, planes, check, reference, journal):
       pack_cpu = time.thread_time_ns()-cpu
       send_queue = home_runqueue_ns(queue_fd) if queue_fd is not None else None
       sent = time.perf_counter_ns()
+      require(checked <= sent < preparing, 'Abandoned bulk session during pack')
       try:
         reply = exchange(seq, packet, until, after_write if i >= 0 else None)
       except Exception:

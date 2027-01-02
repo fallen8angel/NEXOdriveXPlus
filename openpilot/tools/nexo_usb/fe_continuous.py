@@ -102,6 +102,7 @@ class _FileRows:
 
   def bind(self, digest, frames):
     self.history.stream.flush()
+    self.history.check_budget()
     checks = io.BytesIO()
     for index in range(frames):
       if index % 32 == 0:
@@ -111,6 +112,7 @@ class _FileRows:
       # Do not read another row after a slow read or checksum.
       self.history.check_budget()
       digest.update(row)
+      self.history.check_budget()
       checks.write(hashlib.sha256(row).digest())
       self.history.check_budget()
     # Publish only after all rows (including the final EOF check) have been checked.
@@ -180,6 +182,7 @@ def _records(spec, frames, run, *, check_budget=None):
   # reference and parallel comparison retain their materialized camera feeds.
   source, inputs = fe.recurrent_buffers(spec, original=True, borrow_images=True)
   state, packed = _feedback(spec)
+  workspace = fe._reference_workspace()
   for image, controls in _stimuli(spec, frames):
     state[:12] = controls
     # The original image digest also checks each normalization block.
@@ -193,7 +196,7 @@ def _records(spec, frames, run, *, check_budget=None):
     del image
     if check_budget is not None:
       check_budget()
-    normalized = bytes.fromhex(fe._input_hash(inputs, original=True, check_budget=check_budget))
+    normalized = bytes.fromhex(fe._input_hash(inputs, original=True, check_budget=check_budget, workspace=workspace))
     expected = run(fe._readonly_feeds(inputs))
     validate_outputs(expected, {'outputs': (1, 2576)}, {'outputs': np.float16})
     # Freeze the exact words used for feedback before yielding a reusable backend buffer.

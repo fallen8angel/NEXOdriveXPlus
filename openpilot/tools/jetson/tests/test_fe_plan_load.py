@@ -370,6 +370,7 @@ def test_fe_load_checkpoints_before_next_allocation(runtime, blocked):  # noqa: 
                                     'host_on_device', 'device_on_host', 'mask_on_device', 'bind_none', 'bind_zero', 'bind_one',
                                     'address_shift', 'address_lost', 'address_float', 'address_output',
                                     'vectorized', 'nonlinear', 'host_location', 'wide', 'components', 'padded', 'wrong_shape',
+                                    'count_float', 'shape_bool', 'shape_float', 'output_shape_float',
                                     'shift_reset', 'lose_reset', 'replace_host', 'shift_device', 'lost_binding', 'lose_stream'))
 def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # noqa: F811
   from openpilot.tools.jetson import nexo_n16_candidate_supervisor as supervisor, trt_observation
@@ -483,6 +484,18 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
     verified.context.get_tensor_strides = lambda n: (1, 1, 256, 2)
   elif fault == 'wrong_shape':
     verified.context.get_tensor_shape = lambda n: (1, 2)
+  elif fault == 'count_float':
+    native.num_io_tensors = 7.0
+  elif fault in ('shape_bool', 'shape_float', 'output_shape_float'):
+    # Python equality alone accepts True for a batch of one and 2576.0 for an output width.
+    target = 'outputs' if fault == 'output_shape_float' else 'img'
+    shape = verified.context.get_tensor_shape
+    changed = list(shape(target))
+    if fault == 'shape_bool':
+      changed[0] = True
+    else:
+      changed[-1] = float(changed[-1])
+    verified.context.get_tensor_shape = lambda n: changed if n == target else shape(n)
 
   def available():
     if 'context' not in r.events:
@@ -677,7 +690,7 @@ def test_fe_budget_before_native_allocations(runtime, monkeypatch, fault):  # no
       assert r.events.count('malloc') == 1 and 'host_alloc' not in r.events
     elif fault in ('stream_pressure', 'stream_duplicate'):
       assert r.events == ['context', 'stream_create', 'stream_destroy']
-    elif fault in ('low_buffers', 'padded', 'wrong_shape'):
+    elif fault in ('low_buffers', 'padded', 'wrong_shape', 'shape_bool', 'shape_float', 'output_shape_float'):
       assert r.events == ['context']
     else:
       assert not r.events

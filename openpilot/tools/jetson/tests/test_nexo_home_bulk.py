@@ -2481,6 +2481,68 @@ def test_bulk_watchdog_between_slots(monkeypatch, case):
       assert exchange.stage == 'dispatch'
 
 
+@pytest.mark.parametrize('stage', ['wake', 'guard', 'pack'])
+@pytest.mark.parametrize('delay', [-1, 0, 201_999_999, 202_000_000, 250_000_000])
+def test_bulk_checks_preparation_even_on_non_peak_frames(monkeypatch, planes, stage, delay):
+  # Frame 1 holds the peaks. A reversed clock on frame 2 can otherwise
+  # disappear from the report, including after input preparation.
+  now, sent, prepared = [0], [], []
+  images = hashlib.sha256()
+  output = np.zeros(2576, np.float16)
+  target = bench.PANEL_WARMUPS + 2
+
+  @contextmanager
+  def opener(ids):
+    yield SimpleNamespace()
+
+  def wait(scheduled):
+    now[0] = scheduled + (delay if stage == 'wake' and len(sent) == target else 0)
+
+  def guard():
+    if stage == 'guard' and len(sent) == target:
+      now[0] += delay
+
+  original = bench.BulkInputs.fill
+  def fill(self, index, hidden):
+    prepared.append(index)
+    packet = original(self, index, hidden)
+    if stage == 'pack' and index == 2:
+      now[0] += delay
+    return packet
+
+  def send(stream, secret, kind, seq, packet, *, timeout):
+    sent.append(seq)
+    if bench.PANEL_WARMUPS < seq <= target+1:
+      images.update(packet[:bench.IMAGE_SIZE])
+
+  def receive(stream, secret, kind, seq, maximum, *, timeout):
+    if seq == 0:
+      return b'bulk-1'
+    if seq == target+2:
+      return images.digest()
+    now[0] += 2_000_000 if seq == target else 1_000_000
+    return bench.bridge_reply(output, 500_000, 0)
+
+  monkeypatch.setattr(bench, 'time', SimpleNamespace(perf_counter_ns=lambda: now[0], thread_time_ns=lambda: 0))
+  monkeypatch.setattr(bench, 'home_wait', wait)
+  monkeypatch.setattr(bench.BulkInputs, 'fill', fill)
+  monkeypatch.setattr(bench, 'bulk_io', lambda ids, key, start=bench.bulk_io: start(ids, key, opener))
+  monkeypatch.setattr(bench, 'usb_send', send)
+  monkeypatch.setattr(bench, 'usb_receive', receive)
+  monkeypatch.setattr(bench, 'SOAK_FRAMES', 2)
+  # Frame 1 took 2 ms. The idle watchdog expires 202 ms into frame 2.
+  rejected = delay < 0 or delay >= 202_000_000
+  with pytest.raises(RuntimeError, match='Abandoned bulk session') if rejected else nullcontext():
+    data = bench.bulk_stream(None, bytes(32), planes, guard, [output.tobytes()]*3, {})
+    if delay:
+      assert data['misses'] == 1 and data['skipped'] == 4
+    else:
+      assert data['misses'] == data['skipped'] == 0
+      assert all(row['frame'] == 1 for key, row in data['trace'].items() if key != 'first')
+  assert prepared == ([0, 1] if rejected and stage != 'pack' else [0, 1, 2])
+  assert sent == list(range(1, target + (1 if rejected else 3)))
+
+
 @pytest.mark.parametrize('case', ['next_reset', 'first_photo', 'late_reset', 'late_guard', 'invalid_service',
                                   'masked_service_reset', 'masked_service_first', 'masked_service_steady',
                                   'tag_reset', 'tag_first', 'tag_steady', 'tag_exact',

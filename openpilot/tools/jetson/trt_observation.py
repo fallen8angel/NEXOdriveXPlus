@@ -230,7 +230,8 @@ def _fe_load_layout(native, trt, spec, on_fe_load=None):
   if type(auxiliary) is not int or auxiliary != 0:
     raise ValueError('Unexpected FE auxiliary stream count')
   shapes = {**spec.input_shapes, **spec.output_shapes}
-  if len(spec.input_shapes) != 6 or len(spec.output_shapes) != 1 or len(shapes) != 7 or native.num_io_tensors != 7:
+  count = getattr(native, 'num_io_tensors', None)
+  if len(spec.input_shapes) != 6 or len(spec.output_shapes) != 1 or len(shapes) != 7 or type(count) is not int or count != 7:
     raise ValueError('Unexpected FE load tensor count')
   layout = {}
   for i in range(7):
@@ -356,7 +357,10 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
         # Abort before the first CUDA buffer allocation if the context needs
         # padded storage. Keep the independent post-registration audit too.
         for name, shape in layout.items():
-          if tuple(self.context.get_tensor_shape(name)) != shape:
+          # Require the same integer dimensions as the reloaded engine.
+          # Numeric equality alone lets booleans and floats through.
+          actual = tuple(self.context.get_tensor_shape(name))
+          if any(type(d) is not int for d in actual) or actual != shape:
             raise ValueError('Unexpected FE execution context shape')
           check_dense_strides(self.context, name, shape)
       self.graph_exec, self.stream = None, None

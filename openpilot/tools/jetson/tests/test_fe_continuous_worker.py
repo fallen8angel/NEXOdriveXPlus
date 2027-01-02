@@ -866,3 +866,64 @@ def test_reference_uniform_run_keeps_exact_bytes_and_checks(monkeypatch):
   monkeypatch.setattr(np, 'empty', make)
   assert fe._input_hash(raw, original=True, check_budget=lambda: checks.append(1)) == expected
   assert len(checks) == 9 and len(fill_calls) == 3
+
+
+def test_reference_scratch_lifetime(small_spec, monkeypatch):  # noqa: F811
+  # Interleave two generators. Reuse allocations, never normalized pixels or feedback.
+  def predict(_):
+    return {'outputs': np.zeros((1, 2576), np.float16)}
+
+  expected = tuple(history._records(small_spec, 9, predict))
+  empty = np.empty
+  buffers = []
+
+  def track(shape, dtype=float, *args, **kwargs):
+    dest = empty(shape, dtype, *args, **kwargs)
+    if shape == 6144 and dtype == np.uint16:
+      buffers.append(dest)
+    return dest
+
+  monkeypatch.setattr(np, 'empty', track)
+  first, second = (history._records(small_spec, 9, predict) for _ in range(2))
+  for i, row in enumerate(expected):
+    assert next(first) == row
+    assert next(second) == row
+    assert len(buffers) == 2 and not np.shares_memory(*buffers)
+    for buffer in buffers:
+      buffer.fill(65535 - i)
+
+
+@pytest.mark.parametrize('stage', ['after_flush', 'aggregate', 'row'])
+@pytest.mark.parametrize('stamp', [9, 99, 100])
+def test_preflight_checks_every_hash_boundary(tmp_path, small_spec, monkeypatch, stage, stamp):  # noqa: F811
+  now = 10
+  events = []
+  def mark(name):
+    nonlocal now
+    events.append(name)
+    now = stamp if name == stage else 99
+
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+  monkeypatch.setattr(fe, 'require_reserve', lambda: mark('memory'))
+  with closing(history.ContinuousHistory(tmp_path, fe.PACED_FRAMES * fe.PERIOD_NS + 100)) as saved:
+    row = bytes(history._ROW_BYTES)
+    saved.stream.write(row)
+    saved.stream.flush()
+    rows = history._FileRows(saved)
+    monkeypatch.setattr(saved.stream, 'flush', lambda: mark('after_flush'))
+    aggregate = hashlib.sha256()
+    def update(data):
+      aggregate.update(data)
+      mark('aggregate')
+    def sha(data):
+      mark('row')
+      return hashlib.sha256(data)
+    monkeypatch.setattr(history, 'hashlib', SimpleNamespace(sha256=sha))
+    digest = SimpleNamespace(update=update, digest=aggregate.digest)
+    if stamp == 99:
+      assert rows.bind(digest, 1) == hashlib.sha256(row).digest()
+      assert rows.checks == hashlib.sha256(row).digest()
+    else:
+      with pytest.raises(fe.ContinuousBudgetError):
+        rows.bind(digest, 1)
+      assert events[-1] == stage and rows.checks == b''

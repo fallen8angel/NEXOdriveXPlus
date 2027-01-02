@@ -462,6 +462,60 @@ def test_cleanup_releases_navi_and_snapshot_even_if_transport_close_fails(sessio
   assert calls == ['closed'] and not display.SNAPSHOT.exists()
 
 
+@pytest.mark.parametrize('split', [31, 32, 33, -1])
+@pytest.mark.parametrize('expiry', [False, True])
+def test_hud_partial_poll_preserves_message_and_idle_deadline(session, monkeypatch, split, expiry):
+  # A single 100 ms poll ended with just the 32 byte header on loopback.
+  # Exercise the pinned stream parser and the actual display receive loop.
+  monkeypatch.syspath_prepend(str(Path(os.environ['CARROT_JETSON']) / 'third_party/jetlink'))
+  from jetlink.transport import base
+  from openpilot.tools.jetson import ncm_server
+  from openpilot.selfdrive.modeld.jetlink.protocol import pack_header
+
+  host, _ = session
+  now = 0.
+  host.clock, host.last_activity = lambda: now, now
+  host.handle(message(Msg.HELLO_REQ, value={'client': {'name': 'nexo-ncm-display'}}))
+  body = snapshot_packet(json.dumps(snapshot()).encode(), 'a' * 32)
+  packet = pack_header(Msg.HUD, 2, len(body)) + body
+  boundary = len(packet[:split])
+  position = 0
+  accepted = []
+  clock = SimpleNamespace(monotonic=host.clock)
+  monkeypatch.setattr(base, 'time', clock)
+  monkeypatch.setattr(ncm_server, 'time', clock)
+  monkeypatch.setattr(display, 'publish', lambda state, **kw: accepted.append(state))
+
+  def read(dest, timeout):
+    nonlocal now, position
+    if accepted:
+      raise EOFError
+    assert host.last_seq == 1 and host.last_activity == 0. and not display.SNAPSHOT.exists()
+    if position == boundary:
+      assert now == .1 and host.t.rx.available == boundary
+      now = display.IDLE_TIMEOUT if expiry else .125
+    stop = boundary if position < boundary else len(packet)
+    part = packet[position:min(stop, position + len(dest))]
+    assert part
+    dest[:len(part)] = part
+    position += len(part)
+    if position == boundary:
+      now += timeout
+    return len(part)
+
+  with socket.socket() as sock:
+    host.t = ncm_server.transport_class()(sock)
+    host.t._read_into = read
+    with pytest.raises(TimeoutError if expiry else EOFError):
+      display.receive_session(host, base.LinkTimeout)
+    if expiry:
+      assert not accepted and host.last_seq == 1 and host.last_activity == 0. and not display.SNAPSHOT.exists()
+    else:
+      assert accepted == ['connected'] and host.last_hud_seq == 2 and host.last_activity == .125
+      assert json.loads(display.SNAPSHOT.read_text())['session'] == 'a' * 32
+      assert host.t.rx.available == 0
+
+
 @pytest.mark.parametrize('handshake', [False, True])
 @pytest.mark.parametrize('arrival', ['next_poll', 'just_before', 'deadline'])
 def test_display_message_after_idle_poll_obeys_original_deadline(session, monkeypatch, handshake, arrival):

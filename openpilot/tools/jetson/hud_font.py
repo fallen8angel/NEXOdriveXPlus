@@ -665,6 +665,7 @@ def _bitmap_source(ffi, *, borrow_strips=False):
   path = _BITMAP
   prefix = hashlib.sha256()
   checks = []
+  block = memoryview(bytearray(65536))
   try:
     with path.open('rb') as stream:
       for _ in range(1 + len(_strip_tops())):  # metrics followed by alpha strips
@@ -672,8 +673,8 @@ def _bitmap_source(ffi, *, borrow_strips=False):
         size = int.from_bytes(header, 'little')
         if len(header) != 4 or not 0 < size <= 65536 - 4:
           return None
-        payload = stream.read(size)
-        if len(payload) != size:
+        payload = block[:size]
+        if stream.readinto(payload) != size:
           return None
         prefix.update(header)
         prefix.update(payload)
@@ -723,11 +724,20 @@ def _bitmap_rows(data, *, native=None, checks=None, borrow_strips=False):
       else:
         # Never pass bytes from a replaced or modified file to either decoder.
         size, expected = checks[i]
-        raw = data.read(4+size)
-        prefix.update(raw)
-        if len(raw) != 4+size or prefix.digest() != expected:
+        # Keep the largest output (metrics) paired with its smaller
+        # input. After that, both decoders consume each alpha strip
+        # synchronously so all strips can share a 64 KiB input buffer.
+        if i == 0:
+          block = memoryview(bytearray(4+size))
+        elif i == 1:
+          block = memoryview(bytearray(65536))
+        raw = block[:4+size]
+        if data.readinto(raw) != 4+size:
           raise ValueError('Changed FE bitmap strip')
-        chunk = memoryview(raw)[4:]
+        prefix.update(raw)
+        if prefix.digest() != expected:
+          raise ValueError('Changed FE bitmap strip')
+        chunk = raw[4:]
       if ctx:
         # Only the synchronous atlas uploader releases each alpha strip
         # before requesting the next. Keep metrics and all ordinary
@@ -744,6 +754,7 @@ def _bitmap_rows(data, *, native=None, checks=None, borrow_strips=False):
         if native[2](ctx, source.ctypes.data, size, out.ctypes.data, n, ct.byref(used), None) or used.value != size:
           raise ValueError('Invalid FE bitmap strip')
         digest.update(out)
+        del source
         yield out
         del out
       else:
