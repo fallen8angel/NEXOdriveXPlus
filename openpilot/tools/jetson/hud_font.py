@@ -34,13 +34,23 @@ PIXEL_STATE = (0x88ED, 0x88EF, 0x0D02, 0x0D03, 0x0D04, 0x0CF2, 0x0CF3, 0x0CF4,
                0x806B, 0x806C, 0x806D, 0x806E)
 
 
+# libGL dispatches each call through the calling thread's current context.
+# Share only the completed ctypes bindings, never the context or its capabilities.
+_bound_gl = None
+
+
 def _desktop_gl():
-  gl = ct.CDLL('libGL.so.1')
+  global _bound_gl
+  gl = _bound_gl
   u, i, p = ct.c_uint, ct.c_int, ct.c_void_p
-  gl.glGetString.argtypes, gl.glGetString.restype = [u], ct.c_char_p
+  if gl is None:
+    gl = ct.CDLL('libGL.so.1')
+    gl.glGetString.argtypes, gl.glGetString.restype = [u], ct.c_char_p
   match = re.match(rb'^(\d+)\.(\d+)\b', gl.glGetString(0x1F02) or b'')
   if not match or tuple(map(int, match.groups())) < (4, 5):
     return None  # Requires desktop direct state access, never GLES or a missing context.
+  if gl is _bound_gl:
+    return gl
   gl.glGetError.argtypes, gl.glGetError.restype = [], u
   for name, args in (
     ('glGetIntegerv', [u, p]), ('glGetTextureParameteriv', [u, u, p]),
@@ -52,6 +62,7 @@ def _desktop_gl():
   ):
     fn = getattr(gl, name)
     fn.argtypes, fn.restype = args, None
+  _bound_gl = gl
   return gl
 
 

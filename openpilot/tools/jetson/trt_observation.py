@@ -416,6 +416,9 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
       self._owned_stream = self.stream
 
     def capture_graph(self):
+      if checked_graph_release:
+        # Check before the cached-handle shortcut as well as a new capture.
+        verify_cleanup(self)
       if self.graph_exec is not None:
         return True
       if self._instantiate is None:
@@ -445,7 +448,11 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
           checking = True
           guard()
           checking = False
-      except (MemoryError, _InvalidGraph):
+      except (MemoryError, _InvalidGraph, KeyboardInterrupt, SystemExit):
+        # A failed native allocation, invalid handle or cancellation can
+        # precede either admission guard. Only ordinary CUDA errors retry.
+        if checked_graph_release:
+          self._instantiate = None
         raise
       except Exception:
         if checking:

@@ -445,19 +445,18 @@ def recurrent_stimuli(spec, frames):
       # The first image is always overwritten. Before using packed PCG64
       # words for this FE shape, verify the installed NumPy's entire byte
       # stream for that image and its final position, including advance().
-      # Drop the original buffer before drawing a second camera pair.
-      if i == 0 and shape == (2, 6, 128, 256) and type(rng.bit_generator) is np.random.PCG64:
-        expected = hashlib.sha256(image).digest()
+      # Compare each packed word directly in 16 KiB blocks. Only this
+      # local generator check changes. Replay fingerprints cover all inputs.
+      if i == 0 and shape == (2, 6, 128, 256) and type(rng.bit_generator) is np.random.PCG64 and image.flags.c_contiguous:
         words = image.size // 8
-        del image
         probe = np.random.PCG64(2019)
-        image = probe.random_raw(words).view(np.uint8).reshape(shape)
+        matches = all(np.array_equal(row, probe.random_raw(row.size)) for row in image.view(np.uint64).reshape(-1, 2048))
         skip = np.random.PCG64(2019)
         skip.advance(words)
         state = rng.bit_generator.state
-        if (state['has_uint32'] == 0 and state['state'] == probe.state['state'] == skip.state['state']
-            and hashlib.sha256(image).digest() == expected):
+        if matches and state['has_uint32'] == 0 and state['state'] == probe.state['state'] == skip.state['state']:
           stride = words
+        del probe, skip
     if i % 5 == 0:
       image.fill((i * 17) % 256)
     controls = np.zeros(12, np.float32)
@@ -1481,7 +1480,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     result['max_work_ns'] = max(result['max_work_ns'], early + elapsed)
 
   def stop_incomplete(elapsed, early):
-    # A deadline miss after dispatch proves at least this much work. A
+    # A deadline miss proves at least this much work. A
     # backward clock does not. Neither is a completion or a completion gap.
     if early + elapsed >= PERIOD_NS:
       record_work(elapsed, early)
@@ -1528,7 +1527,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     prepared[key] = stamp - slot
     if stamp < last or stamp - origin >= PERIOD_NS:
       result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=max(0, min(stamp, slot) - origin))
-      raise Finished
+      stop_incomplete(max(0, stamp - slot), result['early_setup_ns'])
 
   def step(feeds, wanted, data, *, stimulus=None):
     nonlocal previous, count, requests, resets, wait_offset, copy_interval, cast_peak, hash_peak
@@ -1547,7 +1546,6 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     # comparison. Charge the part before the slot too, excluding the planned
     # wait. All work after the slot (including oversleep) is already charged.
     early = 0 if previous is None else max(0, min(now, slot) - previous)
-    # Only account for a partial frame once dispatch has succeeded.
     # A backward sample can otherwise disappear inside the next sleep.
     earliest = start if previous is None else previous
     if independent:
@@ -1578,7 +1576,9 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
     if dispatched < checked or not slot <= dispatched < deadline:
       result.update(late=1, timing_failure_frame=count + 1, early_setup_ns=early, ready_offset_ns=now - slot,
                     dispatch_offset_ns=dispatched - slot)
-      raise Finished
+      # A failed dispatch has no completion. Keep the measured lower
+      # bound, including a late pre-sleep check even if the clock recedes.
+      stop_incomplete(max(0, max(checked, dispatched) - slot), early)
     hash_start = launched = hashed = finished = last_io = None
     request_times = {}
     last_request = dispatched

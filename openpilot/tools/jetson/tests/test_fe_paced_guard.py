@@ -27,7 +27,7 @@ def simulate_readback(mark, inputs):
 
 
 def play(monkeypatch, at, *, prepare=0, hashing=0, upload=0, engine=0, check=0, skipped=0, calls=None, runtime=12 * MS,
-         audit=0, after_compare=0, terminal=0, panel_skew=None, preempt=0, waits=None, change=None):
+         audit=0, after_compare=0, terminal=0, panel_skew=None, preempt=0, waits=None, change=None, oversleep=0):
   now = completed = interruption = 0
   feeds = {'img': np.zeros(1, np.float16)}
   output = np.zeros((1, 2576), np.float16)
@@ -40,7 +40,7 @@ def play(monkeypatch, at, *, prepare=0, hashing=0, upload=0, engine=0, check=0, 
     nonlocal now
     if waits is not None:
       waits.append(round(seconds * 1e9))
-    now += round(seconds * 1e9)
+    now += round(seconds * 1e9) + (oversleep if completed + 1 == at else 0)
 
   def sequence(contract, spec, step, *, original):
     nonlocal now, interruption
@@ -141,11 +141,11 @@ def test_early_preparation_exhausts_same_frame_budget(monkeypatch, frame, delays
   assert report['timing_failure_frame'] == frame and report['io_readbacks'] == frame - 1 + finished
   assert report['early_setup_ns'] == min(38 * MS, delays['prepare'])
   assert report[last + '_offset_ns'] == offset * MS
-  if last == 'dispatch':  # No work started in this slot.
-    assert report['max_slot_ns'] == report['max_work_ns'] == 12 * MS
-  else:
-    assert report['max_slot_ns'] == offset * MS
-    assert report['max_work_ns'] == report['early_setup_ns'] + offset * MS
+  # A failed dispatch still consumed the preparation time (38 + 22 ms).
+  assert report['max_slot_ns'] == offset * MS
+  assert report['max_work_ns'] == report['early_setup_ns'] + offset * MS
+  if last == 'dispatch':
+    assert 'hash_offset_ns' not in report and 'launch_offset_ns' not in report
   if not finished:
     assert report['outputs']['frames'] == frame - 1
     assert report['max_gap_ns'] == (fe.PERIOD_NS if frame > 2 else 0)
@@ -305,10 +305,27 @@ def test_preemption_between_ready_and_wait_never_replays_stale_sleep(monkeypatch
   assert report['early_setup_ns'] == 38 * MS
   assert report['wait_offset_ns'] == report['dispatch_offset_ns'] == preempt - 38 * MS
   if preempt >= fe.PERIOD_NS:
+    assert report['max_work_ns'] == preempt and report['max_slot_ns'] == preempt - 38 * MS
     assert calls == [1] and 'hash_offset_ns' not in report and 'end_offset_ns' not in report
   else:
     assert calls == [1, 2] and report['max_work_ns'] == preempt + 12 * MS
     assert report['end_offset_ns'] == preempt - 26 * MS
+
+
+@pytest.mark.parametrize(('frame', 'prepare', 'delay'), [
+  (1, 63 * MS, 0),
+  (149, 691_730, fe.PERIOD_NS - 691_730),
+  (436, 691_730, 64_114_480),
+  (9001, 0, 51 * MS),
+])
+def test_missed_dispatch_charges_elapsed_work_without_completion(monkeypatch, frame, prepare, delay):
+  calls = []
+  r = play(monkeypatch, frame, prepare=prepare, oversleep=delay, calls=calls)
+  assert r['late'] == 1 and r['timing_failure_frame'] == frame and not fe.paced_passed(r)
+  assert r['max_work_ns'] == prepare + delay
+  assert r['max_slot_ns'] == (prepare if frame == 1 else delay)
+  assert r['max_gap_ns'] == (0 if frame == 1 else fe.PERIOD_NS)
+  assert len(calls) == frame - 1 and 'end_offset_ns' not in r
 
 
 @pytest.mark.parametrize(('frame', 'prepare', 'preempt', 'runtime'), [

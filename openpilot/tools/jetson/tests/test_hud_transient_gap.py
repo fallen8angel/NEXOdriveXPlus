@@ -71,15 +71,33 @@ def test_12ms_deadline_abandons_partial_stream_but_hud_writer_resumes():
     assert tx.status['hud_send_ms'] >= 40
 
 
-def test_latest_unsent_snapshot_replaces_old_without_reordering_or_unbounded_queue():
+@pytest.mark.parametrize('preempted', [False, True])
+def test_latest_unsent_snapshot_replaces_old_without_reordering_or_unbounded_queue(preempted):
   with tcp_pair() as (original, peer):
     tx = hud_tx.HudTx(original)
     for seq in range(1, 101):
       tx.send(Msg.HUD, seq, [packet()])
     assert len(tx.queue) == 1 and tx.status['tx_coalesced'] == 99
+    deadline = time.monotonic() + .1
+    if preempted:
+      # Lose the first 12 ms pump budget before it can dequeue anything.
+      def interrupted():
+        tx.clock = time.monotonic
+        start = time.monotonic()
+        time.sleep(.013)
+        return start
+      tx.clock = interrupted
     tx.pump()
-    assert peer.recv(.1).seq == 100
-    assert tx.last_hud_seq == 100
+    if preempted:
+      assert len(tx.queue) == 1 and tx.last_hud_seq is None
+    # The writer is nonblocking. Include subsequent ticks in the same
+    # 100 ms limit instead of assuming one pump always wrote the packet.
+    while not tx.idle and time.monotonic() < deadline:
+      tx.pump()
+    remaining = deadline - time.monotonic()
+    assert tx.idle and remaining > 0 and tx.status['tx_dropped'] == 0
+    assert peer.recv(remaining).seq == 100
+    assert tx.last_hud_seq == 100 and tx.status['tx_coalesced'] == 99
 
 
 def test_partial_expiry_closes_but_unsent_expiry_drops_and_retains_connection():

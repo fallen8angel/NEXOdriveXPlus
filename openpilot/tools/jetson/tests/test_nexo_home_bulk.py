@@ -870,6 +870,42 @@ def test_bulk_ffs_tag_keeps_absolute_deadline(monkeypatch, start, end):
   assert calls == ['tag'] * (start < until) + ['send'] * valid
 
 
+@pytest.mark.parametrize('edge', ['tag_write', 'write_write', 'write_read', 'read_read'])
+@pytest.mark.parametrize('delta', [-1, 0, 1])
+def test_bulk_ffs_checks_time_between_fragments(monkeypatch, edge, delta):
+  # A second fragment can finish on time even though it began before
+  # the previous one completed. It must not touch either descriptor.
+  stream = bench.bulk_ffs(1, 2)
+  stream.frame_until = 50_000_000
+  now, calls = 10, []
+  buf = memoryview(bytearray(16))
+
+  def io(fd, bufs):
+    nonlocal now
+    calls.append(fd)
+    now = 30 if len(calls) == 1 else 40
+    return bufs[0].nbytes
+
+  monkeypatch.setattr(bench, 'time', SimpleNamespace(perf_counter_ns=lambda: now))
+  monkeypatch.setattr(bench, 'os', SimpleNamespace(readv=io, writev=io))
+  def step(stage):
+    if stage == 'tag':
+      stream.send = lambda *args, **kw: None
+      stream.send_tagged(bytes(32), wire.Msg.INFER_REQ, 498, buf, .05)
+    elif stage == 'read':
+      stream._read_into(buf, .05)
+    else:
+      stream._write([buf])
+
+  previous, following = edge.split('_')
+  step(previous)
+  before = len(calls)
+  now += delta
+  with pytest.raises(ValueError, match='Bulk deadline') if delta < 0 else nullcontext():
+    step(following)
+  assert len(calls) == before + int(delta >= 0)
+
+
 def test_bulk_read_rejects_reversed_completion(monkeypatch):
   stream = bench.bulk_ffs(1, 2)
   stream.frame_until = 50_000_000
@@ -1023,7 +1059,8 @@ def test_bulk_single_request_rejects_read_ahead(monkeypatch, extra):
                                    'late_service_missing', 'late_service_spurious', 'service_exceeds_total',
                                    'late_last_high', 'late_last_low', 'late_last_repeat', 'late_last_omitted',
                                    'late_last_counted', 'late_last_extra_service', 'late_last_few_service',
-                                   'late_last_service_max', 'late_last_unseen_max'])
+                                   'late_last_service_max', 'late_last_unseen_max',
+                                   'unseen_2_1', 'unseen_2_0', 'unseen_3_1', 'unseen_3_0', 'unseen_4_1', 'unseen_4_0'])
 def test_bulk_evidence_cannot_mask_misses(fault):
   def event(i):
     return dict(frame=i, wake_ns=100, guard_ns=100, pack_ns=100, exchange_ns=9_999_700, service_ns=1_000_000, total_ns=10_000_000,
@@ -1039,6 +1076,27 @@ def test_bulk_evidence_cannot_mask_misses(fault):
   data['bulk_hello'] = dict(interface=3, elapsed_ns=100, request_wire_bytes=16384)
   bench.verify_bulk(path, data, control, 9000)
   assert path['first_deadline_met'] and path['steady_deadlines_met']
+  if fault.startswith('unseen_'):
+    # An unretained service maximum consumes its own skipped slots.
+    # Another omitted miss must still be charged at least one.
+    _, slots, other = fault.split('_')
+    slots, other = int(slots), int(other)
+    peak = slots * 50_000_000
+    worst = peak + 2_000_000
+    data['trace']['worst'].update(total_ns=worst, exchange_ns=worst-300, read_ns=worst-501_000)
+    data['worst_ms']['total'] = worst * 1e-6
+    skipped = slots + slots - 1 + other
+    data.update(misses=2+other, skipped=skipped, service_over_50ms=1,
+                steady_elapsed_s=(9000+skipped)*.05+.01, steady_slot_hz=round(180000/(9000+skipped), 4))
+    path['service_ms'][2] = peak * 1e-6
+    bench.verify_bulk(path, data, control, 9000)
+    path['service_ms'][2] = (peak + 1) * 1e-6
+    with pytest.raises(ValueError, match='bulk'):
+      bench.verify_bulk(path, data, control, 9000)
+    data.update(skipped=skipped+1, steady_elapsed_s=(9001+skipped)*.05+.01,
+                steady_slot_hz=round(180000/(9001+skipped), 4))
+    bench.verify_bulk(path, data, control, 9000)
+    return
   if fault in ('first_exact', 'steady_exact'):
     first = fault == 'first_exact'
     data['trace']['first' if first else 'worst'].update(total_ns=50_000_000, exchange_ns=49_999_700, read_ns=49_499_000)

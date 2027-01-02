@@ -7171,16 +7171,19 @@ def bulk_ffs(reader, writer):
     frame_until = None
     writev_ns = 0
     first_write_ns = last_read_ns = None
+    # A later fragment must not hide a reversed tag or syscall boundary.
+    io_floor_ns = 0
 
     def send_tagged(self, secret, kind, seq, payload, timeout):
       started = time.perf_counter_ns()
       until = self.frame_until if self.frame_until is not None else started + int(timeout*1e9)
       # The worker may resume after the dispatch check. A late or
       # reversed tag interval must never reach the frame writer.
-      require(started < until, 'Bulk deadline exceeded')
+      require(self.io_floor_ns <= started < until, 'Bulk deadline exceeded')
       tag = usb_tag(secret, kind, seq, payload)
       ended = time.perf_counter_ns()
       require(started <= ended < until, 'Bulk deadline exceeded')
+      self.io_floor_ns = ended
       self.auth_ns = ended-started
       self.writev_ns = 0
       self.first_write_ns = self.last_read_ns = None
@@ -7199,11 +7202,12 @@ def bulk_ffs(reader, writer):
       # check, and a reversed completion cannot validate this fragment.
       if until is not None:
         started = time.perf_counter_ns()
-        require(started < until, 'Bulk deadline exceeded')
+        require(self.io_floor_ns <= started < until, 'Bulk deadline exceeded')
       n = os.readv(reader, bufs)
       if until is not None:
         self.last_read_ns = time.perf_counter_ns()
         require(started <= self.last_read_ns < until, 'Bulk deadline exceeded')
+        self.io_floor_ns = self.last_read_ns
       require(n > 0, 'Bulk disconnected')
       return n
 
@@ -7214,7 +7218,7 @@ def bulk_ffs(reader, writer):
       # The worker can resume late even after the budget check. Test the
       # measured syscall boundaries before issuing or crediting the write.
       if self.frame_until is not None:
-        require(started < self.frame_until, 'Bulk deadline exceeded')
+        require(self.io_floor_ns <= started < self.frame_until, 'Bulk deadline exceeded')
       n = os.writev(writer, bufs)
       ended = time.perf_counter_ns()
       if self.first_write_ns is None:
@@ -7222,6 +7226,7 @@ def bulk_ffs(reader, writer):
       self.writev_ns += ended-started
       if self.frame_until is not None:
         require(started <= ended < self.frame_until, 'Bulk deadline exceeded')
+        self.io_floor_ns = ended
       require(n == sum(b.nbytes for b in bufs), 'Short FunctionFS transfer')
       return n
 
@@ -7802,8 +7807,9 @@ def verify_bulk(row, data, control, count):
   retained = {rec['frame']: rec for rec in steady}.values()
   losses = [(rec['total_ns']-1)//period for rec in retained]
   unseen = data['misses'] - sum(n > 0 for n in losses)
+  unseen_slots = data['skipped'] - sum(losses)
   require(0 <= unseen <= count-len(retained)
-          and unseen <= data['skipped']-sum(losses) <= unseen*max(losses), 'Inconsistent bulk skip count')
+          and unseen <= unseen_slots <= unseen*max(losses), 'Inconsistent bulk skip count')
   # A service overrun must also be a missed slot. Compare the integer
   # maximum without allowing a millisecond conversion to add a nanosecond.
   peak_ns = round(service[2]*1e6)
@@ -7812,6 +7818,10 @@ def verify_bulk(row, data, control, count):
   require(known_peak <= peak_ns <= worst['total_ns'] and 0 <= unseen_slow <= unseen
           and (peak_ns <= period or unseen_slow or peak_ns == known_peak)
           and bool(data['service_over_50ms']) == (peak_ns > period), 'Inconsistent bulk service peak')
+  # If no retained frame accounts for the service peak, at least one
+  # omitted miss consumed that many slots, plus one per other miss.
+  if peak_ns > max(period, known_peak):
+    require(unseen_slots >= (peak_ns-1)//period + unseen-1, 'Inconsistent bulk service skips')
   # The existing overrun counters record work past a slot. Ending exactly
   # at the next release still fails the stricter sub-50 ms FE criterion.
   row.update(usb=data, inference_executed=True, first_deadline_met=first['total_ns'] < 50_000_000,

@@ -73,10 +73,11 @@ def test_no_empty_or_unbounded_cpu_runs(frames):
     bench.compare(contract(), Queue, None, None, frames)
 
 
-@pytest.mark.parametrize('mode', ['full', 'partial', 'different_stride', 'different_bytes', 'other_rng'])
+@pytest.mark.parametrize('mode', ['full', 'partial', 'different_stride', 'different_bytes', 'first_byte', 'second_block', 'other_rng'])
 def test_constant_frames_preserve_camera_stream_and_controls(monkeypatch, mode):
   shape = (2, 6, 128, 256) if mode != 'partial' else (2, 1, 1, 2)
   draws = 0
+  flip = {'different_bytes': -1, 'first_byte': 0, 'second_block': 16384}.get(mode)
 
   class Counted(np.random.Generator):
     def integers(self, *args, **kwargs):
@@ -85,8 +86,8 @@ def test_constant_frames_preserve_camera_stream_and_controls(monkeypatch, mode):
       if mode == 'different_stride':
         self.bit_generator.advance(1)
       result = super().integers(*args, **kwargs)
-      if mode == 'different_bytes':
-        result.flat[-1] ^= 1
+      if flip is not None:
+        result.flat[flip] ^= 1
       return result
 
   engine = np.random.MT19937 if mode == 'other_rng' else np.random.PCG64
@@ -97,8 +98,8 @@ def test_constant_frames_preserve_camera_stream_and_controls(monkeypatch, mode):
     if mode == 'different_stride':
       reference.bit_generator.advance(1)
     expected = reference.integers(0, 256, shape, dtype=np.uint8)
-    if mode == 'different_bytes':
-      expected.flat[-1] ^= 1
+    if flip is not None:
+      expected.flat[flip] ^= 1
     if i % 5 == 0:
       expected.fill((i * 17) % 256)
     assert np.array_equal(image, expected)
@@ -2751,5 +2752,8 @@ def test_independent_prepare_boundary(tmp_path, small_spec, monkeypatch, stage, 
     assert calls == r['io_readbacks'] == r['jetlink_frames'] == frame - 1
     assert seen == keys[:keys.index(stage)+1]
     assert r['late'] == 1 and r['timing_failure_frame'] == frame and not r['continuous_checks_passed']
+    previous_max = 0 if frame == 1 else 1
+    assert r['max_work_ns'] == (fe.PERIOD_NS if fault == 'expired' else previous_max)
+    assert r['max_slot_ns'] == (fe.PERIOD_NS if frame == 1 and fault == 'expired' else previous_max)
     assert stage + '_offset_ns' in r and 'dispatch_offset_ns' not in r
     assert not any(k in r for k in ('copy_begin_offset_ns', 'cast_peak_ns', 'hash_peak_ns', 'wait_offset_ns'))

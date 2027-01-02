@@ -105,8 +105,36 @@ def test_only_verified_atlas_replaces_owned_texture(monkeypatch, capsys, fault, 
 
 @pytest.mark.parametrize('version', [None, b'OpenGL ES 3.2', b'4.4', b'4.5beta'])
 def test_skip_before_resolving_desktop_calls(monkeypatch, version):
+  monkeypatch.setattr(atlas, '_bound_gl', None)
   monkeypatch.setattr(atlas.ct, 'CDLL', lambda path: NS(glGetString=lambda key: version))
   assert atlas._desktop_gl() is None
+
+
+def test_reuse_only_complete_bindings_and_recheck_current_context(monkeypatch):
+  monkeypatch.setattr(atlas, '_bound_gl', None)
+  versions = iter((b'4.5', b'4.6', None, b'OpenGL ES 3.2', b'4.4', b'4.5'))
+  loaded = []
+
+  def load(path):
+    loaded.append(path)
+    gl = NS(glGetString=lambda key: next(versions))
+    if len(loaded) > 1:
+      for name in ('glGetError', 'glGetIntegerv', 'glGetTextureParameteriv', 'glGetTextureLevelParameteriv',
+                   'glCreateTextures', 'glTextureStorage2D', 'glTextureParameteri', 'glTextureSubImage2D',
+                   'glGetTextureSubImage', 'glDeleteTextures'):
+        setattr(gl, name, NS())
+    return gl
+
+  monkeypatch.setattr(atlas.ct, 'CDLL', load)
+  with pytest.raises(AttributeError):
+    atlas._desktop_gl()
+  assert atlas._bound_gl is None
+  gl = atlas._desktop_gl()
+  assert gl is not None
+  for _ in range(3):
+    assert atlas._desktop_gl() is None
+  assert atlas._desktop_gl() is gl
+  assert loaded == ['libGL.so.1'] * 2
 
 
 @pytest.mark.parametrize('fault', ['ok', 'discarded', 'overwritten', 'gray', 'readback', 'padding', 'glyph'])

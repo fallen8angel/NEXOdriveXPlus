@@ -258,6 +258,7 @@ def test_fe_warm_rejects_invalid_graph_handles(runtime, stage, bad):
   cuda.check = lambda status: None
   cuda._rt = SimpleNamespace(cudaGraphDestroy=cuda.graph_destroy, cudaGraphExecDestroy=cuda.graph_exec_destroy)
   cuda.graph_launch = lambda graph, stream: r.events.append('launch')
+  end_capture, instantiate = cuda.stream_end_capture, cuda.graph_instantiate
   if stage == 'graph':
     def end(stream):
       r.state['capturing'] = False
@@ -270,6 +271,10 @@ def test_fe_warm_rejects_invalid_graph_handles(runtime, stage, bad):
     with pytest.raises(ValueError, match='FE CUDA graph'):
       engine.warm()
     assert engine.graph_exec is None and not r.state['capturing']
+    cuda.stream_end_capture, cuda.graph_instantiate = end_capture, instantiate
+    with pytest.raises(RuntimeError, match='fresh engine'):
+      engine.capture_graph()
+    assert r.events.count('begin') == 1
   finally:
     engine.close()
   recovery.verify_cleanup(engine)
@@ -584,6 +589,72 @@ def test_fe_rejected_graph_is_never_available_to_retries(runtime, stage, failure
     engine.close()
   recovery.verify_cleanup(engine)
   assert r.events.count('exec_destroy') == r.events.count('instantiate') and not r.live
+
+
+@pytest.mark.parametrize('stage', ('enqueue', 'instantiate'))
+@pytest.mark.parametrize('fault', [MemoryError, KeyboardInterrupt, SystemExit, RuntimeError])
+def test_fe_native_capture_retry_after_failure(runtime, monkeypatch, stage, fault):
+  cuda = runtime.vendor.cudart
+  cuda.check = lambda status: None
+  cuda._rt = SimpleNamespace(cudaGraphDestroy=cuda.graph_destroy, cudaGraphExecDestroy=cuda.graph_exec_destroy)
+  engine = recovery.engine_class(runtime.vendor, checked_graph_release=True)(runtime.plan)
+
+  def fail(*args):
+    raise fault('native capture failed')
+
+  try:
+    with monkeypatch.context() as patch:
+      if stage == 'enqueue':
+        patch.setattr(engine, '_enqueue', fail)
+      else:
+        patch.setattr(cuda, 'graph_instantiate', fail)
+      if fault is RuntimeError:
+        assert not engine.capture_graph()
+      else:
+        with pytest.raises(fault, match='native capture failed'):
+          engine.capture_graph()
+    assert not runtime.state['capturing'] and engine.graph_exec is None
+    assert 'graph' not in runtime.live and 'exec' not in runtime.live
+    if fault is RuntimeError:
+      assert engine.capture_graph()
+    else:
+      with pytest.raises(RuntimeError, match='fresh engine'):
+        engine.capture_graph()
+      assert runtime.events.count('begin') == 1
+  finally:
+    engine.close()
+    engine.close()
+  recovery.verify_cleanup(engine)
+  assert not runtime.live
+
+
+@pytest.mark.parametrize('stage', ['capture', 'fallback', 'interrupted'])
+def test_fe_cleanup_failure_blocks_reusing_graph_or_recapturing(runtime, stage):
+  cuda = runtime.vendor.cudart
+  cuda.check = lambda status: None
+
+  def destroy(handle):
+    cuda.graph_destroy(handle)
+    raise RuntimeError('unconfirmed graph release')
+
+  cuda._rt = SimpleNamespace(cudaGraphDestroy=destroy, cudaGraphExecDestroy=cuda.graph_exec_destroy)
+  engine = recovery.engine_class(runtime.vendor, checked_graph_release=True)(runtime.plan)
+  if stage != 'capture':
+    runtime.state['failure'] = ('execute' if stage == 'interrupted' else 'instantiate', 1)
+  try:
+    # The observer checks temporary graph release even after successful
+    # instantiation. Never report an old handle as a valid later capture.
+    assert engine.capture_graph() is (stage == 'capture')
+    with pytest.raises(RuntimeError, match='graph_destroy'):
+      engine.capture_graph()
+    assert runtime.events.count('begin') == 1
+  finally:
+    engine.close()
+    engine.close()
+  with pytest.raises(RuntimeError, match='graph_destroy'):
+    recovery.verify_cleanup(engine)
+  assert runtime.events.count('exec_destroy') == int(stage == 'capture')
+  assert not runtime.live
 
 
 def test_failed_graph_retries_do_not_grow_cleanup_list(runtime, monkeypatch):
