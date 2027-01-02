@@ -142,7 +142,9 @@ def test_paced_monitor_never_blocks_on_history_or_replaces_the_verdict(tmp_path,
   monkeypatch.setattr(manage, 'read_performance_history', read)
   monkeypatch.setattr(study, 'os', SimpleNamespace(listdir=lambda _: ['1'], getpid=lambda: 1))
   monkeypatch.setattr(study, 'sys', SimpleNamespace(modules={}))
-  monkeypatch.setattr(study, 'time', SimpleNamespace(monotonic=lambda: now[0], monotonic_ns=lambda: int(now[0]*1e9), sleep=lambda _: None))
+  def advance(seconds):
+    now[0] += seconds
+  monkeypatch.setattr(study, 'time', SimpleNamespace(monotonic=lambda: now[0], monotonic_ns=lambda: round(now[0]*1e9), sleep=advance))
   monkeypatch.setattr(study, 'reverse', lambda *args: 22)
   monkeypatch.setattr(study, 'still_current', lambda *_: True)
   monkeypatch.setattr(study, 'check_runtime', final)

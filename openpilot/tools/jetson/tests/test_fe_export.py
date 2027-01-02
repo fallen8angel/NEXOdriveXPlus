@@ -126,7 +126,7 @@ def test_reordered_images_stop_before_export(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('side', ['original', 'candidate'])
-@pytest.mark.parametrize('fault', ['none', 'write', 'session', 'provider', 'version', 'optimization', 'threads', 'image'])
+@pytest.mark.parametrize('fault', ['none', 'write', 'session', 'recreated', 'provider', 'version', 'optimization', 'threads', 'image'])
 def test_cpu_prebuild_guards_last_call(monkeypatch, side, fault):
   vendor = pytest.importorskip('jetlink.spec')
   from openpilot.tools.jetson import model_accuracy
@@ -161,6 +161,10 @@ def test_cpu_prebuild_guards_last_call(monkeypatch, side, fault):
           feeds['features_buffer'].view(np.uint16)[0, -1] ^= 1
         elif fault == 'session':
           self.session = _session()
+        elif fault == 'recreated':
+          # set_providers() on ORT 1.23.2 replaces the native session and
+          # its options even with the same Python wrapper and CPU provider.
+          self.session.get_session_options = _session().get_session_options
         elif fault == 'provider':
           self.session.get_providers = lambda: ['CUDAExecutionProvider']
         elif fault == 'version':
@@ -195,3 +199,14 @@ def test_cpu_prebuild_guards_last_call(monkeypatch, side, fault):
     with pytest.raises(ValueError, match='read-only|backend'):
       compare()
   assert closed == [('original', 148)] + ([('candidate', 148)] if side == 'candidate' or fault == 'none' else [])
+
+
+@pytest.mark.parametrize('images', [set(), {'img', 'big_img'}])
+def test_cpu_recreated_before_dispatch_does_not_run(images):
+  session = _session()
+  cpu = SimpleNamespace(session=session, fp16_images=images, evidence=dict(version='1.23.2', graph_optimization='disabled'),
+                        run=lambda _: pytest.fail('recreated session dispatched'))
+  run = fe_gelu.checked_cpu_runner(cpu, images, '1.23.2')
+  session.get_session_options = _session().get_session_options
+  with pytest.raises(ValueError, match='backend'):
+    run({})

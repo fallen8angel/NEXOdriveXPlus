@@ -433,13 +433,14 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
       # The FE warmup owns these checks. Capture may consume RAM even
       # before graph instantiation, and both graphs coexist until destroy.
       guard = getattr(self, '_fe_capture_guard', None)
-      capturing, graph, checking = False, None, False
+      capturing, ending, graph, checking = False, False, None, False
       try:
         begin_capture(self.stream)
         capturing = True
         self._enqueue()
-        capturing = False  # EndCapture also ends an invalidated capture.
+        capturing, ending = False, True  # Never issue EndCapture twice.
         graph = cuda.stream_end_capture(self.stream)
+        ending = False
         if checked_graph_release and not _valid_cuda_handle(graph):
           graph = None
           raise _InvalidGraph('Invalid FE CUDA graph')
@@ -455,11 +456,15 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
           checking = True
           guard()
           checking = False
-      except (MemoryError, _InvalidGraph, KeyboardInterrupt, SystemExit):
+      except (MemoryError, _InvalidGraph, KeyboardInterrupt, SystemExit) as error:
         # A failed native allocation, invalid handle or cancellation can
         # precede either admission guard. Only ordinary CUDA errors retry.
         if checked_graph_release:
           self._instantiate = None
+          if ending:
+            # Native capture can finish before Python receives the handle.
+            # No graph can be safely destroyed or certified in that case.
+            self.cleanup_errors.append(f'CUDA graph teardown: {type(error).__name__}')
         raise
       except Exception as error:
         if checking:

@@ -1511,7 +1511,9 @@ def test_bulk_warm_reset_and_launch_guard(bulk_worker_source, stage, fault):
   assert not records
 
 
-@pytest.mark.parametrize('fault', ['ok', 'expired_rx', 'lost_panel', 'expired_tag', 'lost_tag', 'expired_receipt', 'late_receipt', 'lost_receipt'])
+@pytest.mark.parametrize('fault', ['ok', 'expired_rx', 'lost_panel', 'expired_tag', 'lost_tag', 'expired_receipt', 'late_receipt', 'lost_receipt',
+                                   'lost_handoff', 'expired_handoff', 'reversed_handoff', 'near_handoff',
+                                   'expired_reset', 'reversed_reset', 'near_reset'])
 def test_bulk_host_shared_budget_and_hud_guard(bulk_worker_source, fault):
   worker = {}
   exec(bulk_worker_source, worker)
@@ -1556,9 +1558,33 @@ def test_bulk_host_shared_budget_and_hud_guard(bulk_worker_source, fault):
     return bench.usb_tag(secret, kind, seq, payload)
 
   def send(kind, seq, parts, timeout):
+    nonlocal stop
     sent.append(seq)
+    if fault == 'lost_handoff' and seq == 1:
+      stop = True
     if fault == 'late_receipt' and seq == 4:
       now[0] += budget
+
+  reply = worker['bulk_reply']
+  resets = []
+
+  def interrupt(step):
+    if fault == 'expired_' + step:
+      now[0] = budget
+    elif fault == 'near_' + step:
+      now[0] = budget - 1
+    elif fault == 'reversed_' + step:
+      now[0] -= 1
+
+  def respond(*args):
+    completed = reply(*args)
+    if sent == [1]:
+      interrupt('handoff')
+    return completed
+
+  def reset(*args):
+    resets.append(len(sent))
+    interrupt('reset')
 
   infer.reset = lambda: None
   panel = SimpleNamespace(check=check, summary=dict)
@@ -1566,20 +1592,23 @@ def test_bulk_host_shared_budget_and_hud_guard(bulk_worker_source, fault):
   records = {}
   clock = SimpleNamespace(perf_counter_ns=lambda: now[0], monotonic_ns=lambda: now[0])
   worker.update(time=clock, PANEL_WARMUPS=1, usb_count=lambda _: 1, usb_receive=receive, usb_tag=tag,
-                reset_warm_session=lambda *a: None, observe_cpu=lambda run, _: run,
+                bulk_reply=respond, reset_warm_session=reset, observe_cpu=lambda run, _: run,
                 HudWindow=lambda: SimpleNamespace(observe=lambda: None, result=dict))
   control = SimpleNamespace(links=[SimpleNamespace(send=lambda *a, **k: None)])
   def run():
     worker['bulk_serve'](control, key, spec, infer, [image]*2, expected, None, None, [], panel, ExitStack(), records,
                          SimpleNamespace(send=send, interface=3))
-  if fault == 'ok':
+  if fault in ('ok', 'near_handoff', 'near_reset'):
     run()
-    assert 'native_tuned' in records and sent == [1, 2, 3, 4]
+    assert 'native_tuned' in records and sent == [1, 2, 3, 4] and resets == [1]
   else:
     with pytest.raises(ValueError, match='deadline|HUD stopped'):
       run()
     assert not records
-    if fault.endswith('_receipt'):
+    if fault.endswith(('_handoff', '_reset')):
+      assert len(launched) == 1 and sent == [1]
+      assert resets == ([1] if fault.endswith('_reset') else [])
+    elif fault.endswith('_receipt'):
       assert len(launched) == 3 and sent == ([1, 2, 3, 4] if fault == 'late_receipt' else [1, 2, 3])
     else:
       assert len(launched) == (2 if fault.endswith('_tag') else 1) and sent == [1]

@@ -740,6 +740,43 @@ def test_fe_cancelled_graph_teardown_cannot_approve_cleanup_or_retry(runtime, st
   assert not runtime.live and not runtime.state['capturing']
 
 
+@pytest.mark.parametrize('fault', [MemoryError, KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize('completed', [False, True])
+def test_fe_interrupted_end_after_successful_enqueue(runtime, fault, completed):
+  cuda = runtime.vendor.cudart
+  cuda.check = lambda status: None
+  cuda._rt = SimpleNamespace(cudaGraphDestroy=cuda.graph_destroy, cudaGraphExecDestroy=cuda.graph_exec_destroy)
+  end, orphaned = cuda.stream_end_capture, []
+  interruption = fault('end capture interrupted')
+
+  def interrupt(stream):
+    if completed:
+      orphaned.append(end(stream))  # Only the fake runtime knows the graph handle.
+    else:
+      runtime.state['capturing'] = False
+      runtime.events.append('end')
+    raise interruption
+
+  cuda.stream_end_capture = interrupt
+  engine = recovery.engine_class(runtime.vendor, checked_graph_release=True)(runtime.plan)
+  try:
+    with pytest.raises(fault) as stopped:
+      engine.capture_graph()
+    assert stopped.value is interruption and engine.graph_exec is None
+    with pytest.raises(RuntimeError):
+      engine.capture_graph()
+  finally:
+    engine.close()
+    engine.close()
+  assert runtime.events.count('begin') == runtime.events.count('end') == 1
+  assert 'instantiate' not in runtime.events and 'graph_destroy' not in runtime.events
+  if completed:
+    cuda.graph_destroy(orphaned[0])
+  assert not runtime.live
+  with pytest.raises(RuntimeError, match=fault.__name__):
+    recovery.verify_cleanup(engine)
+
+
 @pytest.mark.parametrize('stage', ['stream_destroy', 'free', 'host_free', 'graph_exec_destroy'])
 @pytest.mark.parametrize('cancel', [KeyboardInterrupt, SystemExit])
 @pytest.mark.parametrize('completed', [False, True])

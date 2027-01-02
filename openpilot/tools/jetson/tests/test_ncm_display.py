@@ -151,6 +151,12 @@ def test_real_tcp_display_reconnect_without_engine(tmp_path, monkeypatch, cycles
       assert client.state()['engine'] is None
       thread.join(2)
       assert not thread.is_alive() and not errors
+    except Exception as error:
+      # Keep the strict single-poll test. A server-side 100 ms poll
+      # failure can otherwise surface only as a later client timeout.
+      if errors:
+        raise error from errors[0]
+      raise
     finally:
       client.close()
       server.close()
@@ -457,6 +463,42 @@ def test_cleanup_releases_navi_and_snapshot_even_if_transport_close_fails(sessio
 
 
 @pytest.mark.parametrize('handshake', [False, True])
+@pytest.mark.parametrize('arrival', ['next_poll', 'just_before', 'deadline'])
+def test_display_message_after_idle_poll_obeys_original_deadline(session, monkeypatch, handshake, arrival):
+  host, sent = session
+  now = 0.
+  host.clock, host.last_activity = lambda: now, now
+  hello = message(Msg.HELLO_REQ, value={'client': {'name': 'nexo-ncm-display'}})
+  if handshake:
+    host.handle(hello)
+    sent.clear()
+  limit = display.IDLE_TIMEOUT if handshake else display.HELLO_TIMEOUT
+  published = []
+  monkeypatch.setattr(display, 'publish', lambda state, **kw: published.append(state))
+
+  def recv(timeout):
+    nonlocal now
+    assert timeout == .1
+    if now == 0.:
+      now = timeout
+      raise display.LinkTimeout('idle poll')
+    if now == timeout:
+      now = {'next_poll': .125, 'just_before': limit - .001, 'deadline': limit}[arrival]
+      return message(Msg.STATE_REQ, 2) if handshake else hello
+    raise EOFError
+
+  host.t.recv = recv
+  with pytest.raises(TimeoutError if arrival == 'deadline' else EOFError):
+    display.receive_session(host, display.LinkTimeout)
+  if arrival == 'deadline':
+    assert not sent and not published and host.last_activity == 0.
+  else:
+    assert published == ['connected'] and len(sent) == 1
+    assert sent[0][0] == (Msg.STATE_RESP if handshake else Msg.HELLO_RESP)
+    assert host.last_activity == now
+
+
+@pytest.mark.parametrize('handshake', [False, True])
 def test_receive_loop_releases_silent_or_partial_stream(session, handshake):
   host, _ = session
   now = [0.]
@@ -530,7 +572,7 @@ def test_slow_state_roundtrip_is_included_in_receipt_freshness(monkeypatch):
   display.send_session(client, publisher, lambda: now[0] < 101., clock=lambda: now[0],
                        sleep=lambda seconds: now.__setitem__(0, now[0] + .02))
   assert len(records) >= 50 and not any(r['hud_rx_confirmed'] for r in records)
-  assert max(b - a for a, b in zip(hud_times, hud_times[1:])) < .03
+  assert max(b - a for a, b in zip(hud_times, hud_times[1:], strict=False)) < .03
 
 
 def test_hud_state_reports_fresh_panel_and_bounded_recovery(session):
@@ -673,7 +715,7 @@ def test_panel_commands_and_suspected_gap_reach_comma_diagnostics(session, tmp_p
                                                 peer=replies[-1][2]))
   result = health.diagnostic_evidence()
   assert result['last_vehicle_write_jetson_mono'] == now
-  assert abs(result['last_gap']['estimated_comma_unix'] - (time.time() - .32)) < .2
+  assert abs(result['last_gap']['estimated_comma_unix'] - (time.time_ns() / 1e9 - .32)) < .2
   assert not result['last_gap']['physical_hud_verified']
   events = result['panel_events']
   assert [e['kind'] for e in events] == ['usb_opened', 'panel_init_requested', 'h264_start_requested',

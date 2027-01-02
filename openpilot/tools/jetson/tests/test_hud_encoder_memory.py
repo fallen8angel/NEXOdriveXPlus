@@ -1366,7 +1366,7 @@ def test_panel_bitmap_shares_only_one_opening_font_check(monkeypatch, tmp_path, 
   monkeypatch.setitem(sys.modules, 'raylib', SimpleNamespace(rl=lib, __version__='5.5.0.4'))
   monkeypatch.setattr(hud_font, '_desktop_gl', lambda: SimpleNamespace(glGetIntegerv=None, glGetError=lambda: 0))
   monkeypatch.setattr(hud_font, '_integer', lambda *_: 0)
-  monkeypatch.setattr(hud_font, '_bitmap_source', lambda _: iter(()))
+  monkeypatch.setattr(hud_font, '_bitmap_source', lambda _, *, borrow_strips: iter(()))
   monkeypatch.setattr(hud_font, '_atlas_points', stop)
   done, proceed = threading.Event(), threading.Event()
   reads, warnings = [], []

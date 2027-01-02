@@ -508,7 +508,7 @@ def test_entry_failure_replaces_earlier_sidecar_measurement(tmp_path, monkeypatc
 
 @pytest.mark.parametrize('fault', ['none', 'first', 'middle', 'last', 'pre_fork_low', 'malformed', 'stale', 'disk', 'lost', 'deadline', 'slow_final', 'units',
                                    'pre_fork_units', 'pre_fork_duplicate', 'running_units', 'running_duplicate',
-                                   'middle_total', 'pre_fork_total', 'running_total'])
+                                   'middle_total', 'pre_fork_total', 'running_total', 'stalled', 'early', 'short_second', 'backwards'])
 def test_fe_entry_requires_fresh_consecutive_headroom(tmp_path, monkeypatch, fault):
   # The existing supervisor accepts >=2 GiB after fork. A transient dip
   # during admission must instead stop the trial before the worker starts.
@@ -531,7 +531,11 @@ def test_fe_entry_requires_fresh_consecutive_headroom(tmp_path, monkeypatch, fau
     return dict(MemTotal_bytes=(7 if changed else 8) << 30, MemAvailable_bytes=value)
 
   def advance(seconds):
-    now[0] += {'stale': 2, 'deadline': 960}.get(fault, seconds)
+    intervals = {'stalled': (0, 0), 'early': (.1, .3), 'short_second': (.3, .1), 'backwards': (.3, -.1)}
+    if fault in intervals:
+      now[0] += intervals[fault][len(samples)-1]
+    else:
+      now[0] += {'stale': 2, 'deadline': 960}.get(fault, seconds)
 
   def child(*, target, args):
     def start():
@@ -583,7 +587,8 @@ def test_fe_entry_requires_fresh_consecutive_headroom(tmp_path, monkeypatch, fau
     with pytest.raises(TimeoutError if fault == 'deadline' else study.Blocked, match=reason.get(fault, 'RAM_RESERVE')):
       study.supervise(*args)
     assert starts == ([4] if corrupt_read == 5 else [])
-    assert len(samples) == dict(slow_final=4, last=3, middle=2, middle_total=2, malformed=2).get(fault, corrupt_read)
+    assert len(samples) == dict(slow_final=4, last=3, middle=2, middle_total=2, malformed=2,
+                                short_second=2, backwards=2).get(fault, corrupt_read)
     if fault in ('first', 'middle', 'last', 'pre_fork_low', 'units', 'malformed', 'pre_fork_units', 'pre_fork_duplicate'):
       index = len(samples)
       assert report['entry_ram_stage'] == ('pre_fork' if index == 4 else f'sample_{index}')
@@ -594,17 +599,18 @@ def test_fe_entry_requires_fresh_consecutive_headroom(tmp_path, monkeypatch, fau
   assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize('loss', ['before', 'after', 'none', 'timeout', 'cleanup_timeout', 'cleanup_near', 'teardown_reverse', 'history_budget', 'sidecar_low',
+@pytest.mark.parametrize('loss', ['before', 'after', 'none', 'timeout', 'cleanup_timeout', 'cleanup_near', 'teardown_reverse', 'cleanup_reverse',
+                                  'history_budget', 'sidecar_low',
                                   'repeat_ok', 'repeat_edge', 'repeat_missing', 'repeat_reversed', 'repeat_origin', 'repeat_last', 'repeat_deadline',
                                   'repeat_future', 'validation_low', 'proof_low', 'cleanup_low', 'cleanup_edge', 'final_timeout'])
 def test_one_shot_supervision_and_stage_cleanup(tmp_path, monkeypatch, loss):
   stage = []
   observed = []
-  now = 3_000_000_000
+  start = now = 3_000_000_000
   repeat = loss.startswith('repeat_')
   def current(*_):
     observed.append(True)
-    return (repeat or loss in ('none', 'cleanup_timeout', 'cleanup_near', 'teardown_reverse', 'history_budget', 'sidecar_low',
+    return (repeat or loss in ('none', 'cleanup_timeout', 'cleanup_near', 'teardown_reverse', 'cleanup_reverse', 'history_budget', 'sidecar_low',
                                 'validation_low', 'proof_low', 'cleanup_low', 'cleanup_edge', 'final_timeout')
             or (loss == 'after' and len(observed) <= supervisor.WARM_STABLE_SAMPLES + 1))
   def child(*, target, args):
@@ -633,8 +639,8 @@ def test_one_shot_supervision_and_stage_cleanup(tmp_path, monkeypatch, loss):
                           vehicle_fallback_verified=False, replay_sha256=row['gpu_replay']['replay_sha256'], late=0,
                           max_slot_ns=12_000_000, max_gap_ns=50_000_000, max_work_ns=15_000_000,
                           outputs=dict(frames=9001, elements=9001*2576, different_values=0, max_abs_error=0., first_difference=None))
-      row.update(fe_deadline_ns=now + 960 * 10**9 + int(loss == 'repeat_deadline'), paced_remaining_ns=500 * 10**9)
-      marks = row['fe_stage_ns'] = {k: now + t * 10**9 for k, t in dict(build=300, load=449, warm=451, benchmark=452, replay=453,
+      row.update(fe_deadline_ns=start + 960 * 10**9 + int(loss == 'repeat_deadline'), paced_remaining_ns=500 * 10**9)
+      marks = row['fe_stage_ns'] = {k: start + t * 10**9 for k, t in dict(build=300, load=449, warm=451, benchmark=452, replay=453,
                                                                      paced=460, cleanup=910, closed=912).items()}
       marks['paced'] += int(loss == 'repeat_origin')
       marks['cleanup'] += {'repeat_last': 0, 'repeat_edge': 1}.get(loss, 12_000_000)
@@ -657,9 +663,13 @@ def test_one_shot_supervision_and_stage_cleanup(tmp_path, monkeypatch, loss):
     def cleanup(self):
       nonlocal now
       super().cleanup()
-      now += {'cleanup_timeout': 960_000_000_000, 'cleanup_near': 959_999_999_999, 'teardown_reverse': -1}.get(loss, 0)
+      now = {'cleanup_timeout': start + 960_000_000_000, 'cleanup_near': start + 959_999_999_999,
+             'teardown_reverse': start - 1, 'cleanup_reverse': now - 1}.get(loss, now)
+  def advance(seconds):
+    nonlocal now
+    now += round(seconds * 1e9)
   monkeypatch.setattr(study.tempfile, 'TemporaryDirectory', Scratch)
-  monkeypatch.setattr(study, 'time', SimpleNamespace(monotonic=lambda: now / 1e9, monotonic_ns=lambda: now, sleep=lambda _: None))
+  monkeypatch.setattr(study, 'time', SimpleNamespace(monotonic=lambda: now / 1e9, monotonic_ns=lambda: now, sleep=advance))
   monkeypatch.setattr(study, 'reverse', lambda *args: 22)
   monkeypatch.setattr(study, 'check_runtime', lambda *_: None)
   monkeypatch.setattr(study, 'os', SimpleNamespace(listdir=lambda *_: ['1'], getpid=os.getpid))
@@ -706,9 +716,9 @@ def test_one_shot_supervision_and_stage_cleanup(tmp_path, monkeypatch, loss):
     assert report['synthetic_passed'] and report['min_ram_mib'] == 2048
   elif loss in ('none', 'cleanup_near'):
     report = study.supervise(*args)
-    assert report['watchdog_elapsed_ns'] == (0 if loss == 'none' else 959_999_999_999)
+    assert report['watchdog_elapsed_ns'] == (400_000_000 if loss == 'none' else 959_999_999_999)
     assert report['synthetic_passed'] and report['min_ram_mib'] == 3072
-  elif loss in ('timeout', 'cleanup_timeout', 'teardown_reverse', 'final_timeout'):
+  elif loss in ('timeout', 'cleanup_timeout', 'teardown_reverse', 'cleanup_reverse', 'final_timeout'):
     with pytest.raises(TimeoutError, match='watchdog'):
       study.supervise(*args)
   else:

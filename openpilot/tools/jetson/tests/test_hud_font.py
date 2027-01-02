@@ -891,6 +891,48 @@ def test_bitmap_strip_offsets_match_verified_rectangles():
     lib.MemFree(font.glyphs)
 
 
+@pytest.mark.parametrize('borrow, corrupt', [(False, False), (True, False), (True, True)])
+def test_native_bitmap_scratch_only_for_synchronous_upload(monkeypatch, borrow, corrupt):
+  from zlib import decompress
+  ffi = _bitmap_raylib().ffi
+  released, sizes = [], []
+
+  def inflate(ctx, src, size, dest, n, consumed, actual):
+    assert ctx == 123 and actual is None
+    out = bytearray(decompress(ct.string_at(src, size)))
+    assert len(out) == n
+    sizes.append(n)
+    if corrupt and len(sizes) == 1 + len(atlas._strip_tops()):
+      out[-1] ^= 1
+    ct.memmove(dest, bytes(out), n)
+    consumed._obj.value = size
+    return 0
+
+  monkeypatch.setattr(atlas, '_bitmap_decoder', lambda: (lambda: 123, released.append, inflate))
+  rows = atlas._bitmap_source(ffi, borrow_strips=True) if borrow else atlas._bitmap_source(ffi)
+  expected = atlas._bitmap_rows(memoryview(atlas._BITMAP.read_bytes()))
+  try:
+    metrics, ref = next(rows), next(expected)
+    first = None
+    for i, original in enumerate(expected):
+      strip = next(rows)
+      assert not np.shares_memory(strip, metrics) and strip.shape == original.shape
+      if first is None:
+        first = strip
+      else:
+        assert np.shares_memory(first, strip) == borrow
+      assert np.array_equal(strip, original) != (corrupt and i == len(atlas._strip_tops()) - 1)
+    assert np.array_equal(metrics, ref)
+    if corrupt:
+      with pytest.raises(ValueError, match='Unexpected FE bitmap pixels'):
+        next(rows)
+    else:
+      assert next(rows, None) is None
+  finally:
+    rows.close()
+  assert released == [123]
+
+
 def test_decoder_releases_discarded_strip_before_allocating_next(monkeypatch):
   from weakref import ref
   original = np.empty

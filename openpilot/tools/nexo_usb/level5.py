@@ -7555,7 +7555,9 @@ def bulk_reply(stream, secret, seq, payload, until, panel=None):
   sending = time.perf_counter_ns()
   require(tagged <= sending < until, 'Bulk deadline exceeded')
   stream.send(Msg.INFER_RESP, seq, (tag, payload), timeout=(until-sending)*1e-9)
-  require(sending <= time.perf_counter_ns() < until, 'Bulk deadline exceeded')
+  completed = time.perf_counter_ns()
+  require(sending <= completed < until, 'Bulk deadline exceeded')
+  return completed
 
 
 def bulk_hello_host(control, secret, stream):
@@ -7662,10 +7664,16 @@ def bulk_serve(control, secret, spec, run, frames, expected, session, gpu, sampl
     reply = bridge_reply(actual, service, 0, encoded=encoded)
     if i < 0:
       warm_digest = bulk_warm_output(warm_digest, memoryview(reply)[12:])
-    bulk_reply(stream, secret, seq, reply, until, panel)
+    completed = bulk_reply(stream, secret, seq, reply, until, panel)
     if i == -1:
       del warm
+      # The last write can block while the HUD exits. Keep the queue
+      # reset in this warm-up budget before opening the first frame.
+      panel.check()
+      handoff = time.perf_counter_ns()
+      require(completed <= handoff < until, 'Bulk deadline exceeded')
       reset_warm_session(run, session, gpu)
+      require(handoff <= time.perf_counter_ns() < until, 'Bulk deadline exceeded')
       run = observe_cpu(run, samples)
     if i >= 0:
       durations.append(service*1e-6)

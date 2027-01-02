@@ -653,7 +653,7 @@ _BITMAP = Path(__file__).with_name('hud_glyphs.bin')
 _BITMAP_SHA = 'a0154ce66dc778ccd9bb12b65bed15c645f52d3327c24d6a720375819d1fa708'
 
 
-def _bitmap_source(ffi):
+def _bitmap_source(ffi, *, borrow_strips=False):
   import sys
   if (sys.byteorder != 'little' or ffi.sizeof('GlyphInfo') != 40 or ffi.sizeof('void *') != 8
       or tuple(ffi.offsetof('GlyphInfo', k) for k in ('value', 'offsetX', 'offsetY', 'advanceX', 'image')) != (0, 4, 8, 12, 16)
@@ -685,7 +685,7 @@ def _bitmap_source(ffi):
 
   def rows():
     with path.open('rb') as stream:
-      yield from _bitmap_rows(stream, native=_bitmap_decoder(), checks=checks)
+      yield from _bitmap_rows(stream, native=_bitmap_decoder(), checks=checks, borrow_strips=borrow_strips)
   return rows()
 
 
@@ -706,10 +706,11 @@ def _bitmap_decoder():
     return None
 
 
-def _bitmap_rows(data, *, native=None, checks=None):
+def _bitmap_rows(data, *, native=None, checks=None, borrow_strips=False):
   import numpy as np
   ctx = native[0]() if native else None
   try:
+    scratch = None
     digest = hashlib.sha256() if ctx else None
     prefix = hashlib.sha256() if checks is not None else None
     sizes = (11940*32, 4*WIDTH, *(min(GLYPH_ROWS, HEIGHT//2-y)*WIDTH for y in range(4, HEIGHT//2, GLYPH_ROWS)))
@@ -728,17 +729,23 @@ def _bitmap_rows(data, *, native=None, checks=None):
           raise ValueError('Changed FE bitmap strip')
         chunk = memoryview(raw)[4:]
       if ctx:
-        # Keep each output independent. The previous row can still be in
-        # use when the next one is decoded. A null output count requires
+        # Only the synchronous atlas uploader releases each alpha strip
+        # before requesting the next. Keep metrics and all ordinary
+        # iterator results independent. A null output count requires
         # exactly n bytes, and the input count rejects trailing streams.
         source = np.frombuffer(chunk, np.uint8)
-        out = np.empty(n, np.uint8)
+        if borrow_strips and i:
+          if scratch is None:
+            scratch = np.empty(max(sizes[1:]), np.uint8)
+          out = scratch[:n]
+        else:
+          out = np.empty(n, np.uint8)
         used = ct.c_size_t()
         if native[2](ctx, source.ctypes.data, size, out.ctypes.data, n, ct.byref(used), None) or used.value != size:
           raise ValueError('Invalid FE bitmap strip')
         digest.update(out)
         yield out
-        del out  # Do not pin a consumed strip while allocating the next.
+        del out
       else:
         decoder = zlib.decompressobj()
         decoded = decoder.decompress(chunk, n+1)
@@ -987,7 +994,7 @@ def direct(renderer, rl, size):
   masks = all(getattr(getattr(renderer, name, None), '_fe_masks', None) is rl
               for name in ('_create_stroked_text_texture', '_world_label_texture'))
   grouped = masks and os.environ.get('NEXO_PANEL_OWNER') == '1' and os.environ.get('NEXO_FE_HUD_RENDERER_TRIAL') in (None, '1')
-  bitmap = _bitmap_source(ffi) if grouped else None
+  bitmap = _bitmap_source(ffi, borrow_strips=True) if grouped else None
   ttf = None
   if bitmap is None:
     ttf = candidate.read_bytes()

@@ -565,7 +565,21 @@ class _GpuHistory:
 
 def fe_headroom(supervisor, refresh, unchanged, disk, read):
   """A new window under the engine lock, followed by a separate pre-launch read by the caller."""
-  entry = supervisor.wait_for_headroom(refresh, unchanged, disk, read=read, clock=time.monotonic, sleep=time.sleep)
+  interval_ns = round(supervisor.POLL_S * 1e9)
+  previous_end = None
+
+  def spaced_read():
+    # Each gap starts after the preceding read. A late poll must not
+    # compensate for a short interval elsewhere in the same window.
+    nonlocal previous_end
+    start = time.monotonic_ns()
+    require(previous_end is None or start - previous_end >= interval_ns, 'RAM_RESERVE')
+    sample = read()
+    previous_end = time.monotonic_ns()
+    require(previous_end >= start, 'RAM_RESERVE')
+    return sample
+
+  entry = supervisor.wait_for_headroom(refresh, unchanged, disk, read=spaced_read, clock=time.monotonic, sleep=time.sleep)
   require(entry['status'] == 'entry_headroom_observed', entry['status'])
   require(entry['samples'] == entry['longest_stable_samples'] == supervisor.WARM_STABLE_SAMPLES == 3, 'RAM_RESERVE')
   return entry
@@ -688,11 +702,12 @@ def supervise(root, release, config, cache, lock, supervisor, report=None, *, pa
     result.update(memory_samples=entry['samples'],
                   stable_samples=entry['longest_stable_samples'], entry_available_bytes=entry_samples,
                   entry_min_mib=min(entry_samples) >> 20)
+    before_cleanup_ns = time.monotonic_ns()
   # The final link/runtime checks and removal of the temporary engine
   # happen after the last child health poll. Never report a late success.
   result['min_ram_mib'] = min(stats['minimum_available_bytes'], final_min, final_reserve()) >> 20
   closed_ns = time.monotonic_ns()
-  if not started_ns <= closed_ns < deadline_ns:
+  if not started_ns <= before_cleanup_ns <= closed_ns < deadline_ns:
     raise TimeoutError('FE watchdog expired during final validation or cleanup')
   result['watchdog_elapsed_ns'] = closed_ns - started_ns
   return result

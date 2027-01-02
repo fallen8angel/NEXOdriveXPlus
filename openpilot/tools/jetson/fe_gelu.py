@@ -741,7 +741,7 @@ def checked_cpu_runner(cpu, images, version, *, check_budget=None, call_cost=Non
   session = cpu.session
   last_end = 0
 
-  def check():
+  def check(bound_options=None):
     if check_budget is not None:
       check_budget()
     if (cpu.session is not session or session.get_providers() != ['CPUExecutionProvider']
@@ -749,14 +749,19 @@ def checked_cpu_runner(cpu, images, version, *, check_budget=None, call_cost=Non
         or cpu.evidence.get('graph_optimization') != 'disabled' or cpu.fp16_images != images):
       raise ValueError('Unexpected ONNX Runtime CPU backend')
     options = session.get_session_options()
-    if (options.intra_op_num_threads != 1 or options.inter_op_num_threads != 1
+    # ORT set_providers() can rebuild the native session without replacing
+    # its wrapper or changing provider names. Pin the live options object
+    # returned by the public API, without holding another native session.
+    if ((bound_options is not None and options is not bound_options)
+        or options.intra_op_num_threads != 1 or options.inter_op_num_threads != 1
         or int(options.graph_optimization_level) != 0  # ORT_DISABLE_ALL
         or options.enable_cpu_mem_arena is not False or options.enable_mem_pattern is not False):
       raise ValueError('Unexpected ONNX Runtime CPU backend settings')
+    return options
 
   def run(feeds):
     nonlocal last_end
-    check()
+    check(initial_options)
     # Provider and option queries may consume the remaining replay reserve.
     # Keep this guard outside the measured model call.
     if check_budget is not None:
@@ -778,10 +783,10 @@ def checked_cpu_runner(cpu, images, version, *, check_budget=None, call_cost=Non
       call_cost['calls'] += 1
       if check_stamp is not None:
         check_stamp(last_end)
-    check()  # An in-call fallback or replacement invalidates even the last prediction.
+    check(initial_options)  # An in-call fallback or replacement invalidates even the last prediction.
     return result
 
-  check()
+  initial_options = check()
   return run
 
 
