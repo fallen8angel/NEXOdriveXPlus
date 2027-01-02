@@ -130,7 +130,7 @@ def test_one_trim_after_loading_assets_only(monkeypatch, fault):
                                     'other_input', 'other_shape', 'another_run', 'other_history', 'foreign_pair', 'stale_nonce',
                                     'thread_flag', 'original_flag', 'partial', 'rewrite', 'substituted_contract', 'no_wire', 'no_reset',
                                     'halve', 'precision', 'fp16', 'boolean', 'missing_precision', 'camera_dtype', 'output_width',
-                                    'shape_flag', 'extra_profile'])
+                                    'shape_flag', 'extra_profile', 'budget_lost', 'budget_flag', 'failed_zero'])
 def test_private_cpu_record(monkeypatch, tmp_path, change):
   original = tmp_path/'original'
   original.write_bytes(b'original')
@@ -227,6 +227,10 @@ def test_private_cpu_record(monkeypatch, tmp_path, change):
     os.link(path, tmp_path/'alias')
   elif change == 'failed':
     record['failed'] = True
+  elif change in ('budget_lost', 'budget_flag'):
+    record['continuous_budget_lost'] = True if change == 'budget_lost' else 1
+  elif change == 'failed_zero':
+    record['failed'] = 0
   class BoundedStream(io.BytesIO):
     def read(self, n=-1):
       assert 0 < n <= 2576 * 2, 'CPU handoff read more than one frame'

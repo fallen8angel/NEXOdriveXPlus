@@ -204,6 +204,10 @@ def _consume_cpu(stream, source, directory, result, *, sidecar=False, run_id=Non
     if any(not fe_heap_reserved(mark) for mark in record['heap'].values()):
       result['heap'] = record['heap']
       raise MemoryError('FE CPU reserve below 2 GiB or unknown during preparation')
+  # The child never emits either marker on a successful handoff.
+  # Do not discard an interruption before validating the history receipt.
+  if 'continuous_budget_lost' in record or ('failed' in record and record['failed'] is not True):
+    raise ValueError('Inconsistent FE CPU interruption record')
   if ('continuous_cpu' in record) != (history is not None):
     raise ValueError('Missing or unexpected FE continuous reference')
   if not accepted(cpu):
@@ -299,6 +303,14 @@ def isolated_comparison(source, directory, result, *, sidecar=False, history=Non
   return trial, baseline
 
 
+def _frozen_output(data):
+  """Expose precisely one immutable FP16 reference row with its original byte owner."""
+  import numpy as np
+  if type(data) is not bytes or len(data) != 2576 * 2:
+    raise ValueError('Invalid FE reference output')
+  return {'outputs': np.ndarray((1, 2576), dtype=np.float16, buffer=data)}
+
+
 def record(report, group, actual, expected):
   import numpy as np
   from openpilot.tools.jetson.onnx_contract import validate_outputs
@@ -308,8 +320,15 @@ def record(report, group, actual, expected):
   # as the validated candidate. Never infer the reference layout from bytes.
   candidate = actual['outputs']
   reference = expected.get('outputs') if type(expected) is dict and len(expected) == 1 else None
-  identical = (type(candidate) is type(reference) is np.ndarray and candidate.shape == reference.shape
-               and candidate.dtype == reference.dtype and np.array_equal(candidate.view(np.uint16), reference.view(np.uint16)))
+  identical = False
+  if type(candidate) is type(reference) is np.ndarray and candidate.shape == reference.shape and candidate.dtype == reference.dtype:
+    # Jetlink's bounded byte comparison avoids a per-value mask. An offset
+    # view or strided tensor must still compare its logical words.
+    raw = reference.base
+    if type(raw) is bytes and len(raw) == reference.nbytes and reference.flags.c_contiguous and candidate.flags.c_contiguous:
+      identical = raw.startswith(candidate)
+    else:
+      identical = np.array_equal(candidate.view(np.uint16), reference.view(np.uint16))
   if not identical:
     validate_outputs(expected, shapes, dtypes)
   row = report.setdefault(group, dict(frames=0, elements=0, different_values=0, first_difference=None, max_abs_error=0.))
@@ -833,7 +852,7 @@ def compare(baseline, run, *, audit=None, timings=None, jetlink=False):
     label, data = outputs[len(durations)]
     if label != group:
       raise ValueError('FE frame order changed')
-    expected = {'outputs': np.frombuffer(data, dtype=np.float16).reshape(1, 2576)}
+    expected = _frozen_output(data)
     start = time.perf_counter_ns()
     checked = hash_start = backend_end = start
 
@@ -1886,7 +1905,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
       _readback_delta(readbacks, before, count + 1)
     audited = tick()
     compare_cpu = thread_time_ns()
-    expected = {'outputs': np.frombuffer(data, dtype=np.float16).reshape(1, 2576)}
+    expected = _frozen_output(data)
     record(result, 'outputs', actual, expected)
     compare_cpu = thread_time_ns() - compare_cpu
     compared = tick()

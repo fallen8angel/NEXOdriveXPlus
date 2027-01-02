@@ -1215,7 +1215,7 @@ def test_static_warning_rejects_mismatched_pixels_and_keeps_live_fallback(tmp_pa
     path.write_bytes(data)
   monkeypatch.setattr(encoder, '_WARNING_FILE', path)
   archive = encoder._warning_archive
-  archive.cache_clear()
+  encoder._verified_warning_archive.cache_clear()
   if failure == 'wrong_font':
     font = tmp_path/'font'
     with font.open('wb') as file:
@@ -1225,4 +1225,61 @@ def test_static_warning_rejects_mismatched_pixels_and_keeps_live_fallback(tmp_pa
   try:
     assert encoder.waiting_frame(462, 1920, True, False, True) == original
   finally:
-    archive.cache_clear()
+    encoder._verified_warning_archive.cache_clear()
+
+
+@pytest.mark.parametrize('fault', ['ready', 'unavailable', 'no_owner', 'noncompact', 'no_avi', 'warm_failure'])
+def test_prefetch_verified_warning_only_in_private_muxer_worker(monkeypatch, fault):
+  import sys
+  import threading
+
+  path = '/usr/bin/ffmpeg'
+  seen = []
+  worker = []
+
+  class Base:
+    def _available_ffmpeg_muxers(self, exe):
+      assert exe == path and self is None
+      worker.append(threading.current_thread())
+      return set() if fault == 'no_avi' else {'avi'}
+
+  def prepare(font):
+    assert font.name == 'KaiGenGothicKR-Bold.ttf'
+    seen.append(threading.current_thread())
+    if fault == 'warm_failure':
+      raise OSError('unreadable font')
+
+  monkeypatch.setitem(sys.modules, 'cluster_h264_pipeline', SimpleNamespace(H264UsbPipeline=Base))
+  monkeypatch.setenv('NEXO_PANEL_OWNER', '0' if fault == 'no_owner' else '1')
+  monkeypatch.setattr(encoder, '_compact_warnings', fault != 'noncompact')
+  monkeypatch.setattr(encoder.os, 'access', lambda *_: fault != 'unavailable')
+  monkeypatch.setattr(encoder, '_binary_id', lambda exe: (1, 2, 3))
+  monkeypatch.setattr(encoder, '_warning_archive', prepare)
+  with encoder.prepare_muxer(dict(native_panel_heap=True)):
+    pass
+  assert len(seen) == int(fault in ('ready', 'warm_failure'))
+  if seen:
+    assert seen == worker and seen[0] is not threading.current_thread()
+  assert not encoder._waiting_rows.cache_info().currsize and not encoder.waiting_frame.cache_info().currsize
+  if fault == 'warm_failure':
+    assert encoder._opening.avi is not None  # The successful AVI probe still belongs to this session.
+
+
+@pytest.mark.parametrize('changed', ['font', 'archive'])
+def test_warning_priming_rechecks_replaced_files_before_tile_decode(monkeypatch, tmp_path, changed):
+  import shutil
+  import sys
+  if sys.byteorder != 'little':
+    pytest.skip('FE tile cache is for little-endian hosts only')
+  font = tmp_path / 'font'
+  archive = tmp_path / 'warning'
+  shutil.copyfile(encoder._WARNING_FILE, archive)
+  shutil.copyfile(encoder._WARNING_FONT, font)
+  monkeypatch.setattr(encoder, '_WARNING_FILE', archive)
+  assert encoder._warning_archive(font) == archive.read_bytes()
+  target = font if changed == 'font' else archive
+  with target.open('r+b') as f:
+    bit = f.read(1)[0] ^ 1
+    f.seek(0)
+    f.write(bytes([bit]))
+  assert encoder._warning_archive(font) is None

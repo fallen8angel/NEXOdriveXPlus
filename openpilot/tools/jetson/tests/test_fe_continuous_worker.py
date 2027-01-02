@@ -355,6 +355,22 @@ def test_interruption_evidence_cannot_coexist_with_success(key):
     cli.validate_paced(reply, paced='continuous')
 
 
+@pytest.mark.parametrize('flag', [True, 1, False, None])
+@pytest.mark.parametrize('where', ['worker', 'terminal'])
+def test_continuous_budget_marker_is_failure_only(flag, where):
+  result = evidence()
+  if where == 'worker':
+    result['continuous_budget_lost'] = flag
+    assert not study.verdict(result, paced='continuous')['synthetic_passed']
+  else:
+    reply = study.verdict(result, paced='continuous')
+    reply['watchdog_elapsed_ns'] = 915 * 10**9
+    cli.validate_paced(reply, paced='continuous')
+    reply['continuous_budget_lost'] = flag
+    with pytest.raises(cli.Stop):
+      cli.validate_paced(reply, paced='continuous')
+
+
 @pytest.mark.parametrize('stage', ['last_read_ram', 'eof_clock', 'eof_ram'])
 def test_parent_does_not_accept_late_history(tmp_path, monkeypatch, small_spec, stage):  # noqa: F811
   now, read = 0, 0

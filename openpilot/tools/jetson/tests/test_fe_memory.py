@@ -641,8 +641,8 @@ def test_pinned_fe_boundary(builder, monkeypatch, tmp_path, fault):  # noqa: F81
         monitor['incomplete'] = True
     return dict(rss_after_kib=100, available_before_kib=(2 << 20) - (fault == 'parser_low'), available_after_kib=2 << 20)
   monkeypatch.setattr(fe, 'release_unused', release_unused)
-  monkeypatch.setattr(experiments, 'memory_snapshot', lambda: dict(MemAvailable_bytes=3 << 30))
-  monkeypatch.setattr(experiments, 'build_memory', lambda _: nullcontext(monitor))
+  monkeypatch.setattr(experiments, 'memory_snapshot', lambda: dict(MemTotal_bytes=8 << 30, MemAvailable_bytes=3 << 30))
+  monkeypatch.setattr(experiments, 'build_memory', lambda _, **kw: nullcontext(monitor))
   path = tmp_path/'fixture.onnx'
   onnx.save(onnx.ModelProto(), path)
   monkeypatch.setattr(fe, 'CANDIDATE', hashlib.sha256(path.read_bytes()).hexdigest())
@@ -1011,3 +1011,24 @@ def test_fe_total_drift_invalidates_sample_window(monkeypatch, where, other):
     else:
       sample.update(changed)
   assert experiments._sampled_minimum(stats, 2) is None
+
+
+@pytest.mark.parametrize('total', (7 << 30, 8 << 30, 9 << 30, float(8 << 30)))
+def test_fe_total_drift_between_sampling_windows(monkeypatch, total):
+  # Two locally consistent windows must still describe the same RAM.
+  sample = dict(MemTotal_bytes=total, MemAvailable_bytes=4 << 30)
+  monkeypatch.setattr(experiments, '_host_memory', lambda: sample)
+  valid = type(total) is int and total == 8 << 30
+  with experiments.build_memory(expected_total=8 << 30) as stats:
+    assert (experiments._sampled_minimum(stats, 1) is not None) is valid
+  assert (experiments._sampled_minimum(stats, 2) is not None) is valid
+
+
+@pytest.mark.parametrize('initial,total,available', [
+  (8 << 30, float(8 << 30), 2 << 30), (float(8 << 30), 8 << 30, 2 << 30),
+  (17 << 30, 17 << 30, 2 << 30), (8 << 30, 8 << 30, (8 << 30) + 1024), (8 << 30, 8 << 30, True),
+])
+def test_fe_trial_rejects_malformed_memory_snapshot(initial, total, available):
+  row = dict(memory_before=dict(MemTotal_bytes=initial))
+  sample = dict(MemTotal_bytes=total, MemAvailable_bytes=available)
+  assert experiments._trial_available(row, sample) is None

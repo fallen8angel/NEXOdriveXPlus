@@ -643,6 +643,37 @@ def test_agnos_rechecks_bindings_after_descriptor_scan(monkeypatch, agnos_host, 
 
 
 @pytest.mark.parametrize('claimed', [False, True])
+@pytest.mark.parametrize('slot,name', [(0, 'ep_81'), (1, 'ep_82'), (2, 'ep_02'), (3, 'ep_07')])
+@pytest.mark.parametrize('fault', ['stable', 'lost', 'replaced', 'extra'])
+def test_agnos_endpoint_set_must_survive_scan(monkeypatch, agnos_host, claimed, slot, name, fault):
+  from shutil import copytree
+  net, ai = agnos_host
+  if claimed:
+    usbfs = net.parent.parent / 'usbfs'
+    usbfs.mkdir()
+    (ai / 'driver').symlink_to(usbfs)
+  original = type(net).read_text
+
+  def read_text(path, *args, **kwargs):
+    result = original(path, *args, **kwargs)
+    if path == ai.parent / 'devnum':
+      # The driver, interface and alternate setting are unchanged. An endpoint
+      # can disappear or be recreated after its descriptors were sampled.
+      ep = net.with_name(f'1-4:1.{slot}') / name
+      if fault == 'extra':
+        files(ep.with_name('ep_85'), bmAttributes='02', wMaxPacketSize='0400', bEndpointAddress='85')
+      elif fault != 'stable':
+        old = ep.rename(ep.with_name('old'))
+        if fault == 'replaced':
+          copytree(old, ep)
+    return result
+
+  monkeypatch.setattr(type(net), 'read_text', read_text)
+  with (nullcontext() if fault == 'stable' else pytest.raises(ValueError, match='USB endpoint')):
+    assert bench.bulk_target(net, (0x04d8, 0x1234), claimed=claimed) == agnos_mapping()
+
+
+@pytest.mark.parametrize('claimed', [False, True])
 @pytest.mark.parametrize('field,value', [('bAlternateSetting', ' 0'), ('bNumEndpoints', '00')])
 def test_agnos_data_must_stay_active_through_scan(monkeypatch, agnos_host, claimed, field, value):
   net, ai = agnos_host

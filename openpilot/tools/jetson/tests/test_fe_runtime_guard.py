@@ -219,7 +219,7 @@ def test_trial_keeps_parent_deadline(monkeypatch, tmp_path, boundary, offset):
   monkeypatch.setattr(experiments, 'time', SimpleNamespace(monotonic_ns=clock, monotonic=lambda: clock() / 1e9))
   monkeypatch.setattr(experiments, 'memory_snapshot', lambda: sample)
   monkeypatch.setattr(experiments, '_host_memory', lambda: sample)
-  monkeypatch.setattr(experiments, 'build_memory', lambda _: nullcontext(dict(samples=2, host_memavailable_min_bytes=3 << 30)))
+  monkeypatch.setattr(experiments, 'build_memory', lambda _, **kw: nullcontext(dict(samples=2, host_memavailable_min_bytes=3 << 30)))
   monkeypatch.setattr(experiments, 'checked_parser_input', lambda _, **kw: nullcontext(lambda: True))
   monkeypatch.setattr(trt_diagnostics, 'instrument_builder', lambda *a, **kw: None)
   monkeypatch.setattr(nexo_n16_trt_memory, 'bounded_vendor_builder', lambda *a, **kw: nullcontext())

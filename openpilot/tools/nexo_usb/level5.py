@@ -6963,7 +6963,14 @@ def bulk_target(net, ids, *, claimed=False):
   require(target != ncm and target.parent == device and not target.is_symlink() and ai_binding()
           and all(number(target / field) == 255 for field in ('bInterfaceClass', 'bInterfaceSubClass', 'bInterfaceProtocol'))
           and number(target / 'bAlternateSetting') == 0, 'Reserved or active interface')
-  endpoints = list(target.glob('ep_*'))
+  def endpoint_ids(path):
+    entries = {}
+    for ep in path.glob('ep_*'):
+      info = ep.lstat()
+      entries[ep] = (info.st_dev, info.st_ino)
+    return entries
+  endpoints = endpoint_ids(target)
+  scanned = {target: endpoints}
   require(number(target / 'bNumEndpoints') == len(endpoints) == 2
           and all(number(p / 'bmAttributes') == 2 and number(p / 'wMaxPacketSize') == 1024 for p in endpoints),
           'Invalid AI SS bulk endpoints')
@@ -7007,7 +7014,8 @@ def bulk_target(net, ids, *, claimed=False):
                 and number(peer / 'bAlternateSetting') == 0 and number(peer / 'bNumEndpoints') == 2, 'Changed ADB interface')
       # IN and OUT may share a number, but never the full endpoint address.
       active = []
-      for ep in peer.glob('ep_*'):
+      scanned[peer] = endpoint_ids(peer)
+      for ep in scanned[peer]:
         addr = number(ep / 'bEndpointAddress')
         require(not ep.is_symlink() and ep.name == f'ep_{addr:02x}' and addr not in occupied, 'Ambiguous AGNOS endpoint')
         # Match the complete AGNOS descriptor, including the upper bits.
@@ -7043,6 +7051,9 @@ def bulk_target(net, ids, *, claimed=False):
     # cdc_ncm can stay bound while the data interface switches to its idle alternate.
     require(number(data_driver.parent / 'bAlternateSetting') == 1 and number(data_driver.parent / 'bNumEndpoints') == 2,
             'NCM data interface changed during scan')
+  # A reset can recreate the same endpoint addresses without changing
+  # the interface path. Never combine descriptors from different scans.
+  require(all(endpoint_ids(path) == entries for path, entries in scanned.items()), 'USB endpoints changed during scan')
   return (bus, address, config, interface, in_addr, out_addr, *companions)
 
 

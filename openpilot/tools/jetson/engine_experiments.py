@@ -370,16 +370,17 @@ class _BuildSamples(dict):
     total = sample.get('MemTotal_bytes')
     if self.total is None:
       self.total = total
-    elif total != self.total:
+    elif type(total) is not int or type(self.total) is not int or total != self.total:
       self['incomplete'] = True
     return sample.get('MemAvailable_bytes')
 
 
 @contextmanager
-def build_memory(path=None):
+def build_memory(path=None, *, expected_total=None):
   """Bounded host/unified-memory low water mark; no extra CUDA thread/context."""
   stop = threading.Event()
   result = _BuildSamples()
+  result.total = expected_total  # Anchor both FE windows to the pre-build snapshot.
   saved = None
 
   def sample():
@@ -512,10 +513,21 @@ def fe_load_minimum(row):
   return None
 
 
+def _trial_available(row, sample):
+  # Keep the same host RAM total across snapshots outside the periodic
+  # samplers, including the read after CUDA teardown.
+  total = row.get('memory_before', {}).get('MemTotal_bytes')
+  available = sample.get('MemAvailable_bytes')
+  if (type(total) is int and type(sample.get('MemTotal_bytes')) is int and sample['MemTotal_bytes'] == total
+      and type(available) is int and 0 <= available <= total <= 16 << 30):
+    return available
+  return None
+
+
 def _inference_boundary(row, step):
   # Synchronous checks outside timed calls. A short-lived allocation can
   # escape the parent watchdog and disappear when the engine closes.
-  current = fe_host_memory().get('MemAvailable_bytes')
+  current = _trial_available(row, fe_host_memory())
   checkpoints = row.setdefault('inference_checkpoints', {})
   if type(current) is not int or not 2 << 30 <= current <= 16 << 30:
     checkpoints[step] = current
@@ -733,11 +745,12 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
 
       resources = bounded_vendor_builder(builder, 256, allow_low_memory=True, no_compilation_cache=True, on_verified=parsed)
       trial_workspace = 256 << 20
-    with (build_memory(directory / 'build-memory.json') as low_water,
+    total = row['memory_before'].get('MemTotal_bytes') if summary is not None else None
+    with (build_memory(directory / 'build-memory.json', expected_total=total) as low_water,
           checked_parser_input(trial, before_digest=before_digest) as release_link,
           trial_network_typing(builder, trt, trial['name']), resources):
       if trial['name'] == fe_gelu.TRIAL:
-        initial = (row['memory_before'].get('MemAvailable_bytes'), _sampled_minimum(low_water, 1))
+        initial = (_trial_available(row, row['memory_before']), _sampled_minimum(low_water, 1))
         if not all(type(v) is int and 2 << 30 <= v <= 16 << 30 for v in initial):
           raise MemoryError('FE initial build reserve below 2 GiB or unknown')
         check_trial_room()
@@ -753,7 +766,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
       # The sampler takes a final reading after the builder returns. Reject
       # a failed build here, before faulting the saved plan back into RAM.
       minimum = fe_build_minimum(row)
-      if minimum is None or minimum < 2 << 30:
+      if minimum is None or minimum < 2 << 30 or _trial_available(row, row['memory_after_build']) is None:
         raise MemoryError('FE build reserve below 2 GiB or unknown')
       plan_sha256 = checked_digest(plan, low_water)
       if row.get('serialized_plan_sha256') != plan_sha256:
@@ -783,7 +796,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
           raise MemoryError('FE load reserve below 2 GiB or unknown')
         check_trial_room()
 
-      with build_memory(directory / 'load-memory.json') as load_stats:
+      with build_memory(directory / 'load-memory.json', expected_total=total) as load_stats:
         row['load_memory'] = load_stats
         minimum = _sampled_minimum(load_stats, 1)
         if minimum is None or minimum < 2 << 30:
@@ -805,7 +818,9 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
         guard_load.check_budget = check_load_room
         check_load_room()
         engine = engine_type(str(plan), expected_plan_sha256=row['plan_sha256'], on_fe_load=guard_load)
-        row['postload_available_bytes'] = fe_host_memory().get('MemAvailable_bytes')
+        # Join any in-flight periodic read and retain a transient total
+        # change even if the sampler's last read is healthy again.
+        row['postload_available_bytes'], _ = _sampled_ram(load_stats, 1, read=fe_host_memory)
       minimum = fe_load_minimum(row)
       if minimum is None or minimum < 2 << 30:
         raise MemoryError('FE load reserve below 2 GiB or unknown')
@@ -1097,7 +1112,7 @@ def run_trial(trial, directory, samples, *, builder, engine_type, trt, native_re
           # BuildSummary hashes a complete file after CUDA teardown. Fund
           # its buffer separately from the later plan read, under the same
           # absolute deadline. The periodic load sampler has stopped.
-          remaining = row['memory_after'].get('MemAvailable_bytes')
+          remaining = _trial_available(row, row['memory_after'])
           if type(remaining) is not int or not 2 << 30 <= remaining <= 16 << 30:
             raise MemoryError('FE cleanup 2 GiB reserve lost or unknown')
           check_trial_room(replay_done=True)

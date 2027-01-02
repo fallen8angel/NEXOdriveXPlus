@@ -24,7 +24,7 @@ MODULES = ('fe_study', 'carrot_external_stage', 'hud_memory', 'fe_ort', 'fe_gelu
 # The detached archive loads the continuous driver under the same pinned package as fe_study.
 FILES = ('nexo_usb/fe_check.py', 'jetson/LICENSE.jetlink',
          *('nexo_usb/fe_continuous.py' if name == 'fe_continuous' else f'jetson/{name}.py' for name in MODULES))
-PAYLOAD_SHA = 'c94bbd76ed25033e54d1c68ccb31bd4fd7b2a7e6b185566245ebd203710e70ed'
+PAYLOAD_SHA = '135e12abc308aa393c72533aa94770912c9d1137bd22b9c470b1eb57e6b6b289'
 
 
 class Stop(RuntimeError):
@@ -686,13 +686,17 @@ def validate_continuous(reply, metrics):
     raise Stop('연속 시험의 감시 잔여 시간과 9,001개 시간 구간이 일치하지 않습니다.')
 
 
+def interrupted_history(reply):
+  return any(key in reply for key in ('cpu_history_rows', 'cpu_history_cost', 'cpu_low_bytes', 'continuous_budget_lost'))
+
+
 def validate_paced(reply, *, paced=True):
   """Check the standalone terminal's bounded copy of the worker evidence."""
   check_trial_mode(True, paced)
   continuous = paced == 'continuous'
   metrics = reply.get('paced')
   remaining = reply.get('paced_remaining_ns')
-  if 'cpu_history_rows' in reply or 'cpu_history_cost' in reply or 'cpu_low_bytes' in reply:
+  if interrupted_history(reply):
     raise Stop('CPU 준비 중단 기록과 장시간 시험 성공 기록이 함께 있습니다.')
   if (not paced or not exact_counts(metrics, 9001) or reply.get('physical_hud_verified') is not False
       or type(remaining) is not int or not 450_050_000_000 <= remaining <= 960_000_000_000
@@ -1064,7 +1068,7 @@ def summarize(reply, run, *, paced=False, wait_memory=False):
   for current, minimum, floor in (('ram_mib', 'required_mib', 6656), ('free_mib', 'required_free_mib', 4096)):
     if (type(reply.get(current)) is not int or type(reply.get(minimum)) is not int or not reply[current] >= reply[minimum] >= floor):
       raise Stop('메모리 또는 저장 공간 확인이 불완전합니다.')
-  if ('cpu_history_rows' in reply or 'cpu_history_cost' in reply or 'cpu_low_bytes' in reply
+  if (interrupted_history(reply)
       or reply.get('driving_approved') is not False or reply.get('production_cache_published') is not False
       or not all(reply.get(key) is True for key in ('model_verified', 'display_only', 'reverse_offroad'))
       or reply.get('missing') != [] or reply.get('synthetic_passed') is not run

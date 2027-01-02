@@ -404,7 +404,7 @@ def verdict(result, *, paced=False):
     if type(available) is int and 0 <= available < 2 << 30:
       answer['cpu_low_bytes'] = available
     return dict(answer, synthetic_passed=False, reason='RAM_FLOOR')
-  if (('cpu_history_rows' in result or 'cpu_history_cost' in result)
+  if (('cpu_history_rows' in result or 'cpu_history_cost' in result or 'continuous_budget_lost' in result)
       and (not continuous or result.get('continuous_budget_lost') is not True)):
     return dict(answer, synthetic_passed=False, reason='GPU_9001')
   if (type(paced) is not bool and not continuous) or (not continuous and (

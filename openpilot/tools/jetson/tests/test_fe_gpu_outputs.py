@@ -918,3 +918,43 @@ def test_record_checks_the_full_reference_even_on_matching_bytes(fault):
   assert row['different_values'] == int(fault in ('negative_zero', 'last_bit'))
   assert row.get('first_index') == {'negative_zero': 1575, 'last_bit': 2575}.get(fault)
   assert row.get('signed_zeros', 0) == int(fault == 'negative_zero')
+
+
+@pytest.mark.parametrize('invalid', [bytes(5151), bytes(5153), bytearray(5152), memoryview(bytes(5152))], ids=['short', 'long', 'writable', 'view'])
+def test_frozen_reference_is_one_immutable_output(invalid):
+  with pytest.raises(ValueError, match='Invalid FE reference output'):
+    fe._frozen_output(invalid)
+
+
+@pytest.mark.parametrize('fault', ['none', 'offset', 'stride', 'signed_zero', 'last', 'both_inf'])
+def test_frozen_reference_compares_exact_logical_words(monkeypatch, fault):
+  actual = np.zeros((1, 2576), np.float16)
+  data = actual.tobytes()
+  if fault == 'both_inf':
+    actual[0, 1064] = np.inf
+    data = actual.tobytes()
+  expected = fe._frozen_output(data)
+  assert expected['outputs'].base is data and not expected['outputs'].flags.writeable
+  if fault == 'offset':
+    # The underlying bytes have a matching prefix, but the selected row does not.
+    expected['outputs'] = np.ndarray((1, 2576), np.float16, buffer=data + b'\x01\x01', offset=2)
+  elif fault == 'stride':
+    actual = np.zeros((1, 5152), np.float16)[:, ::2]
+    actual[0, 2575] = 1.
+  else:
+    monkeypatch.setattr(np, 'array_equal', lambda *a: pytest.fail('allocated a full output comparison mask'))
+    if fault == 'signed_zero':
+      actual[0, 1575] = -0.
+    elif fault == 'last':
+      actual.view(np.uint16)[0, -1] = 1
+  report = {}
+  if fault == 'both_inf':
+    with pytest.raises(ValueError, match='finite'):
+      fe.record(report, 'outputs', {'outputs': actual}, expected)
+    assert not report
+    return
+  fe.record(report, 'outputs', {'outputs': actual}, expected)
+  row = report['outputs']
+  assert row['elements'] == 2576 and row['different_values'] == int(fault != 'none')
+  assert row.get('first_index') == {'none': None, 'signed_zero': 1575}.get(fault, 2575)
+  assert row.get('hidden_differences', 0) == row.get('signed_zeros', 0) == int(fault == 'signed_zero')

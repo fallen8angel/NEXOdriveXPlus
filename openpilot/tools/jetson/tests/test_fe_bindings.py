@@ -60,7 +60,7 @@ def fe_engine():
   *(f'{mode}_plan_{issue}' for mode in ('repeat', 'continuous')
     for issue in ('unchanged', 'budget_low', 'budget_missing', 'short_buffer', 'close_buffer', 'close_in_time', 'close_deadline',
                   'short_retained', 'paced_retained', 'paced_cancel_retained',
-                  *(f'close_summary_{op}' for op in ('dirty', 'deadline', 'low', 'missing', 'exact', 'after', 'lost_proof', 'snapshot', 'unknown')),
+                  *(f'close_summary_{op}' for op in ('total', 'dirty', 'deadline', 'low', 'missing', 'exact', 'after', 'lost_proof', 'snapshot', 'unknown')),
                   *(f'{stage}_{op}' for stage in ('short', 'paced', 'close') for op in ('linked', 'replaced', 'lost', 'truncated', 'dirty')))),
   'repeat_warmup', 'repeat_sample', 'repeat_final', 'repeat_signed_zero', 'repeat_detached', 'repeat_mode',
   'repeat_byte_warmup', 'repeat_byte_sample', 'repeat_byte_final',
@@ -85,6 +85,7 @@ def fe_engine():
   *(f'{kind}_partial{sent}_reset_{step}' for kind in ('transient', 'timeout') for sent in (1, 6)
     for step in ('raw', 'graph', 'first', 'sample', 'final', 'replay', 'control', 'repeat')),
   'feed_entry', 'feed_second', 'feed_unknown', 'feed_precision', 'feed_partial_model',
+  'postload_changed', 'drift_after_build', 'drift_warm_entry', 'drift_benchmark',
   'preload_low', 'preload_low_after', 'postload_low', 'postload_units', 'postload_duplicate', 'dip_warm_entry', 'dip_warm', 'dip_benchmark',
   'load_start', 'load_plan', 'load_deserialized', 'load_context', 'load_dip', 'load_lost', 'load_skipped', 'load_reordered', 'load_total',
   'startup_raw_device_input_bit', 'startup_graph_missing_h2d', 'repeat_missing_d2h', 'repeat_final_missing_h2d',
@@ -307,7 +308,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, r
       np.copyto(host, device)
       return {'outputs': host}
     device.fill(0)
-    if source_fault or fault == 'dip_benchmark' or fault.startswith(('transient_', 'timeout_')):
+    if source_fault or fault in ('dip_benchmark', 'drift_benchmark') or fault.startswith(('transient_', 'timeout_')):
       items['outputs'].host.fill(0)
       return {'outputs': items['outputs'].host}
     if fault.startswith('repeat_'):
@@ -384,12 +385,20 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, r
 
   def snapshot():
     held.append(sum(ref().nbytes for ref in images if ref() is not None))
-    return dict(MemAvailable_bytes=next(snapshots))
+    changed = (fault == 'drift_after_build' and len(held) == 2) or (fault == 'plan_close_summary_total' and len(held) == 3)
+    return dict(MemAvailable_bytes=next(snapshots), MemTotal_bytes=(7 if changed else 8) << 30)
 
   monkeypatch.setattr(model_accuracy, 'random_image', track_image)
   monkeypatch.setattr(experiments, 'memory_snapshot', snapshot)
-  load_monitor = dict(samples=2, host_memavailable_min_bytes=floor - 1024 * (fault == 'load_start'))
-  monkeypatch.setattr(experiments, 'build_memory', lambda path: nullcontext(load_monitor if path.name == 'load-memory.json' else monitor))
+  load_monitor = experiments._BuildSamples()
+  load_monitor.update(samples=2, host_memavailable_min_bytes=floor - 1024 * (fault == 'load_start'))
+
+  def monitored(path, *, expected_total):
+    assert expected_total == 8 << 30
+    load_monitor.total = expected_total
+    return nullcontext(load_monitor if path.name == 'load-memory.json' else monitor)
+
+  monkeypatch.setattr(experiments, 'build_memory', monitored)
   phase = ['build']
   hashed = []
   hash_probes = []
@@ -449,6 +458,9 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, r
       return 'MemAvailable: 2097152 kB'
     if phase[-1] == 'loaded':
       phase.append('postload')
+      if fault == 'postload_changed':
+        # Only the final direct allocation read observes the changed total.
+        return sample.replace('8388608', '9437184')
       if fault == 'postload_units':
         return sample.removesuffix('kB') + 'bytes'
       if fault == 'postload_duplicate':
@@ -468,6 +480,8 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, r
             or (fault == 'transient_before_final' and calls.count('run') == 5)):
           return sample.replace('2097152', '2097151')
       stage = 'benchmark' if calls.count('run') == 6 else 'warm' if 'warm' in calls else 'warm_entry'
+      if phase[-1] == 'postload' and fault == 'drift_' + stage:
+        return sample.replace('8388608', '7340032')
       dip = fault == 'load_' + phase[-1] or (phase[-1] == 'postload' and fault == 'dip_' + stage)
     return sample.replace('2097152', '2097151') if dip else sample
   monkeypatch.setattr(Path, 'read_text', probe)
@@ -692,7 +706,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, r
       return
     assert row['vehicle_approved'] is False and row['production_cache_published'] is False
     if fault.startswith('plan_close_summary_'):
-      assert len(summary_reads) == int(not fault.endswith(('_low', '_missing', '_snapshot', '_unknown')))
+      assert len(summary_reads) == int(not fault.endswith(('_low', '_missing', '_snapshot', '_unknown', '_total')))
     if fault in ('plan_unchanged', 'plan_close_in_time', 'plan_close_summary_exact'):
       assert row['state'] == 'fe_replay_passed' and output is not None and 'paced' in calls
     else:
@@ -711,7 +725,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, r
       elif fault == 'plan_close_summary_lost_proof':
         assert row['failed_phase'] == 'fe_paced' and 'simulated timing loss' in row['error']
         assert 'build diagnostics' in row['cleanup_error']
-      elif fault in ('plan_close_summary_low', 'plan_close_summary_missing', 'plan_close_summary_after',
+      elif fault in ('plan_close_summary_total', 'plan_close_summary_low', 'plan_close_summary_missing', 'plan_close_summary_after',
                      'plan_close_summary_snapshot', 'plan_close_summary_unknown'):
         assert '2 GiB reserve' in row['cleanup_error']
       else:
@@ -732,7 +746,7 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, r
   if 'warm' in calls:
     assert len(images) == 2
   assert held[-1] == 0  # No failed FE frame can be retained in the final memory sample.
-  if fault in ('low_before', 'low_during', 'low_after', 'missed_read', 'missing_after', 'exit_dip', 'exit_lost'):
+  if fault in ('drift_after_build', 'low_before', 'low_during', 'low_after', 'missed_read', 'missing_after', 'exit_dip', 'exit_lost'):
     assert row['failed_phase'] == 'building' and 'plan_sha256' not in row
     assert calls == [] and 'MemoryError' in row['error']
     assert monitor['samples'] == (1 if fault == 'low_before' else 3)
@@ -838,6 +852,10 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, r
     else:
       assert calls == ['warm'] + ['run'] * trigger + ['close']
     assert row['failed_phase'] == 'fe_paced_budget' and row['paced_remaining_ns'] == slots - 1
+  elif fault.startswith('drift_'):
+    assert row['failed_phase'] == 'synthetic_inference' and 'MemoryError' in row['error']
+    assert row['inference_checkpoints'][fault[6:]] is None
+    assert calls == ([] if fault == 'drift_warm_entry' else ['warm'] + ['run'] * 6) + ['close']
   elif fault.startswith('dip_'):
     assert row['failed_phase'] == 'synthetic_inference' and 'MemoryError' in row['error']
     assert row['inference_checkpoints'][fault[4:]] == floor - 1024
@@ -845,7 +863,10 @@ def test_fe_blocks_unsafe_bindings_before_first_enqueue(tmp_path, monkeypatch, r
     assert row['memory_after']['MemAvailable_bytes'] == floor
   elif fault.startswith('postload_'):
     assert row['failed_phase'] == 'loading' and calls == ['close']
-    assert row['postload_available_bytes'] == (floor - 1024 if fault == 'postload_low' else None)
+    if fault == 'postload_changed':
+      assert row['load_memory']['incomplete'] and not images
+    else:
+      assert row['postload_available_bytes'] == (floor - 1024 if fault == 'postload_low' else None)
     assert 'MemoryError' in row['error']
   elif fault in ('input_reset_failure', 'failed_reset'):
     assert row['failed_phase'] == 'synthetic_inference' and calls == ['warm', 'drain', 'close']
@@ -888,7 +909,7 @@ def test_fe_checkpoint_retains_transient_minimum_and_requires_valid_total(monkey
     total, free = next(readings)
     return dict(MemTotal_bytes=total << 30, MemAvailable_bytes=free << 30)
   monkeypatch.setattr(experiments, '_host_memory', sample)
-  row = {}
+  row = {'memory_before': {'MemTotal_bytes': 8 << 30}}
   experiments._inference_boundary(row, 'benchmark')
   if invalid_total:
     with pytest.raises(MemoryError, match='2 GiB'):
@@ -1014,7 +1035,7 @@ def test_pinned_warm_validates_each_transfer_and_restores_vendor_run(runtime, pa
       step, fault = path.split('_')
       verify = fe_gelu.binding_guard(engine)
       duration = fe_gelu.PACED_FRAMES * fe_gelu.PERIOD_NS
-      row = {'fe_deadline_ns': duration}
+      row = {'fe_deadline_ns': duration, 'memory_before': {'MemTotal_bytes': 8 << 30}}
       trigger = 'end' if step == 'graph' else 'instantiate'
 
       def exposed():
@@ -1033,7 +1054,8 @@ def test_pinned_warm_validates_each_transfer_and_restores_vendor_run(runtime, pa
         experiments._reserve_paced_slots(row, int('late' in runtime.events), 0)
 
       floor = 2 << 30
-      monkeypatch.setattr(experiments, 'fe_host_memory', lambda: {'MemAvailable_bytes': floor - int(exposed() and fault == 'low')})
+      monkeypatch.setattr(experiments, 'fe_host_memory',
+                          lambda: dict(MemTotal_bytes=8 << 30, MemAvailable_bytes=floor - int(exposed() and fault == 'low')))
       with pytest.raises({'low': MemoryError, 'late': TimeoutError, 'moved': ValueError}[fault]):
         fe_gelu.checked_warm(engine, feeds, verify=guard)
       assert 'launch' not in runtime.events
