@@ -12,10 +12,15 @@ case "$mode" in
   *) exit 64 ;;
 esac
 cd /data/openpilot
-# A background updater can replace FETCH_HEAD during the manual ADB / USB handoff.
-ref=refs/remotes/origin/research/nexo-overnight-validation
-if ! git show-ref --verify --quiet "$ref"; then ref=FETCH_HEAD; fi
-if ! git merge-base --is-ancestor "$rev" "$ref"; then
+# Use the same pinned FE history for both halves of the detached test.
+# A concurrent updater can replace FETCH_HEAD. Never fall back on a failed
+# ancestry check, even when the older research ref still contains the commit.
+export GIT_NO_REPLACE_OBJECTS=1
+ref=refs/remotes/origin/research/nexo-fe-hud-ai-parity
+if ! git show-ref --verify --quiet "$ref"; then
+  ref=refs/remotes/origin/research/nexo-overnight-validation
+fi
+if ! tip=$(git show-ref --verify --hash "$ref") || ! git merge-base --is-ancestor "$rev" "$tip"; then
   printf '연구 커밋을 확인하지 못했습니다. %s (%s)\n' "$rev" "$ref" >&2
   exit 65
 fi

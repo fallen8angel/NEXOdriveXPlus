@@ -3344,7 +3344,10 @@ RAW_SIZE = IMAGE_SIZE + 2096
 def usb_tag(secret, kind, seq, payload):
   import hmac
   import struct
-  return hmac.digest(secret, struct.pack('<II', kind, seq) + payload, 'sha256')
+  # Keep the JLNK tag domain intact without allocating another full raw image.
+  signer = hmac.new(secret, struct.pack('<II', kind, seq), 'sha256')
+  signer.update(payload)
+  return signer.digest()
 
 
 class PairedUSB:
@@ -3421,11 +3424,25 @@ class PairedUSB:
     self.history = {}  # hashes only, one entry per steady request
     self.last_probe = None
 
-  def read_reserve(self, secret, kind, seq):
+  @staticmethod
+  def _read_lane(link, secret, kind, seq, maximum, deadline, cap=.0008):
+    # Readiness can outlive the absolute deadline. A fragment must not
+    # restart the per-lane allowance, even on the last or reserve stream.
+    timeout = cap
+    if deadline is not None:
+      left = deadline-time.monotonic()
+      require(left > 0, 'Paired USB receive expired')
+      timeout = left if cap is None else min(cap, left)
+    payload = usb_receive(link, secret, kind, seq, maximum, timeout=timeout)
+    if deadline is not None:
+      require(time.monotonic() < deadline, 'Paired USB receive expired')
+    return payload
+
+  def read_reserve(self, secret, kind, seq, *, deadline=None):
     # The auxiliary stream has a contiguous authenticated sequence of its own.
     # Include the original request ID inside the authenticated payload.
     count = self.rescue_count if self.receive_reserve else self.reply_count+self.receipts
-    packet = usb_receive(self.reserve, secret+b'reserve', kind, count+1, 8196, timeout=.0008)
+    packet = self._read_lane(self.reserve, secret+b'reserve', kind, count+1, 8196, deadline)
     if packet == b'end':
       require(seq == self.count+2, 'Early reserve receipt')
       self.reserve_done = True
@@ -3664,21 +3681,26 @@ class PairedUSB:
       import termios
       queued, = struct.unpack('=i', fcntl.ioctl(lane.sock, termios.FIONREAD, bytes(4)))
       return queued + lane.rx.available >= size + int(size % wire.PACKET_MULTIPLE == 0)
-    except (AttributeError, ImportError, OSError, ValueError, struct.error):
-      return True  # Preserve the bounded receive path where the queue hint is unavailable.
+    except (AttributeError, ImportError, OSError, TypeError, ValueError, struct.error):
+      return True  # Try a bounded read, but never assume a fragment after an unverified timeout.
 
   def paired_receive(self, secret, kind, seq, maximum, *, until=None, observations=None, poll_at=()):
+    deadline = time.monotonic() + 2 if until is None else until
+    result = self._receive_pair(secret, kind, seq, maximum, deadline, observations, poll_at)
+    # The optional duplicate path may have timed out or inspected a
+    # partial frame after the first read. Never release a late response.
+    require(time.monotonic() < deadline, 'Paired USB receive expired')
+    return result
+
+  def _receive_pair(self, secret, kind, seq, maximum, deadline, observations, poll_at):
     from openpilot.tools.jetson.transport.base import LinkTimeout
     if seq == 1:
-      timeout = 2 if until is None else until-time.monotonic()
-      require(timeout > 0, 'Expired before initial reply')
       if self.split_first and self.receive_reserve:
         links = (*self.links, self.reserve) if self.three_way else self.links
-        return split_receive(links, secret, kind, maximum, time.monotonic()+timeout)
-      return usb_receive(self.links[0], secret, kind, seq, maximum, timeout=timeout)
+        return split_receive(links, secret, kind, maximum, deadline)
+      return self._read_lane(self.links[0], secret, kind, seq, maximum, deadline, cap=None)
     require(seq == self.next_frame and seq <= self.count+2, 'Invalid paired sequence')
     final = seq == self.count+2
-    deadline = time.monotonic() + 2 if until is None else until
     check_reply = retry_reply = polled = None
     if self.reply_due is not None:
       when, response_kind, previous, payload, delay = self.reply_due
@@ -3739,7 +3761,7 @@ class PairedUSB:
       ready, _, _ = select.select(sockets, [], [], left)
       if not self.reserve_done and self.reserve.sock in ready:
         try:
-          rescued = self.read_reserve(secret, kind, seq)
+          rescued = self.read_reserve(secret, kind, seq, deadline=deadline)
         except LinkTimeout:
           rescued = None
         else:
@@ -3748,13 +3770,18 @@ class PairedUSB:
             retry_reply()
         if rescued is not None:
           require(len(rescued) <= maximum, 'Oversized reserve request')
+          # A reserve winner still owes both ordinary requests. Check
+          # complete, queued copies before the caller can run inference.
+          if self.eager and self.receive_reserve:
+            for lane in lanes:
+              self._eager_copy(secret, kind, seq, maximum, deadline, lane, len(rescued), reserve_first=True)
           return rescued
       for j in lanes:
         link, expected = self.links[j], self.next_rx[j]
         if link.sock not in ready:
           continue
         try:
-          data = usb_receive(link, secret + b'pair' + bytes([j]), kind, expected, 8192, timeout=.0008)
+          data = self._read_lane(link, secret + b'pair' + bytes([j]), kind, expected, 8192, deadline)
         except LinkTimeout:
           continue
         self.acknowledge(link)
@@ -3775,45 +3802,83 @@ class PairedUSB:
           self.primary_received = time.monotonic()
         self.secondary_first += j
         self.next_frame += 1
-        # Consume an already readable duplicate before a long compute interval. Never wait for readiness.
-        other = 1-j
-        if self.eager and self.next_rx[other] == seq and select.select([self.links[other].sock], [], [], 0)[0]:
-          if self.three_way and not self.duplicate_available(self.links[other], len(data)):
-            # Keep its pending digest. The idle drain, next request or final receipt must still verify it.
-            self.partial_deferred += 1
-            return data
-          try:
-            copy = usb_receive(self.links[other], secret + b'pair' + bytes([other]), kind, seq, maximum, timeout=.0008)
-          except LinkTimeout:
-            return data  # resumable framing, normal digest check on the next request
-          require(self.pending.pop(seq) == hashlib.sha256(copy).digest(), 'Conflicting paired copy')
-          self.acknowledge(self.links[other])
-          self.next_rx[other] += 1
-          self.early_copies += 1
+        if self.eager:
+          self._eager_copy(secret, kind, seq, maximum, deadline, 1-j, len(data))
         return data
     require(self.next_rx == [seq, seq], 'Incomplete paired replay')
-    remaining = deadline - time.monotonic()
-    require(remaining > 0, 'Paired USB receipt expired')
-    return usb_receive(self.links[0], secret, kind, seq, maximum, timeout=remaining)
+    return self._read_lane(self.links[0], secret, kind, seq, maximum, deadline, cap=None)
 
-  def drain_idle(self, secret, kind, scheduled):
+  def _eager_copy(self, secret, kind, seq, maximum, deadline, lane, size, *, reserve_first=False):
+    from openpilot.tools.jetson.transport.base import LinkTimeout
+    # Do not wait for readiness or consume an older or future request.
+    link = self.links[lane]
+    if self.next_rx[lane] != seq or not select.select([link.sock], [], [], 0)[0]:
+      return
+    if (self.three_way or reserve_first) and not self.duplicate_available(link, size):
+      # A complete but shorter copy is not a fragment. Inspect only the
+      # header without consuming a prefix needed for a later receive.
+      import socket
+      from openpilot.selfdrive.modeld.jetlink import protocol as wire
+      rx = link.rx
+      header = bytes(rx.view[rx.start:min(rx.end, rx.start + wire.HEADER_SIZE)])
+      if len(header) < wire.HEADER_SIZE:
+        try:
+          header += link.sock.recv(wire.HEADER_SIZE - len(header), socket.MSG_PEEK | socket.MSG_DONTWAIT)
+        except (BlockingIOError, InterruptedError):
+          pass
+      if len(header) == wire.HEADER_SIZE:
+        require(wire.unpack_header(header)[5] == size + 32, 'Conflicting paired copy length')
+      # A fragment still owes its digest on the next receive or final receipt.
+      if not reserve_first:
+        self.partial_deferred += 1
+      return
+    try:
+      copy = self._read_lane(link, secret + b'pair' + bytes([lane]), kind, seq, maximum, deadline)
+    except LinkTimeout:
+      from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+      # Do not start inference or renew the read window after preemption
+      # with a complete request still queued.
+      if kind == Msg.INFER_REQ:
+        require(not self.duplicate_available(link, size), 'Unverified paired copy')
+      return
+    require(self.pending[seq] == hashlib.sha256(copy).digest(), 'Conflicting paired copy')
+    self.acknowledge(link)
+    self.next_rx[lane] += 1
+    if min(self.next_rx) > seq:
+      del self.pending[seq]
+    if not reserve_first:  # Reserve winners are counted separately by rescue_first.
+      self.early_copies += 1
+
+  def _idle_lanes(self):
+    # A reserve winner owes both ordinary copies. Neither lane can
+    # block verification of the other or expose the next request.
+    return sorted((j for j in (0, 1) if self.next_rx[j] < self.next_frame), key=self.next_rx.__getitem__)
+
+  def drain_idle(self, secret, kind, scheduled, *, deferred=None):
     # Verify delayed copies in the existing inter-frame slack. Never consume a new frame.
     from openpilot.tools.jetson.transport.base import LinkTimeout
     verified = 0
+    if deferred is None:
+      deferred = set()
     while self.pending:
+      self.idle_lane = None
       if scheduled-time.perf_counter_ns() <= 2_000_000:
         break
-      lane = self.next_rx.index(min(self.next_rx))
-      seq = self.next_rx[lane]
-      require(seq < self.next_frame and seq in self.pending, 'Invalid idle duplicate sequence')
-      link = self.links[lane]
+      lanes = self._idle_lanes()
+      require(lanes and all(self.next_rx[j] in self.pending for j in lanes), 'Invalid idle duplicate sequence')
+      sockets = [self.links[j].sock for j in lanes if j not in deferred]
       # Never wait for a redundant response. Leave the next wake-up to the normal frame clock.
-      if not select.select([link.sock], [], [], 0)[0] or scheduled-time.perf_counter_ns() <= 2_000_000:
+      ready = select.select(sockets, [], [], 0)[0] if sockets else []
+      if not ready or scheduled-time.perf_counter_ns() <= 2_000_000:
         break
+      lane = self.idle_lane = next(j for j in lanes if self.links[j].sock in ready)
+      seq = self.next_rx[lane]
+      link = self.links[lane]
       try:
         data = usb_receive(link, secret + b'pair' + bytes([lane]), kind, seq, 8192, timeout=.0008)
       except LinkTimeout:
-        break  # leave the buffered prefix for the normal receive path
+        deferred.add(lane)  # Keep its prefix. Never restart its allowance in this drain.
+        continue
       require(self.pending[seq] == hashlib.sha256(data).digest(), 'Conflicting paired copy')
       self.acknowledge(link)
       self.next_rx[lane] += 1
@@ -5044,29 +5109,38 @@ def home_ncm_snapshot(net=Path('/sys/class/net/usb0'), proc=Path('/proc/net')):
   try:
     index = int((net / 'ifindex').read_text())
     carrier = (net / 'carrier').read_text().strip() == '1'
+    changes = int((net / 'carrier_changes').read_text())
   except (OSError, ValueError):
-    index = carrier = None
+    index = carrier = changes = None
   local = f'{int.from_bytes(socket.inet_aton(COMMA), sys.byteorder):08X}'
   listeners = set()
   observed = []
   for name, hosts in (('tcp', ('00000000', local)), ('tcp6', ('0'*32,))):
     try:
       rows = (proc / name).read_text().splitlines()
+    except FileNotFoundError:
+      continue  # An optional table can be absent on this kernel.
     except OSError:
-      continue
+      # A partial set cannot establish a baseline or prove preservation.
+      listeners.clear()
+      break
     observed.append(name)
     for row in rows:
       cols = row.split()
       if len(cols) > 9 and cols[3] == '0A' and cols[1] in (f'{addr}:1B58' for addr in hosts) and cols[9].isdigit() and int(cols[9]) > 0:
         listeners.add(int(cols[9]))
-  return dict(usb0_ifindex=index, carrier=carrier, tables=observed, port7000_listeners=sorted(listeners))
+  return dict(usb0_ifindex=index, carrier=carrier, carrier_changes=changes, tables=observed, port7000_listeners=sorted(listeners))
 
 
 def home_preservation(before, after):
-  index = before['usb0_ifindex']
+  # Like fe_check, reject a recovered carrier or a partially replaced listener set.
+  index, changes = before['usb0_ifindex'], before.get('carrier_changes')
+  listeners = before['port7000_listeners']
   return dict(before=before, after=after, scope='boundary_samples_only',
-              same_usb0=type(index) is int and index > 0 and index == after['usb0_ifindex'] and before['carrier'] is after['carrier'] is True,
-              same_listener=bool(set(before['port7000_listeners']).intersection(after['port7000_listeners'])))
+              same_usb0=type(index) is int and index > 0 and index == after['usb0_ifindex'] and before['carrier'] is after['carrier'] is True
+                        and type(changes) is int and changes >= 0 and changes == after.get('carrier_changes'),
+              same_listener=bool(listeners) and listeners == after['port7000_listeners']
+                            and set(before.get('tables', ())).issubset(after.get('tables', ())))
 
 
 @contextmanager
@@ -5078,18 +5152,32 @@ def home_bulk_monitor(proof, frame_check, evidence):
   stop = threading.Event()
   due = threading.Event()
   errors = []
-  last = time.monotonic_ns()
-  evidence.update(samples=0, max_gap_ns=0, passed=False)
+  stamp_lock = threading.Lock()
+  last = seen = time.monotonic_ns()
+  first = None
+  evidence.update(samples=0, max_gap_ns=0, passed=False, baseline=before, span_ns=0)
+  def stamp(*, sampled):
+    nonlocal first, last, seen
+    # The frame and monitor threads share one time line. Keep I/O outside
+    # the lock, and never let a frame check refresh the sample deadline.
+    with stamp_lock:
+      now = time.monotonic_ns()
+      require(now >= seen, 'NCM monitor clock reversed')
+      seen = now
+      gap = now-last
+      if sampled:
+        if first is None:
+          first = now
+        evidence['span_ns'] = now-first
+        evidence['max_gap_ns'] = max(evidence['max_gap_ns'], gap)
+        evidence['samples'] += 1
+        last = now
+      require(gap <= 3_000_000_000, 'NCM monitor stalled')
   def sample():
-    nonlocal last
     status = home_preservation(before, home_ncm_snapshot())
     require(status['same_usb0'] and status['same_listener'], 'NCM or 7000 listener changed')
     require(agnos_owner_proof(3) == proof, 'AGNOS holder changed')
-    now = time.monotonic_ns()
-    evidence['max_gap_ns'] = max(evidence['max_gap_ns'], now-last)
-    evidence['samples'] += 1
-    last = now
-    require(evidence['max_gap_ns'] <= 3_000_000_000, 'NCM monitor stalled')
+    stamp(sampled=True)
   def monitor():
     try:
       while not stop.is_set():
@@ -5104,7 +5192,7 @@ def home_bulk_monitor(proof, frame_check, evidence):
   def checked():
     if errors:
       raise RuntimeError(str(errors[0])) from errors[0]
-    require(time.monotonic_ns()-last <= 3_000_000_000, 'NCM monitor stalled')
+    stamp(sampled=False)
     return frame_check()
   checked.request_sample = due.set
   sample()
@@ -5122,6 +5210,24 @@ def home_bulk_monitor(proof, frame_check, evidence):
   evidence['passed'] = True
 
 
+def home_monitor_window(keep, monitor, elapsed):
+  """Tie the in-stream monitor to the same endpoints and the measured replay duration."""
+  # The outer samples can agree with each other even if a different listener
+  # set was present for the entire monitored interval.
+  baseline = monitor.get('baseline')
+  for row in (baseline, keep.get('before'), keep.get('after')):
+    if not (isinstance(row, dict) and row == baseline and row.get('carrier') is True
+            and type(row.get('usb0_ifindex')) is int and row['usb0_ifindex'] > 0
+            and type(row.get('carrier_changes')) is int and row['carrier_changes'] >= 0
+            and row.get('tables') in (['tcp'], ['tcp6'], ['tcp', 'tcp6'])
+            and isinstance(row.get('port7000_listeners'), list) and row['port7000_listeners']
+            and all(type(v) is int and v > 0 for v in row['port7000_listeners'])):
+      return False
+  span = monitor.get('span_ns')
+  return (type(span) is int and 0 < span <= (monitor['samples']-1) * monitor['max_gap_ns']
+          and valid_peak(elapsed) and 450 < elapsed <= span*1e-9)
+
+
 def home_verdict(report):
   """Strict detached result, independent of service status and driving approval."""
   paths = report.get('paths', {})
@@ -5137,7 +5243,7 @@ def home_verdict(report):
                       and report.get('previous_9001_identical') is True,
                 ai_20hz=tuned.get('sample_20hz_exact') is True and usb.get('steady_slot_hz') == 20
                         and all(usb.get(k) == 0 for k in ('misses', 'skipped', 'service_over_50ms'))
-                        and all(valid_peak(t) and 0 < t <= 50 for t in peaks),
+                        and all(valid_peak(t) and 0 < t < 50 for t in peaks),
                 sim_20fps=renderer.get('source') == 'cluster_sim_drive' and renderer.get('writes_20fps') is True
                           and renderer.get('render_and_output_within_50ms') is True
                           and all(panel.get(k) == 0 for k in ('missed', 'skipped', 'late_total'))
@@ -5146,18 +5252,26 @@ def home_verdict(report):
                 recovery=recovery.get('before_237ms') is True and recovery.get('before_700ms') is True)
   if 'bulk_probe' in report:
     path = home_ai_path(report)
+    keep = report.get('ncm_preservation', {})
     if report.get('agnos_owner_required'):
       continuity = usb.get('ncm_monitor')
       checks['ncm_during_bulk'] = (isinstance(continuity, dict) and continuity.get('passed') is True
                                    and type(continuity.get('samples')) is int and continuity['samples'] >= 151
                                    and type(continuity.get('max_gap_ns')) is int and 0 < continuity['max_gap_ns'] <= 3_000_000_000)
+      if checks['ncm_during_bulk']:
+        # First and last samples enclose the stream. Even with every gap
+        # at its maximum, they must cover 9000 slots plus the final work.
+        span_limit = (continuity['samples']-1) * continuity['max_gap_ns']
+        elapsed = usb.get('steady_elapsed_s')
+        checks['ncm_during_bulk'] = (span_limit > 450_000_000_000 and
+                                     ('steady_elapsed_s' not in usb or valid_peak(elapsed) and 450 < elapsed <= span_limit*1e-9))
+      checks['ncm_window'] = checks['ncm_during_bulk'] and home_monitor_window(keep, continuity, elapsed)
       hello = usb.get('bulk_hello')
       proof = hello.get('agnos_owner') if isinstance(hello, dict) else None
       checks['boot_mapping'] = (path == 'ffs_bulk' and isinstance(proof, dict) and proof.get('mapped') is True
                                 and proof.get('profile') == '18.4' and type(proof.get('mapped_since_ns')) is int
                                 and proof['mapped_since_ns'] > 0 and type(proof.get('interface')) is int
                                 and proof.get('interface') == tuned.get('bulk', {}).get('interface') == 3)
-    keep = report.get('ncm_preservation', {})
     checks.update(transport=path is not None and report.get('ai_path_measured') == report.get('ai_path_requested') == path,
                   ncm=keep.get('same_usb0') is True, listener_7000=keep.get('same_listener') is True)
     if path == 'ncm_tcp':
@@ -6801,19 +6915,34 @@ def bulk_gadget(root=Path('/sys/kernel/config/usb_gadget/g1'), mount=Path('/dev/
           'No active SuperSpeed g1')
   configs = list((root / 'configs').iterdir())
   require(len(configs) == 1, 'Ambiguous g1 configuration')
-  targets = [p.resolve(strict=True) for p in configs[0].iterdir() if p.is_symlink()]
+  links = {p.name: p.resolve(strict=True) for p in configs[0].iterdir() if p.is_symlink()}
+  targets = links.values()
   functions = (root / 'functions').resolve(strict=True)
-  require(any(p.parent == functions and p.name.startswith('ncm.') and (p / 'ifname').read_text().strip() == 'usb0'
-              for p in targets), 'Missing co-resident usb0')
+  ncm = [p for p in targets if p.parent == functions and p.name.startswith('ncm.')]
+  require(len(ncm) == 1 and (ncm[0] / 'ifname').read_text().strip() == 'usb0', 'Missing or ambiguous co-resident usb0')
   if functions / 'ffs.nexo-ai' not in targets:
     return None
-  records = [line.split(' - ', 1)[1].split()[:2] for line in mounts.read_text().splitlines()
-             if line.split()[4] == str(mount)]
+  # Match the prebind owner's two distinct FunctionFS links even after enumeration.
+  ffs = [p for p in targets if p.name.startswith('ffs.')]
+  require(len(ffs) == 2 and functions / 'ffs.adb' in ffs, 'Missing ADB or ambiguous FunctionFS owner')
+  # A bind mount over ep1 or ep2 can redirect data to the owner's ep0 without
+  # changing the parent mount, source name or any symlink.
+  endpoints = tuple(mount / ep for ep in ('ep0', 'ep1', 'ep2'))
+  points = {str(ep) for ep in endpoints}
+  records = []
+  for line in mounts.read_text().splitlines():
+    point = line.split()[4]
+    require(point not in points, 'Shadowed FunctionFS endpoint')
+    if point == str(mount):
+      records.append(line.split(' - ', 1)[1].split()[:2])
   require(not mount.is_symlink() and records == [['functionfs', 'nexo-ai']], 'Untrusted FunctionFS mount')
-  require(all((mount / ep).is_file() and not (mount / ep).is_symlink() for ep in ('ep0', 'ep1', 'ep2')),
-          'Missing dedicated FunctionFS endpoints')
+  require(all(ep.is_file() and not ep.is_symlink() for ep in endpoints), 'Missing dedicated FunctionFS endpoints')
   ids = tuple(int((root / field).read_text(), 16) for field in ('idVendor', 'idProduct'))
   require(all(0 < v <= 65535 for v in ids), 'Invalid gadget identity')
+  if ids == (0x04d8, 0x1234):
+    # Keep the published bulk_prebind layout even when usb0 and the endpoints survive.
+    require(configs[0].name == 'c.1' and not configs[0].is_symlink()
+            and links == {n: functions / n for n in ('ncm.0', 'ffs.adb', 'ffs.nexo-ai')}, 'Changed AGNOS layout')
   return ids
 
 
@@ -6824,42 +6953,146 @@ def agnos_owner_proof(interface, run=Path('/run/nexo-fe-bulk'), mount=Path('/dev
     info = path.lstat()
     require(info.st_uid == 0 and not info.st_mode & 0o022 and not path.is_symlink(), 'Untrusted AGNOS holder')
   require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 512, 'Invalid AGNOS mapping record')
-  data = json.loads(record.read_bytes())
+  # retain() atomically replaces or withdraws mapped.json without unbinding g1.
+  # Keep the same bounded receipt through its read, then recheck it after ep0.
+  with open(record, 'rb', opener=lambda path, flags: os.open(path, flags | os.O_NONBLOCK | os.O_NOFOLLOW)) as source:
+    require(os.path.samestat(info, os.fstat(source.fileno())), 'Changed AGNOS receipt')
+    raw = source.read(513)
+    require(len(raw) == info.st_size, 'Changed AGNOS receipt size')
+  data = json.loads(raw)
   control = (mount / 'ep0').lstat()
-  ids = [int(row.split()[0]) for row in mounts.read_text().splitlines() if row.split()[4] == str(mount)
-         and row.split(' - ', 1)[1].split()[:2] == ['functionfs', 'nexo-ai']]
+  rows = [row for row in mounts.read_text().splitlines() if row.split()[4] == str(mount)]
+  require(len(rows) == 1 and not mount.is_symlink() and rows[0].split(' - ', 1)[1].split()[:2] == ['functionfs', 'nexo-ai'],
+          'Ambiguous AGNOS FunctionFS mount')
   require(isinstance(data, dict) and data.get('profile') == '18.4' and data.get('mapped') is True
           and type(data.get('interface')) is int and data['interface'] == interface == 3
           and type(data.get('mapped_since_ns')) is int and 0 < data['mapped_since_ns'] <= time.monotonic_ns()
           and type(data.get('pid')) is int and data['pid'] > 1 and Path(f"/proc/{data['pid']}").is_dir()
-          and ids == [data.get('mount_id')] and data.get('ep0') == [control.st_dev, control.st_ino],
-          'Stale or mismatched AGNOS mapping')
+          and type(data.get('mount_id')) is int and data['mount_id'] == int(rows[0].split()[0])
+          and stat.S_ISREG(control.st_mode) and data.get('ep0') == [control.st_dev, control.st_ino]
+          and all(type(n) is int for n in data['ep0']), 'Stale or mismatched AGNOS mapping')
+  require(os.path.samestat(control, (mount / 'ep0').lstat()), 'Changed AGNOS control endpoint')
+  current = record.lstat()
+  require(os.path.samestat(info, current) and info.st_ctime_ns == current.st_ctime_ns, 'Changed AGNOS receipt')
   return data
 
 
-def bulk_target(net, ids):
-  """Select only the unclaimed AI interface on the same physical device as cdc_ncm."""
+def bulk_target(net, ids, *, claimed=False):
+  """Check the dedicated AI mapping on the same physical device as cdc_ncm."""
+  from os.path import samestat
   ncm = net.resolve(strict=True)
   device = ncm.parent
   def number(path):
     return int(path.read_text().strip(), 16)
-  require((ncm / 'driver').resolve(strict=True).name == 'cdc_ncm' and float((device / 'speed').read_text()) >= 5000
+  ncm_driver = (ncm / 'driver').resolve(strict=True)
+  require(ncm_driver.name == 'cdc_ncm' and float((device / 'speed').read_text()) >= 5000
           and tuple(number(device / field) for field in ('idVendor', 'idProduct')) == ids, 'Unexpected NCM parent')
   choices = [p for p in device.glob(device.name + ':*') if (p / 'interface').is_file()
              and (p / 'interface').read_text().strip() == 'NEXO FE AI bench']
   require(len(choices) == 1, 'Missing or ambiguous dedicated AI interface')
   target, = choices
-  require(target != ncm and target.parent == device and not target.is_symlink()
-          and not (target / 'driver').is_symlink() and not (target / 'driver').exists()
+  identity = target.lstat()
+  driver = target / 'driver'
+  def bound(link, owner):
+    return link.is_symlink() and link.is_dir() and link.resolve(strict=True) == owner
+  def ai_binding():
+    # Linux registers usbfs and cdc_ncm under the same USB bus drivers directory.
+    return bound(driver, ncm_driver.with_name('usbfs')) if claimed else not driver.is_symlink() and not driver.exists()
+  require(target != ncm and target.parent == device and not target.is_symlink() and ai_binding()
           and all(number(target / field) == 255 for field in ('bInterfaceClass', 'bInterfaceSubClass', 'bInterfaceProtocol'))
           and number(target / 'bAlternateSetting') == 0, 'Reserved or active interface')
-  endpoints = list(target.glob('ep_*'))
-  require(len(endpoints) == 2 and all(number(p / 'bmAttributes') == 2 and number(p / 'wMaxPacketSize') == 1024
-                                     for p in endpoints), 'Invalid SS bulk endpoints')
-  out_addr, in_addr = sorted(number(p / 'bEndpointAddress') for p in endpoints)
+  def endpoint_ids(path):
+    entries = {}
+    for ep in path.glob('ep_*'):
+      info = ep.lstat()
+      entries[ep] = (info.st_dev, info.st_ino)
+    return entries
+  endpoints = endpoint_ids(target)
+  scanned = {target: endpoints}
+  require(number(target / 'bNumEndpoints') == len(endpoints) == 2
+          and all(number(p / 'bmAttributes') == 2 and number(p / 'wMaxPacketSize') == 1024 for p in endpoints),
+          'Invalid AI SS bulk endpoints')
+  addresses = [number(p / 'bEndpointAddress') for p in endpoints]
+  require(all(not p.is_symlink() and p.name == f'ep_{addr:02x}' for p, addr in zip(endpoints, addresses, strict=True)),
+          'Changed bulk endpoint path')
+  out_addr, in_addr = sorted(addresses)
   require(1 <= out_addr <= 15 and 129 <= in_addr <= 143, 'Invalid bulk directions')
-  return (int((device / 'busnum').read_text()), int((device / 'devnum').read_text()),
-          int((device / 'bConfigurationValue').read_text()), number(target / 'bInterfaceNumber'), in_addr, out_addr)
+  # libusb claims a number, not a sysfs path. The two must still identify the same interface.
+  config = int((device / 'bConfigurationValue').read_text())
+  interface = number(target / 'bInterfaceNumber')
+  require(target.name == f'{device.name}:{config}.{interface}'
+          and (ids != (0x04d8, 0x1234) or (config, interface) == (1, 3)), 'Changed AI interface mapping')
+  companions = ()
+  data_driver = None
+  if ids == (0x04d8, 0x1234):
+    # The detached AGNOS owner publishes precisely NCM control/data, ADB and AI.
+    # Check the decimal sysfs counts even if all four interface paths still exist.
+    require(int((device / 'bNumConfigurations').read_text()) == 1 and int((device / 'bNumInterfaces').read_text()) == 4,
+            'Changed AGNOS USB layout')
+    peers = set(device.glob(device.name + ':*')) - {target}
+    require(len(peers) == 3 and ncm in peers, 'Missing AGNOS companion interfaces')
+    slots, occupied = {}, set(addresses)
+    for peer in peers:
+      slot = number(peer / 'bInterfaceNumber')
+      require(not peer.is_symlink() and 0 <= slot < 3 and peer.name == f'{device.name}:1.{slot}', 'Changed AGNOS companion slot')
+      cls = number(peer / 'bInterfaceClass')
+      if peer == ncm or cls == 10:
+        # AGNOS f_ncm exposes the two NTB endpoints only on data alt 1. A
+        # directory listing can still reflect the previous alternate setting.
+        fields = ('bInterfaceSubClass', 'bInterfaceProtocol', 'bAlternateSetting', 'bNumEndpoints')
+        descriptor = (cls, *(number(peer / name) for name in fields))
+        expected = (2, 13, 0, 0, 1) if peer == ncm else (10, 0, 1, 1, 2)
+        require(descriptor == expected, 'Changed NCM control or active data interface')
+      if cls == 10:
+        # Active endpoints can outlive a data interface unbind. cdc_ncm owns both interfaces.
+        data_driver = peer / 'driver'
+        require(bound(data_driver, ncm_driver), 'Changed NCM data driver')
+      elif cls == 255:
+        require(number(peer / 'bInterfaceSubClass') == 0x42 and number(peer / 'bInterfaceProtocol') == 1
+                and number(peer / 'bAlternateSetting') == 0 and number(peer / 'bNumEndpoints') == 2, 'Changed ADB interface')
+      # IN and OUT may share a number, but never the full endpoint address.
+      active = []
+      scanned[peer] = endpoint_ids(peer)
+      for ep in scanned[peer]:
+        addr = number(ep / 'bEndpointAddress')
+        require(not ep.is_symlink() and ep.name == f'ep_{addr:02x}' and addr not in occupied, 'Ambiguous AGNOS endpoint')
+        # Match the complete AGNOS descriptor, including the upper bits.
+        # The NCM notification endpoint uses the periodic interrupt type.
+        transfer = number(ep / 'bmAttributes')
+        if peer == ncm:
+          require(transfer == 3 and 129 <= addr <= 143 and number(ep / 'wMaxPacketSize') == 16,
+                  'Invalid NCM notification endpoint')
+        else:
+          require(transfer == 2 and number(ep / 'wMaxPacketSize') == 1024, 'Invalid NCM or ADB SS bulk endpoint')
+        occupied.add(addr)
+        active.append(addr)
+      if peer == ncm:
+        require(len(active) == 1, 'Missing or ambiguous NCM notification endpoint')
+      else:
+        active.sort()
+        require(len(active) == 2 and 1 <= active[0] <= 15 and 129 <= active[1] <= 143, 'Missing active NCM or ADB endpoints')
+      slots[cls] = (slot, *active)
+    require(slots.keys() == {2, 10, 255}, 'Missing NCM data or ADB interface')
+    # f_ncm assigns consecutive control/data IDs for a single association.
+    require(slots[10][0] == slots[2][0] + 1, 'Changed NCM interface pair')
+    # A second valid enumeration can keep the same AI addresses while
+    # exchanging NCM and ADB endpoints. Preserve ownership in class order.
+    companions = slots[2], slots[10], slots[255]
+  bus, address = int((device / 'busnum').read_text()), int((device / 'devnum').read_text())
+  # An unbind during the descriptor walk can be hidden by releaseInterface().
+  # A missing driver is only evidence of an unclaimed interface if the
+  # same interface is still present at the end of the scan.
+  require(target.is_dir() and samestat(identity, target.lstat())
+          and net.resolve(strict=True) == ncm and bound(ncm / 'driver', ncm_driver)
+          and (data_driver is None or bound(data_driver, ncm_driver)) and ai_binding(), 'USB binding changed during scan')
+  if data_driver is not None:
+    # cdc_ncm can stay bound while the data interface switches to its idle alternate.
+    require(number(data_driver.parent / 'bAlternateSetting') == 1 and number(data_driver.parent / 'bNumEndpoints') == 2,
+            'NCM data interface changed during scan')
+  # A reset can recreate the same endpoint addresses without changing
+  # the interface path. Never combine descriptors from different scans.
+  require(all(endpoint_ids(path) == entries for path, entries in scanned.items()), 'USB endpoints changed during scan')
+  return (bus, address, config, interface, in_addr, out_addr, *companions)
 
 
 def send_ai_fd():
@@ -6879,8 +7112,9 @@ def send_ai_fd():
   target = tuple(map(int, sys.argv[2:]))
   bus, address, config, interface, _, _ = target
   ids = (0x04d8, 0x1234)
-  require(1 <= bus <= 255 and 1 <= address <= 127 and (config, interface) == (1, 3)
-          and bulk_target(net, ids) == target, 'Invalid AGNOS AI target')
+  require(1 <= bus <= 255 and 1 <= address <= 127 and (config, interface) == (1, 3), 'Invalid AGNOS AI target')
+  mapping = bulk_target(net, ids)
+  require(mapping[:6] == target, 'Invalid AGNOS AI target')
   with socket.socket(fileno=1) as channel:
     require(channel.family == socket.AF_UNIX and channel.type == socket.SOCK_SEQPACKET, 'Invalid descriptor channel')
     fd = os.open(f'/dev/bus/usb/{bus:03d}/{address:03d}', os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
@@ -6890,7 +7124,7 @@ def send_ai_fd():
               'Unexpected usbfs node')
       # Linux arm64 USBDEVFS_DROP_PRIVILEGES = _IOW("U", 30, __u32). Only AI can be claimed.
       fcntl.ioctl(fd, 0x4004551e, struct.pack('=I', 1 << interface))
-      require(bulk_target(net, ids) == target, 'USB changed before handoff')
+      require(bulk_target(net, ids) == mapping, 'USB changed before handoff')
       try:
         if socket.send_fds(channel, [b'AI3'], [fd]) != 3:
           raise SystemExit(73)
@@ -6932,22 +7166,68 @@ def ai_usb_fd(iface, target):
 
 
 @contextmanager
-def bulk_host(ids):
+def bulk_host(ids, *, expected=None):
   import usb1
+  from socket import if_nametoindex
   from openpilot.selfdrive.modeld.jetlink import protocol as wire
   from openpilot.tools.jetson.transport.usbbulk import UsbBulkTransport
-  net = Path('/sys/class/net') / usb_interface() / 'device'
+
+  class TimedBulk(UsbBulkTransport):
+    frame_until = None
+    io_floor_ns = 0
+
+    def _check_io(self):
+      # libusb rounds the timeout up to at least 1 ms and can return
+      # partial progress on timeout. Check completion before accepting it.
+      if self.frame_until is not None:
+        now = time.perf_counter_ns()
+        require(self.io_floor_ns <= now < self.frame_until, 'Bulk deadline exceeded')
+        self.io_floor_ns = now
+
+    def _ms(self, timeout):
+      # Jetlink starts each relative timeout after dispatch. Recheck the
+      # original deadline at every libusb call, including fragmented I/O.
+      if self.frame_until is not None:
+        self._check_io()
+        left = (self.frame_until - self.io_floor_ns) * 1e-9
+        timeout = left if timeout is None else min(left, timeout)
+      return super()._ms(timeout)
+
+    def _read_into(self, dest, timeout):
+      n = super()._read_into(dest, timeout)
+      self._check_io()
+      return n
+
+    def _write(self, bufs):
+      n = super()._write(bufs)
+      self._check_io()
+      return n
+
+  iface = usb_interface()
+  index = if_nametoindex(iface)
+  net = Path('/sys/class/net') / iface / 'device'
+
+  def check_ncm(stage):
+    require(usb_interface() == iface and if_nametoindex(iface) == index, 'NCM changed ' + stage)
+
   target = bulk_target(net, ids)
-  bus, address, config, interface, ep_in, ep_out = target
+  # The seed claim is released while the CPU computes its reference. Match
+  # the original host route and all endpoint owners before reopening libusb.
+  mapping = (ids, iface, index, target)
+  require(expected is None or expected == mapping, 'USB mapping changed since bulk challenge')
+  bus, address, config, interface, ep_in, ep_out = target[:6]
   from contextlib import ExitStack
   with usb1.USBContext() as context, ExitStack() as scope:
     devices = [d for d in context.getDeviceIterator(skip_on_error=True)
                if (d.getBusNumber(), d.getDeviceAddress(), d.getVendorID(), d.getProductID()) == (bus, address, *ids)]
     require(len(devices) == 1 and devices[0].getDeviceSpeed() >= usb1.SPEED_SUPER, 'Bulk device changed')
+    # Enumeration and descriptor reads can outlive a route even when every
+    # USB attribute stays unchanged. Recheck before opening and claiming AI.
+    check_ncm('before AI open')
     if JETSON_AI_FD:
       require(ids == (0x04d8, 0x1234) and callable(getattr(context, 'wrapSysDevice', None)),
               'AGNOS requires libusb1 wrapSysDevice')
-      fd = scope.enter_context(ai_usb_fd(net.parent.name, target))
+      fd = scope.enter_context(ai_usb_fd(net.parent.name, target[:6]))
       handle = context.wrapSysDevice(fd)
     else:
       handle = devices[0].open()
@@ -6956,12 +7236,25 @@ def bulk_host(ids):
         dev = handle.getDevice()
         require((dev.getVendorID(), dev.getProductID(), dev.getDeviceAddress()) == (*ids, address)
                 and dev.getBusNumber() in (0, bus), 'Wrapped USB identity changed')
+      # A fallback route to another cdc_ncm adapter must not attest this claim.
+      check_ncm('after AI open')
       require(handle.getConfiguration() == config and bulk_target(net, ids) == target, 'Changed USB configuration')
+      check_ncm('before AI claim')
       handle.claimInterface(interface)
       try:
-        link = UsbBulkTransport(handle, timeout_ms=OUTAGE_MS, interface=interface, ep_in=ep_in, ep_out=ep_out)
+        # A blocking claim may span a configuration or endpoint change.
+        # Linux binds the claimed interface to usbfs until release.
+        def check_claim():
+          require(handle.getConfiguration() == config and bulk_target(net, ids, claimed=True) == target,
+                  'USB changed during AI claim')
+          check_ncm('during AI claim')
+        check_claim()
+        link = TimedBulk(handle, timeout_ms=OUTAGE_MS, interface=interface, ep_in=ep_in, ep_out=ep_out)
         link.wire_protocol = wire
+        link.mapping = mapping
         yield link
+        # Release hides a lost usbfs binding, so also sample while still claimed.
+        check_claim()
       finally:
         handle.releaseInterface(interface)
     finally:
@@ -6972,7 +7265,7 @@ def bulk_host(ids):
       else:
         handle.close()
   require(bulk_target(net, ids) == target, 'USB changed during AI replay')
-  usb_interface()
+  check_ncm('during AI replay')
 
 
 def bulk_ffs(reader, writer):
@@ -6986,25 +7279,44 @@ def bulk_ffs(reader, writer):
     tx_align = wire.GADGET_TX_ALIGN
     frame_until = None
     writev_ns = 0
+    first_write_ns = last_read_ns = None
+    # A later fragment must not hide a reversed tag or syscall boundary.
+    io_floor_ns = 0
 
     def send_tagged(self, secret, kind, seq, payload, timeout):
-      # Feed the existing JLNK tag domain in two parts. Do not duplicate the full image.
-      import hmac
-      import struct
       started = time.perf_counter_ns()
       until = self.frame_until if self.frame_until is not None else started + int(timeout*1e9)
-      signer = hmac.new(secret, struct.pack('<II', kind, seq), 'sha256')
-      signer.update(payload)
-      tag = signer.digest()
-      self.auth_ns = time.perf_counter_ns()-started
+      # The worker may resume after the dispatch check. A late or
+      # reversed tag interval must never reach the frame writer.
+      require(self.io_floor_ns <= started < until, 'Bulk deadline exceeded')
+      tag = usb_tag(secret, kind, seq, payload)
+      ended = time.perf_counter_ns()
+      require(started <= ended < until, 'Bulk deadline exceeded')
+      self.io_floor_ns = ended
+      self.auth_ns = ended-started
       self.writev_ns = 0
+      self.first_write_ns = self.last_read_ns = None
       self.send(kind, seq, (tag, payload), timeout=bulk_remaining(until))
 
     def _read_limit(self, missing):
       return self.read_chunk
 
     def _read_into(self, dest, timeout):
-      n = os.readv(reader, [dest])
+      # A delayed recv can start its relative timeout after the frame budget has expired.
+      until = self.frame_until
+      if until is not None:
+        bulk_remaining(until)
+      bufs = [dest]
+      # Match the write path. A worker can resume after the budget
+      # check, and a reversed completion cannot validate this fragment.
+      if until is not None:
+        started = time.perf_counter_ns()
+        require(self.io_floor_ns <= started < until, 'Bulk deadline exceeded')
+      n = os.readv(reader, bufs)
+      if until is not None:
+        self.last_read_ns = time.perf_counter_ns()
+        require(started <= self.last_read_ns < until, 'Bulk deadline exceeded')
+        self.io_floor_ns = self.last_read_ns
       require(n > 0, 'Bulk disconnected')
       return n
 
@@ -7012,8 +7324,18 @@ def bulk_ffs(reader, writer):
       if self.frame_until is not None:
         bulk_remaining(self.frame_until)
       started = time.perf_counter_ns()
+      # The worker can resume late even after the budget check. Test the
+      # measured syscall boundaries before issuing or crediting the write.
+      if self.frame_until is not None:
+        require(self.io_floor_ns <= started < self.frame_until, 'Bulk deadline exceeded')
       n = os.writev(writer, bufs)
-      self.writev_ns += time.perf_counter_ns()-started
+      ended = time.perf_counter_ns()
+      if self.first_write_ns is None:
+        self.first_write_ns = started
+      self.writev_ns += ended-started
+      if self.frame_until is not None:
+        require(started <= ended < self.frame_until, 'Bulk deadline exceeded')
+        self.io_floor_ns = ended
       require(n == sum(b.nbytes for b in bufs), 'Short FunctionFS transfer')
       return n
 
@@ -7029,15 +7351,29 @@ def bulk_endpoints(ids):
   """Keep data fd ownership in the worker even if a FunctionFS syscall ignores O_NONBLOCK."""
   from contextlib import ExitStack
   require(bulk_gadget() == ids, 'Changed g1 identity')
+  # Identical VID/PID and endpoint names do not prove that both opens
+  # borrowed the same FunctionFS instance. Never open the owner's ep0.
+  mount = Path('/dev/ffs-nexo-ai')
+  expected = {name: (mount / name).lstat() for name in ('ep0', 'ep1', 'ep2')}
+  require(all(stat.S_ISREG(info.st_mode) for info in expected.values()), 'Invalid FunctionFS endpoint')
+
+  def verify():
+    # Stable FunctionFS files alone cannot attest the active NCM/ADB composite.
+    require(bulk_gadget() == ids, 'Changed FunctionFS mount')
+    require(all(os.path.samestat(info, (mount / name).lstat()) for name, info in expected.items()),
+            'Changed FunctionFS endpoint')
+
   with ExitStack() as stack:
     def endpoint(name, mode):
-      fd = os.open('/dev/ffs-nexo-ai/' + name, mode | os.O_NOFOLLOW | os.O_CLOEXEC)
+      fd = os.open(mount / name, mode | os.O_NOFOLLOW | os.O_CLOEXEC)
       stack.callback(os.close, fd)
+      require(os.path.samestat(expected[name], os.fstat(fd)), 'Changed FunctionFS descriptor')
       fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
       return fd
     stream = bulk_ffs(endpoint('ep1', os.O_RDONLY), endpoint('ep2', os.O_WRONLY))
-    require(bulk_gadget() == ids, 'Changed FunctionFS mount')
+    verify()
     yield stream
+    verify()
 
 
 def bulk_remaining(until):
@@ -7070,6 +7406,13 @@ def bulk_io(ids, secret, opener=bulk_endpoints):
           # A timeout between frames belongs to the new slot, not the last reply.
           roundtrip.started_ns = started
           transfer.stage = roundtrip.stage = stage
+          return deadline
+
+        def stamp(previous, until):
+          # A later read can hide a reversed clock during the image digest.
+          now = time.perf_counter_ns()
+          require(previous <= now < until, 'Bulk deadline exceeded')
+          return now
 
         def transfer(seq, packet, until, after_write=None):
           nonlocal deadline
@@ -7083,25 +7426,34 @@ def bulk_io(ids, secret, opener=bulk_endpoints):
           if hasattr(stream, 'frame_until'):
             stream.frame_until = until
           usb_send(stream, secret, Msg.INFER_REQ, seq, packet, timeout=bulk_remaining(until))
-          written = time.perf_counter_ns()
+          written = ready = stamp(entered, until)
           transfer.write_parts = (stream.auth_ns, stream.writev_ns) if hasattr(stream, 'auth_ns') else None
           read_cpu = time.thread_time_ns()
           read_queue = home_runqueue_ns(fd) if fd is not None else None
-          transfer.after_write_ns = 0
           if after_write is not None:
             transfer.stage = roundtrip.stage = 'image_digest'
             require(not stop.is_set(), 'Abandoned bulk session')
-            bulk_remaining(until)
+            digesting = stamp(written, until)
             after_write()
-            transfer.after_write_ns = time.perf_counter_ns()-written
+            ready = stamp(digesting, until)
+          transfer.after_write_ns = ready-written
           require(not stop.is_set(), 'Abandoned bulk session')
-          timeout = bulk_remaining(until)
+          reading = stamp(ready, until)
           transfer.stage = roundtrip.stage = 'read'
-          reply = usb_receive(stream, secret, Msg.INFER_RESP, seq, 5164, timeout=timeout)
-          received = time.perf_counter_ns()
+          reply = usb_receive(stream, secret, Msg.INFER_RESP, seq, 5164, timeout=(until-reading)*1e-9)
+          received = stamp(reading, until)
           finish_cpu = time.thread_time_ns()
           finish_queue = home_runqueue_ns(fd) if fd is not None else None
           bulk_remaining(until)
+          # A FunctionFS reply must belong to this request, including
+          # when the transport split the write or read into fragments.
+          transfer.io_bounds = None
+          if hasattr(stream, 'first_write_ns'):
+            require(not stream.rx.available, 'Unexpected bulk read-ahead')
+            begin, end = stream.first_write_ns, stream.last_read_ns
+            require(begin is not None and end is not None and entered + stream.auth_ns <= begin <= written - stream.writev_ns
+                    and written + transfer.after_write_ns <= end <= received, 'Invalid bulk syscall interval')
+            transfer.io_bounds = (begin-entered, received-end)
           transfer.stage = roundtrip.stage = 'verify'
           transfer.timing = (entered, written, received, write_cpu, read_cpu, finish_cpu, write_queue, read_queue, finish_queue)
           return reply
@@ -7171,7 +7523,7 @@ def bulk_io(ids, secret, opener=bulk_endpoints):
 
 
 @contextmanager
-def bulk_ready(progress):
+def bulk_ready(progress, *, replay=False):
   """Open before advertising the NCM port so SSH delivers host failures instead of a TCP EOF."""
   from contextlib import ExitStack
   with ExitStack() as scope:
@@ -7179,7 +7531,10 @@ def bulk_ready(progress):
     if HOME_BULK:
       progress['phase'] = 'bulk_host_open'
       try:
-        stream = scope.enter_context(bulk_host(HOME_BULK))
+        # An unsuccessful reopen also consumes the challenge.
+        expected = progress.pop('bulk_mapping', None)
+        require((expected is not None) == replay, 'Missing or repeated bulk challenge')
+        stream = scope.enter_context(bulk_host(HOME_BULK, expected=expected))
       except Exception as exc:
         code = getattr(exc, 'value', None) or getattr(exc, 'errno', None)
         reason = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else type(exc).__name__
@@ -7188,18 +7543,39 @@ def bulk_ready(progress):
     yield stream
     if stream is not None:
       progress['phase'] = 'bulk_host_release'
+  # Only retain a seed mapping after the challenge and clean release.
+  if stream is not None and not replay:
+    progress['bulk_mapping'] = stream.mapping
+
+
+def bulk_reply(stream, secret, seq, payload, until, panel=None):
+  # On the Jetson libusb path, include authentication in the same absolute
+  # budget as receive and inference. Never start a stale response write.
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  started = time.perf_counter_ns()
+  require(started < until, 'Bulk deadline exceeded')
+  tag = usb_tag(secret, Msg.INFER_RESP, seq, payload)
+  tagged = time.perf_counter_ns()
+  require(started <= tagged < until, 'Bulk deadline exceeded')
+  if panel is not None:
+    panel.check()
+  sending = time.perf_counter_ns()
+  require(tagged <= sending < until, 'Bulk deadline exceeded')
+  stream.send(Msg.INFER_RESP, seq, (tag, payload), timeout=(until-sending)*1e-9)
+  completed = time.perf_counter_ns()
+  require(sending <= completed < until, 'Bulk deadline exceeded')
+  return completed
 
 
 def bulk_hello_host(control, secret, stream):
   """Claim only the co-resident AI interface. No seed or inference on this domain."""
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
   usb_send(control, secret, Msg.HELLO_RESP, 0, b'ffs1'+bytes([stream.interface]))
-  until = time.perf_counter_ns()+OUTAGE_MS*1_000_000
+  until = stream.frame_until = time.perf_counter_ns()+OUTAGE_MS*1_000_000
   domain = secret+b'ffs-test'
   packet = usb_receive(stream, domain, Msg.INFER_REQ, 1, 16319, timeout=bulk_remaining(until))
   require(len(packet) == 16319, 'Short bulk challenge')
-  usb_send(stream, domain, Msg.INFER_RESP, 1, hashlib.sha256(packet).digest(), timeout=bulk_remaining(until))
-  bulk_remaining(until)
+  bulk_reply(stream, domain, 1, hashlib.sha256(packet).digest(), until)
 
 
 def bulk_hello(control, secret, check):
@@ -7210,14 +7586,23 @@ def bulk_hello(control, secret, check):
   require(len(ready) == 5 and ready[:4] == b'ffs1', 'Missing dedicated AI interface')
   start = time.perf_counter_ns()
   until = start+OUTAGE_MS*1_000_000
+  check()  # The control reply may have taken up to two seconds.
+  hello = dict(interface=ready[4], request_wire_bytes=16384)
+  if HOME_BULK == (0x04d8, 0x1234):
+    # Bind both ends of this challenge to the same EP0 owner before trusting its receipt.
+    require(ready[4] == 3, 'Unexpected AGNOS AI interface')
+    hello['agnos_owner'] = agnos_owner_proof(3)
+  bulk_remaining(until)
   with bulk_io(HOME_BULK, secret+b'ffs-test') as exchange:
     reply = exchange(1, packet, until)
     require(reply == hashlib.sha256(packet).digest(), 'Bulk challenge mismatch')
     bulk_remaining(until)
-    elapsed = time.perf_counter_ns()-start
   check()
+  if 'agnos_owner' in hello:
+    require(agnos_owner_proof(3) == hello['agnos_owner'], 'AGNOS holder changed during bulk challenge')
+  elapsed = time.perf_counter_ns()-start
   require(0 < elapsed <= OUTAGE_MS*1_000_000, 'Late bulk challenge')
-  return dict(interface=ready[4], request_wire_bytes=16384, elapsed_ns=elapsed)
+  return dict(hello, elapsed_ns=elapsed)
 
 
 def valid_bulk_hello(usb, interface):
@@ -7225,6 +7610,14 @@ def valid_bulk_hello(usb, interface):
   return (type(hello) is dict and type(hello.get('interface')) is int and hello['interface'] == interface
           and hello.get('request_wire_bytes') == 16384 and type(hello.get('elapsed_ns')) is int
           and 0 < hello['elapsed_ns'] <= OUTAGE_MS*1_000_000)
+
+
+def bulk_warm_output(previous, raw):
+  # Like warm_candidate, bind every zero-input reset to the same FP16
+  # output. The 12-byte timing header can differ on each round trip.
+  current = hashlib.sha256(raw).hexdigest()
+  require(previous is None or current == previous, 'Bulk warm-up output drift')
+  return current
 
 
 def bulk_serve(control, secret, spec, run, frames, expected, session, gpu, samples, panel, panel_scope, records, stream):
@@ -7238,16 +7631,24 @@ def bulk_serve(control, secret, spec, run, frames, expected, session, gpu, sampl
   zero = np.zeros(524, np.float32)
   warm = bytes(IMAGE_SIZE) + bridge_state(zero)
   hidden = zero[12:]
+  warm_digest = None
   hud = HudWindow()
   usb_send(control.links[0], secret, Msg.HELLO_RESP, 0, b'bulk-1', timeout=.15)
   for i in range(-PANEL_WARMUPS, count+1):
     panel.check()
     seq = i + PANEL_WARMUPS + 1
-    raw = usb_receive(stream, secret, Msg.INFER_REQ, seq, RAW_SIZE, timeout=OUTAGE_MS*.001)
-    arrived = time.perf_counter_ns()
+    started = time.perf_counter_ns()
+    until = stream.frame_until = started+OUTAGE_MS*1_000_000
+    raw = usb_receive(stream, secret, Msg.INFER_REQ, seq, RAW_SIZE, timeout=bulk_remaining(until))
+    arrived = guarded = time.perf_counter_ns()
+    require(started <= arrived < until, 'Bulk deadline exceeded')
     require(len(raw) == RAW_SIZE, 'Invalid bulk length')
     if i < 0:
       require(raw == warm, 'Invalid bulk warm-up')
+      # Reset mutates recurrent history. Guard it separately from the model call.
+      panel.check()
+      guarded = time.perf_counter_ns()
+      require(arrived <= guarded < until, 'Bulk deadline exceeded')
       run.reset()
       controls = zero
     else:
@@ -7255,20 +7656,31 @@ def bulk_serve(control, secret, spec, run, frames, expected, session, gpu, sampl
       controls = usb_controls(i, hidden)
       require(raw[IMAGE_SIZE:] == bridge_state(controls), f'Bulk feedback drift at {i}')
       images.update(memoryview(raw)[:IMAGE_SIZE])
-    actual = run(np.frombuffer(raw, np.uint8, IMAGE_SIZE).reshape(spec.warped_shape), controls)
+    image = np.frombuffer(raw, np.uint8, IMAGE_SIZE).reshape(spec.warped_shape)
+    panel.check()
+    require(guarded <= time.perf_counter_ns() < until, 'Bulk deadline exceeded')
+    actual = run(image, controls)
+    del image, raw
+    encoded = actual.tobytes()
     if i >= 0:
-      require(actual.tobytes() == expected[i].tobytes(), f'Jetson original output drift at frame {i}')
+      require(encoded == expected[i].tobytes(), f'Jetson original output drift at frame {i}')
       hidden = actual[spec.output_slices['hidden_state']]
       outputs.append(actual)
-      results.update(actual.tobytes())
+      results.update(encoded)
     service = time.perf_counter_ns()-arrived
-    reply = bridge_reply(actual, service, 0)
-    until = arrived+OUTAGE_MS*1_000_000
-    usb_send(stream, secret, Msg.INFER_RESP, seq, reply, timeout=bulk_remaining(until))
-    bulk_remaining(until)
+    reply = bridge_reply(actual, service, 0, encoded=encoded)
+    if i < 0:
+      warm_digest = bulk_warm_output(warm_digest, memoryview(reply)[12:])
+    completed = bulk_reply(stream, secret, seq, reply, until, panel)
     if i == -1:
-      warm_digest = hashlib.sha256(reply[12:]).hexdigest()
+      del warm
+      # The last write can block while the HUD exits. Keep the queue
+      # reset in this warm-up budget before opening the first frame.
+      panel.check()
+      handoff = time.perf_counter_ns()
+      require(completed <= handoff < until, 'Bulk deadline exceeded')
       reset_warm_session(run, session, gpu)
+      require(handoff <= time.perf_counter_ns() < until, 'Bulk deadline exceeded')
       run = observe_cpu(run, samples)
     if i >= 0:
       durations.append(service*1e-6)
@@ -7280,9 +7692,10 @@ def bulk_serve(control, secret, spec, run, frames, expected, session, gpu, sampl
       panel.check()
       if i % 5 == 0:
         hud.observe()
-  require(usb_receive(stream, secret, Msg.INFER_REQ, seq+1, 32, timeout=OUTAGE_MS*.001) == results.digest(),
+  until = stream.frame_until = time.perf_counter_ns()+OUTAGE_MS*1_000_000
+  require(usb_receive(stream, secret, Msg.INFER_REQ, seq+1, 32, timeout=bulk_remaining(until)) == results.digest(),
           'Unconfirmed bulk result stream')
-  usb_send(stream, secret, Msg.INFER_RESP, seq+1, images.digest(), timeout=OUTAGE_MS*.001)
+  bulk_reply(stream, secret, seq+1, images.digest(), until, panel)
   interface = stream.interface
   panel_scope.close()
   records['native_tuned'] = dict(bulk=dict(interface=interface, frames=len(outputs)), service_ms=timing_summary(durations[1:], count=count),
@@ -7322,8 +7735,9 @@ def bulk_stream(control, secret, planes, check, reference, journal):
         request_sample()
       images.update(image)
 
-    first = worst = None
-    missed = skipped = slow = 0
+    first = worst = verify_peak = post_write_peak = None
+    warm_digest = None
+    missed = skipped = slow = end = 0
     for i in range(-PANEL_WARMUPS, count+1):
       seq = i + PANEL_WARMUPS + 1
       if i <= 0:
@@ -7335,16 +7749,20 @@ def bulk_stream(control, secret, planes, check, reference, journal):
         exchange.progress('wait', wait_entry)
         home_wait(released)
       awake = time.perf_counter_ns()
-      exchange.progress('guard', awake)
+      until = released + OUTAGE_MS*1_000_000
+      # The previous reply's idle deadline still applies until dispatch.
+      # Check every slot here, including those not retained as timing peaks.
+      preparing = min(until, exchange.progress('guard', awake))
+      require(end <= wait_entry <= awake and released <= awake < preparing, 'Abandoned bulk session during wake')
       guard_queue = home_runqueue_ns(queue_fd) if queue_fd is not None else None
       cpu = time.thread_time_ns()
       check()
       guard_cpu = time.thread_time_ns()-cpu
       checked = time.perf_counter_ns()
+      require(awake <= checked < preparing, 'Abandoned bulk session during guard')
       exchange.progress('pack', checked)
       pack_queue = home_runqueue_ns(queue_fd) if queue_fd is not None else None
       cpu = time.thread_time_ns()
-      until = released + OUTAGE_MS*1_000_000
       journal.update(phase='bulk', frame=i, completed=max(0, i), matched=max(0, i), misses=missed, skipped=skipped,
                      wake_ns=awake-released, guard_ns=checked-awake)
       if i >= 0:
@@ -7354,6 +7772,7 @@ def bulk_stream(control, secret, planes, check, reference, journal):
       pack_cpu = time.thread_time_ns()-cpu
       send_queue = home_runqueue_ns(queue_fd) if queue_fd is not None else None
       sent = time.perf_counter_ns()
+      require(checked <= sent < preparing, 'Abandoned bulk session during pack')
       try:
         reply = exchange(seq, packet, until, after_write if i >= 0 else None)
       except Exception:
@@ -7362,26 +7781,38 @@ def bulk_stream(control, secret, planes, check, reference, journal):
       validating = time.perf_counter_ns()
       values, service, reserved = bridge_values(reply)
       require(reserved == 0, 'Unexpected bulk metadata')
+      # Jetson service can overlap the first write and in-flight image
+      # digest, but not local preparation or checking the completed read.
+      entered, written, received, write_cpu, read_cpu, finish_cpu, write_q, read_q, finish_q = exchange.timing
+      auth = exchange.write_parts[0] if exchange.write_parts is not None else 0
+      before, after = exchange.io_bounds or (auth, 0)
+      require(sent <= entered <= written <= received <= validating < until
+              and 0 <= auth <= before <= written-entered and service <= received-entered-before-after,
+              'Bulk transaction exceeded budget')
       raw = memoryview(reply)[12:]
       if i < 0:
-        resets.append((time.perf_counter_ns()-released)*1e-6)
-        warm_digest = hashlib.sha256(raw).hexdigest()
-        bulk_remaining(until)
-        continue
-      require(home_output_token(i, raw) == reference[i], f'Original output drift at frame {i}')
-      results.update(raw)
-      if i == min(6000, count):
-        prefix = results.hexdigest()
-      hidden = values[1064:1576].copy()
+        warm_digest = bulk_warm_output(warm_digest, raw)
+      else:
+        require(home_output_token(i, raw) == reference[i], f'Original output drift at frame {i}')
+        results.update(raw)
+        if i == min(6000, count):
+          prefix = results.hexdigest()
+        hidden = values[1064:1576].copy()
+      # Close each authenticated reset under its own deadline before the next guard.
       end = time.perf_counter_ns()
       end_cpu = time.thread_time_ns()
-      require(end <= until and service <= end-sent, 'Bulk transaction exceeded budget')
+      require(validating <= end < until, 'Bulk transaction exceeded budget')
       exchange.verified(end)
       total = end-released
+      if i < 0:
+        resets.append(total*1e-6)
+        continue
       # Bound retained measurements independently of the run length. Every
       # frame still goes through the same validation, digest and deadline gates.
-      if not i or worst is None or total > worst['total_ns']:
-        entered, written, received, write_cpu, read_cpu, finish_cpu, write_q, read_q, finish_q = exchange.timing
+      # A scheduling stall on a different frame can hide a late image digest
+      # or output check. Retain their steady peaks without changing slot timing.
+      if (worst is None or total > worst['total_ns'] or end-validating > verify_peak['verify_ns']
+          or exchange.after_write_ns > post_write_peak['post_write_ns']):
         end_q = home_runqueue_ns(queue_fd) if queue_fd is not None else None
         rec = dict(frame=i, wake_ns=awake-released, guard_ns=checked-awake, pack_ns=sent-checked,
                    wait_entry_late_ns=max(0, wait_entry-released), final_wake_late_ns=awake-max(wait_entry, released),
@@ -7392,6 +7823,8 @@ def bulk_stream(control, secret, planes, check, reference, journal):
                    exchange_ns=end-sent, service_ns=service, total_ns=total)
         if exchange.write_parts is not None:
           rec['auth_ns'], rec['writev_ns'] = exchange.write_parts
+        if exchange.io_bounds is not None:
+          rec['pre_write_ns'], rec['after_read_ns'] = exchange.io_bounds
         if None not in (guard_queue, pack_queue, send_queue) and guard_queue <= pack_queue <= send_queue:
           rec.update(guard_queue_ns=pack_queue-guard_queue, pack_queue_ns=send_queue-pack_queue)
         if None not in (write_q, read_q, finish_q, end_q) and write_q <= read_q <= finish_q <= end_q:
@@ -7401,7 +7834,12 @@ def bulk_stream(control, secret, planes, check, reference, journal):
           started = end
           released = end+period
           continue
-        worst = rec
+        if worst is None or total > worst['total_ns']:
+          worst = rec
+        if verify_peak is None or rec['verify_ns'] > verify_peak['verify_ns']:
+          verify_peak = rec
+        if post_write_peak is None or rec['post_write_ns'] > post_write_peak['post_write_ns']:
+          post_write_peak = rec
       slow += int(service > period)
       released += period
       if end > released:
@@ -7417,7 +7855,8 @@ def bulk_stream(control, secret, planes, check, reference, journal):
                 first_ms=first['total_ns']*1e-6, first_missed=first['total_ns'] > period,
                 misses=missed, skipped=skipped, service_over_50ms=slow, steady_elapsed_s=(end-started)*1e-9,
                 steady_slot_hz=round(20*count/(count+skipped), 4), worst_ms=dict(total=worst['total_ns']*1e-6),
-                trace=dict(first=first, worst=worst), received_sha256=results.hexdigest(), prefix_6001_sha256=prefix,
+                trace=dict(first=first, worst=worst, verify_peak=verify_peak, post_write_peak=post_write_peak),
+                received_sha256=results.hexdigest(), prefix_6001_sha256=prefix,
                 image_sha256=images.hexdigest(), warmup=dict(reset_frames=len(resets), roundtrip_ms=resets, output_sha256=warm_digest))
 
   until = time.perf_counter_ns()+OUTAGE_MS*1_000_000
@@ -7442,22 +7881,37 @@ def verify_bulk(row, data, control, count):
     require(digest == control[name] == data[source] and isinstance(digest, str) and len(digest) == 64
             and all(c in '0123456789abcdef' for c in digest), 'Changed bulk digest')
   first, worst = data['trace']['first'], data['trace']['worst']
-  for rec in (first, worst):
-    require(all(type(v) is int and v >= 0 for v in rec.values()) and 0 < rec['service_ns'] <= rec['exchange_ns']
+  verify_peak, post_write_peak = data['trace'].get('verify_peak'), data['trace'].get('post_write_peak')
+  steady = (worst, verify_peak, post_write_peak)
+  io = ('dispatch_ns', 'write_ns', 'read_ns', 'finish_ns')
+  required = {'frame', 'wake_ns', 'guard_ns', 'pack_ns', 'exchange_ns', 'service_ns', 'total_ns', *io,
+              'wait_entry_late_ns', 'final_wake_late_ns', 'post_write_ns', 'verify_ns', 'finish_cpu_ns'}
+  for rec in (first, *steady):
+    require(type(rec) is dict and required <= rec.keys(), 'Missing bulk stage evidence')
+    require(all(type(v) is int and v >= 0 for v in rec.values())
+            and 0 < rec['service_ns'] <= rec['write_ns'] + rec['read_ns'] - rec.get('auth_ns', 0)
             and rec['total_ns'] == sum(rec[k] for k in ('wake_ns', 'guard_ns', 'pack_ns', 'exchange_ns'))
-            and rec['total_ns'] <= OUTAGE_MS*1_000_000, 'Invalid bulk timing')
+            and rec['total_ns'] < OUTAGE_MS*1_000_000, 'Invalid bulk timing')
     if 'auth_ns' in rec or 'writev_ns' in rec:
       require('auth_ns' in rec and 'writev_ns' in rec and rec['auth_ns']+rec['writev_ns'] <= rec.get('write_ns', -1),
               'Invalid bulk send timing')
-    if 'post_write_ns' in rec:
-      require(rec['post_write_ns'] <= rec['read_ns'], 'Invalid bulk post-write timing')
-    if 'verify_ns' in rec:
-      require(rec['verify_ns'] <= rec['finish_ns'] and 'finish_cpu_ns' in rec, 'Invalid bulk validation timing')
+    # Keep complete legacy traces readable. Do not mix endpoint timing
+    # with unbounded records or add the local intervals to elapsed time.
+    if 'pre_write_ns' in first or 'pre_write_ns' in rec or 'after_read_ns' in rec:
+      require({'pre_write_ns', 'after_read_ns', 'auth_ns', 'writev_ns'} <= rec.keys() and 'pre_write_ns' in first
+              and rec['auth_ns'] <= rec['pre_write_ns'] <= rec['write_ns'] - rec['writev_ns']
+              and rec['after_read_ns'] <= rec['read_ns'] - rec['post_write_ns']
+              and rec['service_ns'] <= rec['write_ns'] + rec['read_ns'] - rec['pre_write_ns'] - rec['after_read_ns'],
+              'Invalid bulk syscall interval')
+    require(rec['post_write_ns'] <= rec['read_ns'], 'Invalid bulk post-write timing')
+    require(rec['verify_ns'] <= rec['finish_ns'], 'Invalid bulk validation timing')
     # The remote service overlaps this interval. Never count it twice.
-    io = ('dispatch_ns', 'write_ns', 'read_ns', 'finish_ns')
-    require(all(k in rec for k in (*io, 'wait_entry_late_ns', 'final_wake_late_ns'))
-            and rec['exchange_ns'] == sum(rec[k] for k in io)
+    require(rec['exchange_ns'] == sum(rec[k] for k in io)
             and rec['wake_ns'] == rec['wait_entry_late_ns']+rec['final_wake_late_ns'], 'Inconsistent bulk I/O timing')
+  require(all(1 <= rec['frame'] <= count and rec['total_ns'] <= worst['total_ns']
+              and rec['verify_ns'] <= verify_peak['verify_ns'] and rec['post_write_ns'] <= post_write_peak['post_write_ns']
+              and all(rec == other for other in steady if rec['frame'] == other['frame']) for rec in steady),
+          'Inconsistent bulk stage peaks')
   service = row['service_ms']
   require(first['frame'] == 0 and 1 <= worst['frame'] <= count and first['total_ns']*1e-6 == data['first_ms']
           and worst['total_ns']*1e-6 == data['worst_ms']['total'] and data['first_missed'] is (first['total_ns'] > 50_000_000)
@@ -7467,10 +7921,40 @@ def verify_bulk(row, data, control, count):
           and data['service_over_50ms'] <= data['misses'] <= count and data['misses'] <= data['skipped'] <= 4*data['misses']
           and bool(data['misses']) == (worst['total_ns'] > 50_000_000)
           and data['steady_slot_hz'] == round(20*count/(count+data['skipped']), 4)
-          and (count+data['skipped'])*.05 <= data['steady_elapsed_s']+.05 <= (count+data['skipped']+2)*.05,
+          and valid_peak(data['steady_elapsed_s']) and data['steady_elapsed_s'] <= (count+data['skipped']+2)*.05,
           'Inconsistent bulk slot evidence')
-  row.update(usb=data, inference_executed=True, first_deadline_met=not data['first_missed'],
-             steady_deadlines_met=data['misses'] == data['skipped'] == 0)
+  # Both elapsed time and the release grid start at the end of frame zero.
+  # Skips include the final overrun. A finish exactly on a slot boundary
+  # leaves a full period, never a zero-length final frame.
+  period = 50_000_000
+  tail = round(data['steady_elapsed_s']*1e9) - (count+data['skipped'])*period
+  require(0 < tail <= min(period, worst['total_ns'])
+          and all(tail == (rec['total_ns']-1) % period + 1 for rec in steady if rec['frame'] == count),
+          'Inconsistent bulk final slot')
+  # A single frame may hold several peaks. Charge its exact number of
+  # skipped slots once. No omitted miss can skip more than the worst frame.
+  retained = {rec['frame']: rec for rec in steady}.values()
+  losses = [(rec['total_ns']-1)//period for rec in retained]
+  unseen = data['misses'] - sum(n > 0 for n in losses)
+  unseen_slots = data['skipped'] - sum(losses)
+  require(0 <= unseen <= count-len(retained)
+          and unseen <= unseen_slots <= unseen*max(losses), 'Inconsistent bulk skip count')
+  # A service overrun must also be a missed slot. Compare the integer
+  # maximum without allowing a millisecond conversion to add a nanosecond.
+  peak_ns = round(service[2]*1e6)
+  known_peak = max(rec['service_ns'] for rec in retained)
+  unseen_slow = data['service_over_50ms'] - sum(rec['service_ns'] > period for rec in retained)
+  require(known_peak <= peak_ns <= worst['total_ns'] and 0 <= unseen_slow <= unseen
+          and (peak_ns <= period or unseen_slow or peak_ns == known_peak)
+          and bool(data['service_over_50ms']) == (peak_ns > period), 'Inconsistent bulk service peak')
+  # If no retained frame accounts for the service peak, at least one
+  # omitted miss consumed that many slots, plus one per other miss.
+  if peak_ns > max(period, known_peak):
+    require(unseen_slots >= (peak_ns-1)//period + unseen-1, 'Inconsistent bulk service skips')
+  # The existing overrun counters record work past a slot. Ending exactly
+  # at the next release still fails the stricter sub-50 ms FE criterion.
+  row.update(usb=data, inference_executed=True, first_deadline_met=first['total_ns'] < 50_000_000,
+             steady_deadlines_met=data['misses'] == data['skipped'] == 0 and worst['total_ns'] < 50_000_000)
 
 
 def home_opening_rows(windows):
@@ -7900,7 +8384,7 @@ def home_idle(link, secret, kind, scheduled, previous_release, journal):
       link.fault_until_ns = previous_release+OUTAGE_MS*1_000_000-HOME_ABORT_RESERVE_NS
       lane = 2 if link.idle_stage == 'reserve' else None
       if link.idle_stage == 'primary':
-        lane = link.next_rx.index(min(link.next_rx))
+        lane = link.idle_lane
       journal['idle_receive'] = dict(reason=home_reference_error(exc), stage=link.idle_stage, lane=lane,
                                      pending=len(link.pending), next_rx=list(link.next_rx), last_intake=link.last_intake,
                                      buffered=[s.rx.available for s in lanes], **reserve_evidence(link, journal['last_frame']))
@@ -7917,6 +8401,7 @@ def panel_idle(link, secret, kind, scheduled):
   drain_until = scheduled - (3_000_000 if HOME_HUD else 0)
   primary = 0
   replies, receipts = link.reply_count, link.receipts
+  deferred = set()
   for _ in range(4):
     now = time.perf_counter_ns()
     if drain_until-now <= 2_000_000:
@@ -7924,7 +8409,7 @@ def panel_idle(link, secret, kind, scheduled):
     left = (drain_until if HOME_HUD and getattr(link, 'early_wake', False) else scheduled)-now
     sockets = [link.reserve.sock]
     if link.pending:
-      sockets.append(link.links[link.next_rx.index(min(link.next_rx))].sock)
+      sockets.extend(link.links[j].sock for j in link._idle_lanes())
     if HOME_HUD:
       link.idle_stage = 'select'
     ready = select.select(sockets, [], [], left*1e-9)[0]
@@ -7937,15 +8422,22 @@ def panel_idle(link, secret, kind, scheduled):
       try:
         data = link.read_reserve(secret, kind, seq)
       except LinkTimeout:
-        break  # Framing retains a partial message for the next normal receive.
-      require(data is None and link.last_intake < seq and not link.reserve_done, 'Unsolicited idle response')
-    if len(sockets) == 2 and sockets[1] in ready:
+        # Nonblocking home probes retain a partial reserve prefix. Check
+        # already readable primary duplicates before leaving this slot.
+        if not (HOME_HUD and getattr(link.reserve, 'idle_probe', False)):
+          break
+        deferred.add(2)
+      else:
+        require(data is None and link.last_intake < seq and not link.reserve_done, 'Unsolicited idle response')
+    if any(sock in ready for sock in sockets[1:]):
       if HOME_HUD:
         link.idle_stage = 'primary'
-      drained = link.drain_idle(secret, kind, drain_until)
+      drained = link.drain_idle(secret, kind, drain_until, deferred=deferred)
       primary += drained
       if not drained:
         break
+    if deferred:
+      break  # Do not renew a timed-out lane's allowance after its peer succeeded.
   return primary, link.reply_count-replies, link.receipts-receipts
 
 
@@ -8463,8 +8955,6 @@ def usb_exchange(peer, planes, timeout, *, balanced=False, bridge=False, paired=
           if HOME_HUD and HOME_BULK:
             try:
               hello = bulk_hello(links[0], secret, check)
-              if HOME_BULK == (0x04d8, 0x1234):
-                hello['agnos_owner'] = agnos_owner_proof(hello['interface'])
             except (OSError, ValueError, RuntimeError) as exc:
               return failure(exc, 'bulk_challenge')
             print(f'NEXO dedicated Bulk round trip confirmed {hello}', file=sys.stderr, flush=True)
@@ -11228,7 +11718,7 @@ def recovery_step(link, secret, seq, state, local):
   return data[12:]
 
 
-def recovery_replay(spec, frames, expected, reference):
+def recovery_replay(spec, frames, expected, reference, *, new_history=None):
   """Bounded restart from the beginning of this three-frame fixture, never feed reference outputs."""
   import numpy as np
   from jetlink.queues import PolicyQueues
@@ -11238,7 +11728,7 @@ def recovery_replay(spec, frames, expected, reference):
     allowed = ((0, True), (1, False), (2, False)) if JETLINK_RENDERER else ((1, True), (2, False))
     require((i, reset) in allowed, 'Unexpected recovery frame')
     if reset:
-      queue = PolicyQueues(spec)
+      queue = PolicyQueues(spec) if new_history is None else new_history(spec)
       hidden = np.zeros(512, np.float32)
     for frame in range(0 if reset else i, i+1):
       image = np.frombuffer(frames[frame], np.uint8).reshape(spec.warped_shape)
@@ -11368,9 +11858,16 @@ def verify_recovery(row, reference):
           and row.get('same_frame_sha256') == hashlib.sha256(reference[1]*len(times)).hexdigest(), 'Recovery reference drift')
   if HOME_HUD:
     wait, cpu = row.get('quarantine_ms'), row.get('recompute_ms')
-    require(isinstance(wait, dict) and isinstance(cpu, dict) and set(wait) == set(cpu) == cases
-            and all(valid_peak(wait[k]) and valid_peak(cpu[k]) and abs(wait[k]+cpu[k]-times[k]) <= .000002
-                    for k in cases), 'Inconsistent recovery stages')
+    require(isinstance(wait, dict) and isinstance(cpu, dict) and set(wait) == set(cpu) == cases, 'Inconsistent recovery stages')
+    # Match the producer's nanosecond precision. A 1 ns tolerance in the
+    # sum could move a failed recovery below either strict limit.
+    for case in cases:
+      isolated, recomputed, elapsed = wait[case], cpu[case], times[case]
+      require(valid_peak(isolated) and isolated < elapsed and valid_peak(recomputed) and recomputed > 0
+              and isolated == round(isolated, 6) and elapsed == round(elapsed, 6)
+              and (case not in ('late', 'late237') or isolated >= deadline), 'Invalid recovery stages')
+      cost = elapsed - isolated
+      require(recomputed in (cost, round(cost, 6)), 'Inconsistent recovery stages')
     row['before_237ms'] = max(times.values()) < 237
   return max(times.values()) < 700
 
@@ -11398,11 +11895,13 @@ def native_usb_trial(release, progress):
     progress['phase'] = 'wire_' + key
     listener = usb_listener(key) if schedule is None else usb_listener(key, schedule=schedule)
     with ExitStack() as scope:
-      checksum, crc_report = home_receiver_crc() if JETLINK_PANEL and HOME_HUD and key == 'native_tuned' else (None, None)
-      restore = scope.enter_context(usb_decode(strips=tuned, reuse=tuned and key == 'native_tuned', checksum=checksum))
       if JETLINK_PANEL and HOME_BULK:
-        stream = scope.enter_context(bulk_ready(progress))
-        progress['phase'] = 'wire_' + key
+        # Dedicated bulk carries authenticated raw images, never NCM strips.
+        stream = scope.enter_context(bulk_ready(progress, replay=True))
+      else:
+        checksum, crc_report = home_receiver_crc() if JETLINK_PANEL and HOME_HUD and key == 'native_tuned' else (None, None)
+        restore = scope.enter_context(usb_decode(strips=tuned, reuse=tuned and key == 'native_tuned', checksum=checksum))
+      progress['phase'] = 'wire_' + key
       link, secret = scope.enter_context(listener)
       if panel is not None and not isinstance(panel, dict):
         link.panel_clock = panel
@@ -11669,7 +12168,7 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
         helper += '\ntry:\n  send_ai_fd()\nexcept ValueError:\n  raise SystemExit(71)\nexcept OSError:\n  raise SystemExit(72)\n'
         preamble += 'AI_FD_SOURCE = ' + repr(helper) + '\n'
         functions += (ai_usb_fd,)
-      functions += (bulk_target, bulk_host, bulk_remaining, bulk_hello_host, bulk_serve)
+      functions += (bulk_target, bulk_host, bulk_remaining, bulk_reply, bulk_hello_host, bulk_warm_output, bulk_serve)
     if JETLINK_RENDERER:
       entry = f'import os, sys, time\nfrom pathlib import Path\nHOME_HUD = {HOME_HUD}\n'
       if HOME_HUD:
@@ -11706,7 +12205,7 @@ def native_usb_source(*, folded=False, tuned=False, stem=False, late_gpu=False, 
     functions = tuple(f for f in functions if f not in (split_late, arm_nhwc, late_projections))
     functions += (policy_parts, cuda_policy_graph, prepare_policy, policy_runner) if policy_gpu else (projection_parts, prepare_late, check_projection)
   body = '\n'.join(inspect.getsource(f) for f in functions)
-  if bundle or not stem:
+  if bundle:
     return preamble + body
   # Preserve kernel literals. Exclude only standalone function documentation from the legacy SSH argument.
   lines = (line for line in body.splitlines() if line.strip() and not line.lstrip().startswith('# '))

@@ -9,9 +9,6 @@ import hashlib
 from pathlib import Path
 
 import numpy as np
-import onnx
-from onnx import TensorProto, helper
-from onnx.reference import ReferenceEvaluator
 
 IMAGES = ('img', 'big_img')
 PINNED_PATCH_SHA256 = '2551902a7dd4fb0a50d046696f17bdb073c02ba3c4dddba6e63cf8b89aedc503'
@@ -19,6 +16,8 @@ PINNED_PATCH_SHA256 = '2551902a7dd4fb0a50d046696f17bdb073c02ba3c4dddba6e63cf8b89
 
 def head_plan(model):
   """Return the complete UINT8 region and FLOAT16 frontier, or fail closed."""
+  import onnx
+  from onnx import TensorProto, helper
   graph = model.graph
   inputs = {vi.name: vi for vi in graph.input if vi.name in IMAGES}
   if set(inputs) != set(IMAGES) or any(vi.type.tensor_type.elem_type != TensorProto.UINT8 for vi in inputs.values()):
@@ -56,6 +55,7 @@ def head_plan(model):
 
 
 def _prefix(model, region, casts):
+  from onnx import TensorProto, helper
   graph = helper.make_graph(
     [model.graph.node[i] for i in region], 'checked_image_prefix',
     [vi for vi in model.graph.input if vi.name in IMAGES],
@@ -64,7 +64,13 @@ def _prefix(model, region, casts):
 
 
 def verify_image_values(original, adapted, region, casts):
+  _verify_prefixes(_prefix(original, region, casts), _prefix(adapted, region, casts))
+
+
+def _verify_prefixes(original, adapted):
   """Execute the actual head paths for all 256 byte values, comparing FP16 bits."""
+  # Keep the evaluator in the FE export worker. The builder reuses its checked graph.
+  from onnx.reference import ReferenceEvaluator
   feeds = {}
   for vi in original.graph.input:
     if vi.name not in IMAGES:
@@ -78,8 +84,8 @@ def verify_image_values(original, adapted, region, casts):
     # Different image streams also exercise Concat order. Multiple passes cover
     # all byte values for tiny synthetic models as well as full-size NEXO.
     feeds[vi.name] = (np.arange(size, dtype=np.uint32) + (73 if vi.name == 'big_img' else 0)).reshape(shape)
-  before = ReferenceEvaluator(_prefix(original, region, casts))
-  after = ReferenceEvaluator(_prefix(adapted, region, casts))
+  before = ReferenceEvaluator(original)
+  after = ReferenceEvaluator(adapted)
   smallest = min(value.size for value in feeds.values())
   for offset in range(0, 256, min(smallest, 256)):
     raw = {name: ((value + offset) % 256).astype(np.uint8) for name, value in feeds.items()}
@@ -91,11 +97,8 @@ def verify_image_values(original, adapted, region, casts):
         raise ValueError('UINT8/FLOAT16 image head numerical parity failed')
 
 
-def adapt(model):
-  """Return a checked copy. A failed conversion leaves the caller's graph intact."""
-  onnx.checker.check_model(model, full_check=True)
-  raw, region, casts = head_plan(model)
-  result = copy.deepcopy(model)
+def _apply_plan(result, raw, casts):
+  from onnx import TensorProto
   for vi in (*result.graph.input, *result.graph.value_info):
     if vi.name in raw:
       vi.type.tensor_type.elem_type = TensorProto.FLOAT16
@@ -105,20 +108,48 @@ def adapt(model):
     node = result.graph.node[index]
     node.op_type = 'Identity'
     del node.attribute[:]
+
+
+def adapt(model):
+  """Return a checked copy. A failed conversion leaves the caller's graph intact."""
+  import onnx
+  onnx.checker.check_model(model, full_check=True)
+  raw, region, casts = head_plan(model)
+  result = copy.deepcopy(model)
+  _apply_plan(result, raw, casts)
   onnx.checker.check_model(result, full_check=True)
   verify_image_values(model, result, region, casts)
   return result
 
 
-def _vendor_patch():
-  from jetlink import onnx_patch
-  source = Path(onnx_patch.__file__).read_bytes().replace(b'\r\n', b'\n')
+def adapt_for_export(source):
+  """Load a private graph for the FE exporter, which checks the final file before use."""
+  import onnx
+  # File-based checks avoid serializing another full protobuf alongside the weights.
+  onnx.checker.check_model(str(source), full_check=True)
+  model = onnx.load(str(source), load_external_data=False)
+  raw, region, casts = head_plan(model)
+  original = _prefix(model, region, casts)
+  _apply_plan(model, raw, casts)
+  _verify_prefixes(original, _prefix(model, region, casts))
+  return model
+
+
+def verify_patch_source(path):
+  """Check the supplier without importing its ONNX dependencies into the FE builder."""
+  source = Path(path).read_bytes().replace(b'\r\n', b'\n')
   if hashlib.sha256(source).hexdigest() != PINNED_PATCH_SHA256:
     raise ValueError('NEXO ONNX adapter requires the pinned Carrot onnx_patch.py')
+
+
+def _vendor_patch():
+  from jetlink import onnx_patch
+  verify_patch_source(onnx_patch.__file__)
   return onnx_patch
 
 
 def _prepare(path):
+  import onnx
   model = onnx.load(str(path))
   _vendor_patch().strip_tinygrad_ops(model)
   return adapt(model)
@@ -137,6 +168,7 @@ def preflight(path, expected_sha256):
 
 def patch_file(src, dst, check=True):
   """Carrot build hook: mandatory preflight before the TensorRT parser runs."""
+  import onnx
   if Path(src).resolve() == Path(dst).resolve():
     raise ValueError('Refusing to overwrite the shipped ONNX model')
   model = _prepare(src)  # The check flag cannot disable the NEXO validation gate.

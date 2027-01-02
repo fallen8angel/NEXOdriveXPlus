@@ -151,6 +151,12 @@ def test_real_tcp_display_reconnect_without_engine(tmp_path, monkeypatch, cycles
       assert client.state()['engine'] is None
       thread.join(2)
       assert not thread.is_alive() and not errors
+    except Exception as error:
+      # Keep the strict single-poll test. A server-side 100 ms poll
+      # failure can otherwise surface only as a later client timeout.
+      if errors:
+        raise error from errors[0]
+      raise
     finally:
       client.close()
       server.close()
@@ -323,6 +329,50 @@ def test_host_receipt_only_advances_after_successful_snapshot_write(session, mon
   assert host.last_hud is None and host.last_hud_seq is None
 
 
+@pytest.mark.parametrize('fault', ['once', 'twice', 'expired', 'late', 'other', 'directory'])
+def test_atomic_hud_publish_lost_staging_file(session, monkeypatch, fault):
+  host, sent = session
+  now = [224.]
+  host.clock, host.last_activity = lambda: now[0], now[0]
+  host.handle(message(Msg.HELLO_REQ, value={'client': {'name': 'nexo-ncm-display'}}))
+  frame = {**snapshot(), 'session': 'a' * 32,
+           'hud_link': {'connection_id': 'b' * 32, 'seq': 2, 'comma_produced_mono': 9.75, 'comma_tx_mono': 10.}}
+  replace = os.replace
+  writes = []
+
+  def lose_stage(src, dst):
+    if dst == display.SNAPSHOT:
+      writes.append(json.loads(src.read_bytes()))
+      if fault == 'other':
+        raise FileNotFoundError(2, 'unrelated file', 'other')
+      if len(writes) == 1 or fault == 'twice':
+        src.unlink()
+        if fault == 'directory':
+          src.parent.rmdir()
+        now[0] += .25 if fault == 'expired' else .01
+      elif fault == 'late':
+        now[0] += .25
+    replace(src, dst)
+
+  monkeypatch.setattr(os, 'replace', lose_stage)
+  if fault != 'once':
+    with pytest.raises(FileNotFoundError):
+      host.handle(message(Msg.HUD, 2, frame))
+    assert len(writes) == (2 if fault in ('twice', 'late') else 1)
+    assert host.last_hud_seq is None and host.last_hud is None
+    assert not display.SNAPSHOT.exists()
+    return
+  host.handle(message(Msg.HUD, 2, frame))
+  assert len(writes) == 2 and writes[0] == writes[1] == json.loads(display.SNAPSHOT.read_bytes())
+  assert writes[1]['updated'] == 223.75
+  host.handle(message(Msg.STATE_REQ, 3))
+  assert sent[-1][2]['hud_rx_seq'] == 2 and sent[-1][2]['hud_store_recoveries'] == 1
+  host.handle(message(Msg.HUD, 4, {**snapshot(), 'session': 'a' * 32}))
+  host.handle(message(Msg.STATE_REQ, 5))
+  assert len(writes) == 3 and sent[-1][2]['hud_rx_seq'] == 4 and sent[-1][2]['hud_store_recoveries'] == 1
+  assert not list(display.RUNTIME.glob('*.tmp'))
+
+
 def test_receipt_age_uses_host_clock_without_comparing_comma_clock(session):
   host, sent = session
   now = [9000.]
@@ -412,6 +462,96 @@ def test_cleanup_releases_navi_and_snapshot_even_if_transport_close_fails(sessio
   assert calls == ['closed'] and not display.SNAPSHOT.exists()
 
 
+@pytest.mark.parametrize('split', [31, 32, 33, -1])
+@pytest.mark.parametrize('expiry', [False, True])
+def test_hud_partial_poll_preserves_message_and_idle_deadline(session, monkeypatch, split, expiry):
+  # A single 100 ms poll ended with just the 32 byte header on loopback.
+  # Exercise the pinned stream parser and the actual display receive loop.
+  monkeypatch.syspath_prepend(str(Path(os.environ['CARROT_JETSON']) / 'third_party/jetlink'))
+  from jetlink.transport import base
+  from openpilot.tools.jetson import ncm_server
+  from openpilot.selfdrive.modeld.jetlink.protocol import pack_header
+
+  host, _ = session
+  now = 0.
+  host.clock, host.last_activity = lambda: now, now
+  host.handle(message(Msg.HELLO_REQ, value={'client': {'name': 'nexo-ncm-display'}}))
+  body = snapshot_packet(json.dumps(snapshot()).encode(), 'a' * 32)
+  packet = pack_header(Msg.HUD, 2, len(body)) + body
+  boundary = len(packet[:split])
+  position = 0
+  accepted = []
+  clock = SimpleNamespace(monotonic=host.clock)
+  monkeypatch.setattr(base, 'time', clock)
+  monkeypatch.setattr(ncm_server, 'time', clock)
+  monkeypatch.setattr(display, 'publish', lambda state, **kw: accepted.append(state))
+
+  def read(dest, timeout):
+    nonlocal now, position
+    if accepted:
+      raise EOFError
+    assert host.last_seq == 1 and host.last_activity == 0. and not display.SNAPSHOT.exists()
+    if position == boundary:
+      assert now == .1 and host.t.rx.available == boundary
+      now = display.IDLE_TIMEOUT if expiry else .125
+    stop = boundary if position < boundary else len(packet)
+    part = packet[position:min(stop, position + len(dest))]
+    assert part
+    dest[:len(part)] = part
+    position += len(part)
+    if position == boundary:
+      now += timeout
+    return len(part)
+
+  with socket.socket() as sock:
+    host.t = ncm_server.transport_class()(sock)
+    host.t._read_into = read
+    with pytest.raises(TimeoutError if expiry else EOFError):
+      display.receive_session(host, base.LinkTimeout)
+    if expiry:
+      assert not accepted and host.last_seq == 1 and host.last_activity == 0. and not display.SNAPSHOT.exists()
+    else:
+      assert accepted == ['connected'] and host.last_hud_seq == 2 and host.last_activity == .125
+      assert json.loads(display.SNAPSHOT.read_text())['session'] == 'a' * 32
+      assert host.t.rx.available == 0
+
+
+@pytest.mark.parametrize('handshake', [False, True])
+@pytest.mark.parametrize('arrival', ['next_poll', 'just_before', 'deadline'])
+def test_display_message_after_idle_poll_obeys_original_deadline(session, monkeypatch, handshake, arrival):
+  host, sent = session
+  now = 0.
+  host.clock, host.last_activity = lambda: now, now
+  hello = message(Msg.HELLO_REQ, value={'client': {'name': 'nexo-ncm-display'}})
+  if handshake:
+    host.handle(hello)
+    sent.clear()
+  limit = display.IDLE_TIMEOUT if handshake else display.HELLO_TIMEOUT
+  published = []
+  monkeypatch.setattr(display, 'publish', lambda state, **kw: published.append(state))
+
+  def recv(timeout):
+    nonlocal now
+    assert timeout == .1
+    if now == 0.:
+      now = timeout
+      raise display.LinkTimeout('idle poll')
+    if now == timeout:
+      now = {'next_poll': .125, 'just_before': limit - .001, 'deadline': limit}[arrival]
+      return message(Msg.STATE_REQ, 2) if handshake else hello
+    raise EOFError
+
+  host.t.recv = recv
+  with pytest.raises(TimeoutError if arrival == 'deadline' else EOFError):
+    display.receive_session(host, display.LinkTimeout)
+  if arrival == 'deadline':
+    assert not sent and not published and host.last_activity == 0.
+  else:
+    assert published == ['connected'] and len(sent) == 1
+    assert sent[0][0] == (Msg.STATE_RESP if handshake else Msg.HELLO_RESP)
+    assert host.last_activity == now
+
+
 @pytest.mark.parametrize('handshake', [False, True])
 def test_receive_loop_releases_silent_or_partial_stream(session, handshake):
   host, _ = session
@@ -486,7 +626,7 @@ def test_slow_state_roundtrip_is_included_in_receipt_freshness(monkeypatch):
   display.send_session(client, publisher, lambda: now[0] < 101., clock=lambda: now[0],
                        sleep=lambda seconds: now.__setitem__(0, now[0] + .02))
   assert len(records) >= 50 and not any(r['hud_rx_confirmed'] for r in records)
-  assert max(b - a for a, b in zip(hud_times, hud_times[1:])) < .03
+  assert max(b - a for a, b in zip(hud_times, hud_times[1:], strict=False)) < .03
 
 
 def test_hud_state_reports_fresh_panel_and_bounded_recovery(session):
@@ -512,6 +652,48 @@ def test_hud_state_reports_fresh_panel_and_bounded_recovery(session):
   assert recovery['cooldown_s'] == 8 and recovery['last_error'] == 'panel reset failed'
   assert 'never-include' not in json.dumps(state)
   host.close()
+
+
+@pytest.mark.parametrize('age,status,telemetry', [
+  (0., 'fresh', True), (1.999, 'fresh', True), (2., 'stale', True), (3599.999, 'stale', True),
+  (3600., 'stale', False), (-.001, 'missing', False), (None, 'missing', False),
+])
+def test_hud_state_one_supervisor_read_at_atomic_replacement(session, monkeypatch, age, status, telemetry):
+  from openpilot.tools.jetson import state
+  host, sent = session
+  now = [5000.]
+  # Use one epoch for HELLO and STATE even on a freshly booted runner.
+  host.clock, host.last_activity = lambda: now[0], now[0]
+  monkeypatch.setattr(state, 'time', SimpleNamespace(monotonic=host.clock))
+  host.handle(message(Msg.HELLO_REQ, value={'client': {'name': 'nexo-ncm-display'}}))
+  path = display.RUNTIME / 'hud-recovery.json'
+  state.atomic_json(display.RUNTIME / 'hud-status.json', dict(updated=now[0], pid=321, last_panel_send_mono=now[0]))
+  state.atomic_json(path, dict(updated=now[0], renderer_pid=111))
+  reads = []
+  original = Path.open
+
+  def replace_before_open(file, mode='r', *args, **kwargs):
+    if file == path and mode == 'rb':
+      reads.append(mode)
+      # Simulate a replace after the request starts but before the fd opens.
+      now[0] = 5000.001
+      if age is None:
+        file.unlink(missing_ok=True)
+      else:
+        state.atomic_json(path, dict(updated=now[0]-age, renderer_pid=321, state='running', token='never-include'))
+    return original(file, mode, *args, **kwargs)
+
+  monkeypatch.setattr(Path, 'open', replace_before_open)
+  host.handle(message(Msg.STATE_REQ, 2))
+  reply = sent[-1][2]
+  assert reply['hud_diagnostics']['recovery']['report_status'] == status
+  assert reply['hud_pipeline']['renderer_running'] is (True if status == 'fresh' else None)
+  assert ('nexo_hud_recovery' in reply['telemetry']) is telemetry
+  if telemetry:
+    assert reply['telemetry']['nexo_hud_recovery']['renderer_pid'] == 321
+  assert 'never-include' not in json.dumps(reply)
+  assert reply['hud_pipeline']['physical_hud_verified'] is False
+  assert reads == ['rb']
 
 
 def test_hud_state_expires_stale_renderer_and_recovery(session):
@@ -587,7 +769,7 @@ def test_panel_commands_and_suspected_gap_reach_comma_diagnostics(session, tmp_p
                                                 peer=replies[-1][2]))
   result = health.diagnostic_evidence()
   assert result['last_vehicle_write_jetson_mono'] == now
-  assert abs(result['last_gap']['estimated_comma_unix'] - (time.time() - .32)) < .2
+  assert abs(result['last_gap']['estimated_comma_unix'] - (time.time_ns() / 1e9 - .32)) < .2
   assert not result['last_gap']['physical_hud_verified']
   events = result['panel_events']
   assert [e['kind'] for e in events] == ['usb_opened', 'panel_init_requested', 'h264_start_requested',

@@ -7,8 +7,37 @@ import time
 from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
-  from openpilot.selfdrive.carrot.carrot_navi import CarrotNaviReceiver
+  from openpilot.selfdrive.carrot.carrot_navi import CarrotNaviReceiver as CarrotNaviReceiver, ItemRecord as ItemRecord
 
+
+def __getattr__(name: str) -> Any:
+  # Resolve postponed receiver annotations on demand without loading the WebSocket server in live IPC clients.
+  if name in ("CarrotNaviReceiver", "ItemRecord"):
+    from openpilot.selfdrive.carrot import carrot_navi
+    return getattr(carrot_navi, name)
+  raise AttributeError(name)
+
+
+# Wire catalog and queue limit shared by the receiver and the live IPC consumer.
+MAP_HZ_MAX = 60
+JSON_NAMES = (
+  "vehicle", "guidance_current", "guidance_next", "lane_current",
+  "lane_ahead", "speed", "traffic_signal", "crossroad", "route",
+  "navigation_status", "app_status", "camera_state", "composition_state",
+)
+IMAGE_NAMES = (
+  "tbt_current_compact", "tbt_current_full", "tbt_next",
+  "traffic_signal", "lane_top", "lane_bottom",
+  "safety_primary", "safety_secondary", "safety_section",
+  "crossroad_minimized", "crossroad_expanded",
+  "center_tbt_icon", "center_tbt_text", "center_tbt_fee",
+)
+RENDER_NAMES = ("map_main",)
+CATALOG = tuple(
+  [("json", name) for name in JSON_NAMES]
+  + [("image", name) for name in IMAGE_NAMES]
+  + [("render", name) for name in RENDER_NAMES]
+)
 
 SCHEMA_VERSION = 1
 PUBLISH_HEARTBEAT_SECONDS = 0.5

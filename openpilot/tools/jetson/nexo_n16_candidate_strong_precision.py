@@ -109,16 +109,46 @@ def dense_strides(shape):
   return tuple(reversed(result))
 
 
-def inspect_bindings(engine, trt, *, dtype='float16'):
+def check_scalar_storage(native, trt, name, itemsize):
+  """Call only after validating tensor name, mode, shape and scalar dtype."""
+  if (native.get_tensor_format(name) != trt.TensorFormat.LINEAR
+      or native.get_tensor_location(name) != trt.TensorLocation.DEVICE
+      or native.get_tensor_vectorized_dim(name) != -1):
+    raise ValueError(f'{name}: non-dense format, vectorization or location')
+  # TRT 10.3 NvInferRuntime.h also documents -1 for *unknown* names.
+  # Infer scalar storage only after positive identity, dtype and layout checks.
+  components = native.get_tensor_components_per_element(name)
+  width = native.get_tensor_bytes_per_component(name)
+  if (type(components) is not int or type(width) is not int
+      or components not in (-1, 1) or width not in (-1, itemsize)):
+    raise ValueError(f'{name}: invalid components={components}, bytes_per_component={width}')
+  return components, width
+
+
+def check_dense_strides(context, name, shape):
+  strides = tuple(context.get_tensor_strides(name))
+  expected = dense_strides(shape)
+  # Strides are in elements. A singleton coordinate can only be zero.
+  if (len(strides) != len(shape) or any(type(s) is not int or s < 0 or (d > 1 and s != e)
+                                       for d, s, e in zip(shape, strides, expected, strict=True))):
+    raise ValueError(f'{name}: non-dense strides={strides}, expected={expected}, shape={shape}')
+  return strides
+
+
+def inspect_bindings(engine, trt, *, dtype='float16', input_count=1):
   """Validate static, scalar Jetlink buffers before any H2D or enqueue."""
   import numpy as np
   native, context = engine.engine, engine.context
   dtype = np.dtype(dtype)
   scalar = {'float16': trt.float16, 'float32': trt.float32}[dtype.name]
+  # One candidate input by default. The complete FE graph has six, with the
+  # same scalar layout checks and exactly one output in both cases.
+  if type(input_count) is not int or input_count not in (1, 6) or native.num_io_tensors != input_count + 1:
+    raise ValueError('Unexpected TensorRT IO count')
   names = [native.get_tensor_name(i) for i in range(native.num_io_tensors)]
-  if (len(names) != 2 or any(not isinstance(n, str) or not n for n in names)
-      or len(set(names)) != 2 or set(names) != set(engine.bindings)
-      or len(engine.inputs) != 1 or len(engine.outputs) != 1
+  if (any(not isinstance(n, str) or not n for n in names)
+      or len(set(names)) != input_count + 1 or set(names) != set(engine.bindings)
+      or len(engine.inputs) != input_count or len(engine.outputs) != 1
       or set(engine.inputs) | set(engine.outputs) != set(names)):
     raise ValueError('Unexpected TensorRT IO names or count')
   rows = {}
@@ -137,23 +167,8 @@ def inspect_bindings(engine, trt, *, dtype='float16'):
         or shape != host.shape or native.get_tensor_dtype(name) != scalar
         or b.dtype != dtype or host.dtype != dtype):
       raise ValueError(f'{name}: inconsistent static shape or dtype')
-    if (native.get_tensor_format(name) != trt.TensorFormat.LINEAR
-        or native.get_tensor_location(name) != trt.TensorLocation.DEVICE
-        or native.get_tensor_vectorized_dim(name) != -1):
-      raise ValueError(f'{name}: non-dense format, vectorization or location')
-    # TRT 10.3 NvInferRuntime.h also documents -1 for *unknown* names.
-    # Infer scalar storage only after positive identity, dtype and layout checks.
-    components = native.get_tensor_components_per_element(name)
-    width = native.get_tensor_bytes_per_component(name)
-    if (type(components) is not int or type(width) is not int
-        or components not in (-1, 1) or width not in (-1, dtype.itemsize)):
-      raise ValueError(f'{name}: invalid components={components}, bytes_per_component={width}')
-    strides = tuple(context.get_tensor_strides(name))
-    expected = dense_strides(shape)
-    # Strides are in elements. A singleton coordinate can only be zero.
-    if (len(strides) != len(shape) or any(type(s) is not int or s < 0 or (d > 1 and s != e)
-                                         for d, s, e in zip(shape, strides, expected, strict=True))):
-      raise ValueError(f'{name}: non-dense strides={strides}, expected={expected}, shape={shape}')
+    components, width = check_scalar_storage(native, trt, name, dtype.itemsize)
+    strides = check_dense_strides(context, name, shape)
     size = math.prod(shape) * dtype.itemsize
     if b.nbytes != size or host.nbytes != size or not host.flags.c_contiguous or not host.flags.writeable:
       raise ValueError(f'{name}: invalid host layout or byte count, expected={size}')
@@ -199,7 +214,8 @@ def error_detail(cpu, gpu, high):
   diff = np.abs(gpu.astype(np.float64) - oracle.astype(np.float64))
   flat = int(np.argmax(diff))
   index = np.unravel_index(flat, gpu.shape)
-  digest = lambda x: hashlib.sha256(x.tobytes(order='C')).hexdigest()
+  def digest(x):
+    return hashlib.sha256(x.tobytes(order='C')).hexdigest()
   return {'worst_index': [int(i) for i in index], 'gpu_value': float(gpu[index]),
           'cpu_value': float(cpu[index]), 'oracle_value': float(oracle[index]),
           'max_abs_error': float(diff[index]), 'over_tolerance_count': int(np.count_nonzero(diff > ATOL)),

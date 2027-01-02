@@ -40,12 +40,15 @@ from openpilot.selfdrive.carrot.server.services.jetson_performance import (colle
 from openpilot.tools.jetson.state import decode_json
 from openpilot.tools.jetson.manage import ACTIONS, N16_SHORT_TRIALS
 from openpilot.tools.jetson.engine_experiments import TRIALS
+from openpilot.tools.jetson.fe_gelu import TRIAL as FE_REPLAY
 from openpilot.tools.jetson.trt_diagnostics import classify_failure
 from openpilot.tools.jetson import lte_share
 from openpilot.tools.jetson.ssh_preflight import classify_failure as classify_ssh_failure, identity_path, inventory as ssh_inventory, fingerprints
 from openpilot.selfdrive.modeld.jetlink.network import usb0_state
 from .jetson_pages import GUIDE, PAGE
 
+# Keep experimental FE replay explicit. The default builder matrix is unchanged.
+SELECTABLE_TRIALS = (*TRIALS, FE_REPLAY)
 JETSON_STATUS_PORT = 8766
 JETSON_STATUS_MAGIC = 'NEXO_JETSON_STATUS'
 JETLINK_STATUS_PORT = 5600
@@ -1013,7 +1016,7 @@ async def ssh_action(ssh_target, action, confirmed=False, comma_user=None, trial
   experiment = (action in ('start_engine_experiment', 'comma_ssh_preflight', 'comma_ssh_host_preview', 'comma_ssh_host_enroll') and confirmed is True
                 and re.fullmatch('[a-z_][a-z0-9_-]{0,31}', comma_user or ''))
   if (not _TARGET.fullmatch(ssh_target) or (action not in ACTIONS and not experiment)
-      or (trial is not None and (action != 'start_engine_experiment' or trial not in (*TRIALS, *N16_SHORT_TRIALS)))
+      or (trial is not None and (action != 'start_engine_experiment' or trial not in (*SELECTABLE_TRIALS, *N16_SHORT_TRIALS)))
       or (fingerprint is not None and (action != 'comma_ssh_host_enroll' or not re.fullmatch(r'SHA256:[A-Za-z0-9+/]{43}', fingerprint)))):
     return {'ok': False, 'error': 'SSH 대상 또는 명령이 잘못되었습니다.'}
   if comma_identity:
@@ -1426,7 +1429,14 @@ async def api_engine_experiment(request):
         return web.json_response({'ok': False, 'code': 'READINESS_UNAVAILABLE',
                                   'error': str(result.get('error') or '젯슨의 AI 준비 진단 응답이 없습니다.')[:300],
                                   'read_only': True}, status=502, headers={'Cache-Control': 'no-store'})
-      comma_sha, _ = await asyncio.to_thread(comma_model)
+      # Only the digest is returned. Do not load ONNX metadata on a parked
+      # car without a Jetlink spec. Reject a model swapped during hashing.
+      try:
+        comma_sha, _ = await asyncio.to_thread(comma_model, identity_only=True)
+      except ValueError:
+        return web.json_response({'ok': False, 'code': 'COMMA_MODEL_CHANGED', 'read_only': True,
+                                  'error': '조회 중 콤마 모델 파일이 변경되었습니다.'},
+                                 status=409, headers={'Cache-Control': 'no-store'})
       safe_after, evidence_after = await asyncio.to_thread(hud_updater.installation_ready)
       if not safe_after:
         return web.json_response({'ok': False, 'code': 'PARK_STATE_CHANGED',
@@ -1445,7 +1455,7 @@ async def api_engine_experiment(request):
       }, headers={'Cache-Control': 'no-store'})
   if action == 'status':
     selected = data.get('trial')
-    if selected is not None and selected not in (*TRIALS, *N16_SHORT_TRIALS):
+    if selected is not None and selected not in (*SELECTABLE_TRIALS, *N16_SHORT_TRIALS):
       raise web.HTTPBadRequest(text='알 수 없는 시험 이름')
     if selected in N16_SHORT_TRIALS:
       status = await ssh_action(ssh_target, 'n16_partition_parity_status')
@@ -1482,7 +1492,7 @@ async def api_engine_experiment(request):
         identity_path(identity)
       except ValueError:
         raise web.HTTPBadRequest(text='기존 개인키의 절대 경로만 지정하세요.') from None
-    if trial is not None and trial not in (*TRIALS, *N16_SHORT_TRIALS):
+    if trial is not None and trial not in (*SELECTABLE_TRIALS, *N16_SHORT_TRIALS):
       raise web.HTTPBadRequest(text='알 수 없는 시험 이름')
     if (action in ('start', 'ssh_key_enroll') and data.get('confirm') is not True) or not isinstance(user, str) or not re.fullmatch('[a-z_][a-z0-9_-]{0,31}', user):
       raise web.HTTPBadRequest(text='시험 확인과 콤마 SSH 계정이 필요합니다.')
@@ -1649,7 +1659,7 @@ async def _stop_clock_sync(app):
 
 
 async def jetson_page(_request):
-  options = ''.join(f'<option>{name}</option>' for name in TRIALS)
+  options = ''.join(f'<option>{name}</option>' for name in SELECTABLE_TRIALS)
   return web.Response(text=PAGE.replace('<!-- engine-trials -->', options), content_type='text/html', headers={'Cache-Control': 'no-store'})
 
 

@@ -173,9 +173,32 @@ class GuardLease:
 
   def close(self):
     self.stop.set()
-    if self.thread is not None:
-      self.thread.join(timeout=GUARD_LEASE_S)
-    return self.thread is None or not self.thread.is_alive()
+    if self.thread is None:
+      return True
+    deadline = time.monotonic() + GUARD_LEASE_S
+    self.thread.join(timeout=GUARD_LEASE_S)
+    if self.thread.is_alive():
+      return False
+    # CPython join can finish before Linux retires the task. Wait only for
+    # our own TID within the close budget. The independent pre-fork check
+    # still requires a single task and a clean supervisor.
+    tid = self.thread.native_id
+    if type(tid) is not int or tid <= 0:
+      return False
+    deadline = min(deadline, time.monotonic() + .05)
+    try:
+      while True:
+        tasks = os.listdir('/proc/self/task')
+        if not tasks:
+          return False
+        if str(tid) not in tasks:
+          return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+          return False
+        time.sleep(min(.001, remaining))
+    except OSError:
+      return False
 
 
 def child_session(parent):

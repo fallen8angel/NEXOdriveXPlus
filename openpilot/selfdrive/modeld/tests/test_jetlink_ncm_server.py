@@ -177,7 +177,8 @@ def test_real_tcp_pinned_server_inference_hud_reconnect(pinned, contract, monkey
     client.ensure_engine(local)
     images = np.arange(local.warped_nbytes, dtype=np.uint8).reshape(local.warped_shape)
     packed = np.zeros(local.packed_nelem, np.float32)
-    np.testing.assert_array_equal(client.infer(images, packed, 1, reset=True), output)
+    seq = client.infer_begin(images, packed, 1, reset=True)
+    np.testing.assert_array_equal(client.infer_end(seq), output)
     snapshot = {'version': 1, 'sent': time.monotonic(), 'events': {}, 'params': {}, 'cameras': {},
                 'mono': {}, 'received': {}, 'valid': {}, 'alive': {}, 'session': 'a' * 32}
     client.t.send_json(P.Msg.HUD, client._next_seq(), snapshot)
@@ -521,3 +522,59 @@ def test_parked_native_bench_guards_and_recurrent_reset(pinned, contract, monkey
     inference.trial(client, spec, cap, planes, lambda: None, report)
     assert owner.frames == 22 and len(report['frames']) == 20 and report['status'] == 'complete'
     assert all(r['request_bytes'] < 395352 for r in report['frames'])
+
+
+@pytest.mark.parametrize('fault', ['foreign', 'unloaded', 'broken', 'array', 'unexpected', 'late', 'projection', 'valid', 'absent', 'missing'])
+def test_fe_does_not_publish_late_or_unbound_reply(monkeypatch, fault):
+  from openpilot.selfdrive.modeld.jetlink import client as module
+  from openpilot.tools.jetson.transport.base import LinkError, Message
+  now = [1.]
+  monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+  spec = SimpleNamespace(sha256='a' * 64, warped_nbytes=1, packed_nbytes=4, output_nbytes=4, output_nelem=1)
+  state = {'loaded': spec.sha256, 'temperature': 42}
+  tail = {'broken': b'{', 'array': b'[]', 'foreign': b'{"loaded":"other"}', 'unloaded': b'{"loaded":null}',
+          'missing': b'', 'absent': b'{}'}.get(fault, json.dumps(state).encode())
+  def receive(timeout):
+    if fault == 'late':
+      now[0] += timeout + .001
+    header = np.array([7, 0, 5, 7, 10], '<u4').tobytes()
+    payload = header + np.array([-0.], '<f4').tobytes() + tail
+    return Message(P.Msg.INFER_RESP, 1, 4 if fault == 'projection' else 0, memoryview(payload))
+  client = JetlinkClient(SimpleNamespace(send=lambda *a, **kw: None, recv=receive))
+  client.spec = spec
+  client.last_state = {'loaded': spec.sha256}
+  def call():
+    return client.infer(bytes(1), bytes(4), frame_id=7, want_state=fault != 'unexpected')
+  if fault in ('valid', 'absent'):
+    assert np.signbit(call()[0]) and client.last_state == (state if fault == 'valid' else {})
+  else:
+    with pytest.raises(LinkError):
+      call()
+    assert client.dead and client.last_state == {'loaded': spec.sha256}
+    with pytest.raises(LinkError):
+      call()
+
+
+@pytest.mark.parametrize('action', ['wrong_seq', 'model', 'second_frame', 'state', 'timeout'])
+def test_split_inference_owns_one_deadline_and_one_sequence(monkeypatch, action):
+  from openpilot.selfdrive.modeld.jetlink import client as module
+  from openpilot.tools.jetson.transport.base import LinkError
+  now, sent = [1.], []
+  monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+  transport = SimpleNamespace(send=lambda *a, **k: sent.append(a), recv=lambda **k: pytest.fail('invalid request waited for reply'))
+  client = JetlinkClient(transport)
+  client.spec = SimpleNamespace(warped_nbytes=1, packed_nbytes=4)
+  seq = client.infer_begin(bytes(1), bytes(4), 23)
+  with pytest.raises(LinkError):
+    if action == 'second_frame':
+      client.infer_begin(bytes(1), bytes(4), 24)
+    elif action == 'state':
+      client.state()
+    else:
+      if action == 'model':
+        client.spec = SimpleNamespace(warped_nbytes=1, packed_nbytes=4)
+      if action == 'timeout':
+        now[0] += client.deadline + .001
+        client.deadline *= 2
+      client.infer_end(seq + int(action == 'wrong_seq'))
+  assert len(sent) == 1 and client.dead

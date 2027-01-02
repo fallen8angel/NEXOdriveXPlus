@@ -14,7 +14,7 @@ from openpilot.selfdrive.modeld.jetlink import enabled
 from openpilot.selfdrive.modeld.jetlink import ncm_transport as ncm
 from openpilot.selfdrive.modeld.jetlink.display import CAPABILITY, HUD_LIMIT, DisplayPublisher
 from openpilot.selfdrive.modeld.jetlink.protocol import Msg, VERSION
-from openpilot.tools.jetson.snapshot import received_snapshot
+from openpilot.tools.jetson.snapshot import HUD_INPUT_LEASE_S, received_snapshot
 from openpilot.tools.jetson.state import RUNTIME, SNAPSHOT, atomic_json, decode_json, public_telemetry, read_fresh
 from openpilot.tools.jetson.transport.base import LinkTimeout
 
@@ -32,6 +32,8 @@ STATE_RESPONSE_HARD_S = 2.5
 STATE_NO_PROGRESS_S = 3.
 # Admission only: give an outstanding STATE a quiet interval before expiry.
 STATE_OPTIONAL_ADMISSION_S = .25
+HUD_PUMP_S = .02
+STATE_MIN_REFRESH_S = 8 * HUD_PUMP_S
 
 
 def hud_reconnect_delay(failures):
@@ -59,7 +61,7 @@ def publish(state, **values):
   now = time.monotonic()
   if values.get('error'):
     from openpilot.tools.jetson.state import public_text
-    _last_transport_error = {'time_unix': time.time(), 'detail': public_text(values['error']),
+    _last_transport_error = {'time_unix': time.time(), 'detail': public_text(values['error']),  # noqa: TID251 - Unix log time only
                              'domain': values.get('error_domain', 'tcp'),
                              'error_type': values.get('error_type'), 'errno': values.get('errno'),
                              'wire_send': values.get('wire_send'), 'usb_link': values.get('usb_link'),
@@ -73,7 +75,7 @@ def publish(state, **values):
       _recovery_pending = False
     _diagnostic_events.append({'at': now, 'pid': os.getpid(), 'state': state, 'previous': _diagnostic_state,
                                'domain': values.get('error_domain'), 'usb_link': values.get('usb_link'),
-                               'error': str(values.get('error', ''))[:400]})
+                               'error': str(values.get('error', ''))[:400], 'waiting_reason': values.get('waiting_reason')})
     _diagnostic_state = state
   if state == 'connected' and values.get('hello_complete') is True and _recovery_pending:
     _transport_recoveries += 1
@@ -104,6 +106,7 @@ class DisplaySession:
     self.last_seq, self.hello = -1, False
     self.last_hud = self.last_hud_seq = None
     self.rx_gap = self.store_ms = None
+    self.store_recoveries = 0
     self.camera_received = self.camera_capture = None
     self.link = {}
     self.source_state = {}
@@ -185,7 +188,19 @@ class DisplaySession:
           self.last_activity = self.clock()
           return
         self.link = {}
-      atomic_json(SNAPSHOT, value)
+      try:
+        atomic_json(SNAPSHOT, value)
+      except FileNotFoundError as error:
+        # A /dev/shm staging file can disappear between write and rename.
+        # Retry this rename failure once, never renew the original frame lease.
+        if (error.filename2 != os.fspath(SNAPSHOT) or not SNAPSHOT.parent.is_dir()
+            or not 0 <= self.clock() - value['updated'] < HUD_INPUT_LEASE_S):
+          raise
+        atomic_json(SNAPSHOT, value)
+        if not 0 <= self.clock() - value['updated'] < HUD_INPUT_LEASE_S:
+          SNAPSHOT.unlink(missing_ok=True)
+          raise
+        self.store_recoveries += 1
       from openpilot.tools.jetson.camera import preview_stamp
       camera = preview_stamp(value)
       if camera is not None:
@@ -215,8 +230,13 @@ class DisplaySession:
       panel = read_fresh(RUNTIME / 'hud-status.json', float('inf')) or {}
       from openpilot.tools.jetson.hud_diagnostics import renderer_evidence
       from openpilot.tools.jetson.health import boot_identity
-      evidence = renderer_evidence(self.clock(), RUNTIME)
-      recovery = read_fresh(RUNTIME / 'hud-recovery.json', 3600) or {}
+      # As in Carrot jetlink_status._fresh, sample time after reading the
+      # atomically replaced file. Both reports must describe the same read.
+      recovery = read_fresh(RUNTIME / 'hud-recovery.json', float('inf')) or {}
+      recovery_now = self.clock()
+      if recovery and recovery['updated'] > recovery_now:
+        recovery = {}
+      evidence = renderer_evidence(recovery_now, RUNTIME, recovery=recovery)
       sent = panel.get('last_panel_send_mono')
       panel_age = self.clock() - sent if type(sent) in (int, float) else None
       if panel_age is not None and (not math.isfinite(panel_age) or panel_age < 0):
@@ -224,6 +244,8 @@ class DisplaySession:
       panel_recent = panel_age is not None and panel_age < 2
       trace = panel.get('hud_pipeline_trace') or {}
       trace_summary = {k: trace[k] for k in ('encoder_expired_count', 'encoder_last_expiry_age_s',
+                       'completed_writes', 'vehicle_writes', 'last_write_mono',
+                       'panel_interval_over_50ms', 'panel_interval_over_100ms',
                        'panel_gap_count', 'panel_gap_max_s', 'last_vehicle_write_mono', 'last_gap') if k in trace}
       trace_summary['events'] = trace.get('events', [])[-10:]
       if evidence['renderer_running'] is not True or evidence['renderer_pid'] != panel.get('pid') or panel_age is None:
@@ -238,7 +260,7 @@ class DisplaySession:
       telemetry = {'carrot_hud_connected': panel_recent,
                    'hud_data_received': self.last_hud is not None
                    and self.clock() - self.last_hud < .5}
-      if recovery:
+      if recovery and 0 <= self.clock() - recovery['updated'] < 3600:
         # Never relay credentials, arbitrary stack traces or host file paths.
         telemetry.update(public_telemetry({'nexo_hud_recovery': recovery}))
       self.t.send_json(Msg.STATE_RESP, msg.seq, {'display_only': True, 'engine': None,
@@ -247,6 +269,7 @@ class DisplaySession:
                        'hud_link': self.link,
                        'source_revision': self.source_revision, 'host_pid': os.getpid(),
                        'hud_rx_seq': self.last_hud_seq,
+                       'hud_store_recoveries': self.store_recoveries,
                        'hud_clock_reject_seq': self.clock_reject_seq,
                        'hud_clock_reject_count': self.clock_reject_count,
                        'hud_clock_recovery_pending': self.clock_recovery_pending,
@@ -255,7 +278,8 @@ class DisplaySession:
                        'camera_rx_age_s': self.clock() - self.camera_received if self.camera_received is not None else None,
                        'camera_capture_age_s': self.clock() - self.camera_capture if self.camera_capture is not None else None,
                        'hud_diagnostics': evidence,
-                       'hud_pipeline': {'renderer_pid': evidence['renderer_pid'] or (panel.get('pid') if panel_recent and type(panel.get('pid')) is int else None),
+                       'hud_pipeline': {'renderer_pid': evidence['renderer_pid'] or (panel.get('pid') if panel_recent
+                                                                                  and type(panel.get('pid')) is int else None),
                                         'renderer_running': evidence['renderer_running'],
                                         'renderer_stage': evidence['renderer_stage'],
                                         'snapshot_age_s': panel.get('snapshot_age_s'),
@@ -334,6 +358,7 @@ def _host_main():
         log.warning('NCM display session: %s', error)
         interface = getattr(transport, 'interface', '')
         publish('retrying', error=str(error)[:400], error_type=type(error).__name__,
+                error_domain='hud_snapshot_store' if isinstance(error, FileNotFoundError) and error.filename2 == os.fspath(SNAPSHOT) else 'tcp',
                 errno=getattr(error, 'errno', None),
                 usb_link=observe_interface(interface, host=True),
                 close_evidence=close_evidence(transport, error, 'jetson_receiver'))
@@ -495,6 +520,12 @@ class StatePoll:
       self.soft_expired = False
       self.client.last_state = state
       self.client.hud_source_status['state_health'] = 'fresh' if received else 'reply_unconfirmed'
+      if receipt.deferred and received and finished - started < min(STATE_MIN_REFRESH_S, receipt.fresh_for):
+        # At 20 ms per pump a 250 ms request period rounds up to 260 ms.
+        # Ask early only after a timely, still valid ACK. Reserve one tick
+        # for rounding and two for a reply, without extending either lease.
+        refresh = min(STATE_OPTIONAL_ADMISSION_S, receipt.fresh_for) - 3 * HUD_PUMP_S
+        self.next_request = min(self.next_request, started + max(STATE_MIN_REFRESH_S, refresh))
     stamp = state.get('jetson_state_mono')
     if receipt.deferred and type(stamp) in (int, float) and math.isfinite(stamp):
       if (state.get('hud_clock_recovery_pending') is True
@@ -523,7 +554,9 @@ def send_session(client, publisher, running, clock=time.monotonic, sleep=time.sl
   last_peer_rx = None
   bounded_writer = isinstance(client.t, HudTx)
   optional_paused = False
+  last_flush, last_status = float('-inf'), None
   while running():
+    cycle = clock() if bounded_writer else None
     if bounded_writer and poller.optional_admission_paused():
       client.t.suspend_optional()
     if receipt.deferred:
@@ -552,12 +585,27 @@ def send_session(client, publisher, running, clock=time.monotonic, sleep=time.sl
     if receipt.deferred:
       client.t.pump()
       publisher.status.update(client.t.status)
-    publish('connected', last_peer_rx_mono=last_peer_rx, hello_complete=True, interface=getattr(client.t, 'interface', ''),
-            peer=getattr(client, 'last_state', None), hud_ack_supported=receipt.supported,
-            hud_rx_confirmed=received and clock() - checked_at < receipt.fresh_for, **publisher.status)
+    now = clock()
+    confirmed = received and now - checked_at < receipt.fresh_for
+    # Do not serialize the same peer trace on every idle 20 ms pump. Preserve
+    # actual send/receive stamps and the 20 ms poll and recovery cadence.
+    status = (last_peer_rx, publisher.status.get('last_hud_tx_mono'), confirmed, paused,
+              publisher.status.get('tx_dropped'), publisher.status.get('display_error'), publisher.status.get('state_health'))
+    if not bounded_writer or status != last_status or now - last_flush >= .06:
+      publish('connected', last_peer_rx_mono=last_peer_rx, hello_complete=True, interface=getattr(client.t, 'interface', ''),
+              peer=getattr(client, 'last_state', None), hud_ack_supported=receipt.supported,
+              hud_rx_confirmed=confirmed, **publisher.status)
+      last_flush, last_status = now, status
     if hasattr(publisher, 'recover_snapshot'):
       publisher.recover_snapshot(clock())
-    sleep(.02)
+    # Charge active pump work against its own period. Never perform catch-up
+    # bursts after scheduler delays, or change the STATE/receipt deadlines.
+    work = max(0., clock() - cycle) if bounded_writer else 0.
+    sleep(max(.005, HUD_PUMP_S - work))
+
+
+class DisplayLinkPending(ncm.LinkError):
+  """Only a missing initial local address or carrier, before opening the socket."""
 
 
 def connect_display_ncm(timeout=5.0):
@@ -571,7 +619,13 @@ def connect_display_ncm(timeout=5.0):
   import socket
 
   iface = ncm.comma_interface()
-  ncm.require_usb_route(iface)
+  try:
+    ncm.require_usb_route(iface)
+  except ncm.LinkError as error:
+    if str(error) in (f'{iface} must be UP with explicitly provisioned {ncm.COMMA_ADDR}/24',
+                      f"{iface} USB carrier is not connected (carrier='0')"):
+      raise DisplayLinkPending(str(error)) from error
+    raise
   index = socket.if_nametoindex(iface)
   sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
   try:
@@ -612,6 +666,7 @@ def main():
     return requested(params)
   failures = 0
   publisher = None
+  initial_wait_until = time.monotonic() + 5.
   try:
     while running():
       from openpilot.tools.jetson.process import children_reaping
@@ -627,10 +682,17 @@ def main():
           publisher = DisplayPublisher(standalone=True)
           publisher.live_restart_allowed = lambda: parked_display_restart(params)
         publisher.last_sent, publisher.next_hud = 0., 0.
-        for key in ('last_hud_tx_mono', 'hud_send_ms', 'state_rtt_ms', 'hud_source_age_s', 'connection_id', 'state_wire', 'state_queue_ms', 'state_unsent_drops', 'state_backpressure_skips', 'state_soft_expiries', 'state_late_replies', 'state_health', 'state_optional_pause_count', 'state_optional_paused', 'state_optional_drops'):
+        for key in ('last_hud_tx_mono', 'hud_send_ms', 'state_rtt_ms', 'hud_source_age_s', 'connection_id', 'state_wire', 'state_queue_ms',
+                    'state_unsent_drops', 'state_backpressure_skips', 'state_soft_expiries', 'state_late_replies', 'state_health',
+                    'state_optional_pause_count', 'state_optional_paused', 'state_optional_drops'):
           publisher.status.pop(key, None)
         send_session(client, publisher, running)
       except Exception as error:
+        if (isinstance(error, DisplayLinkPending) and publisher is None and client is None
+            and not failures and time.monotonic() < initial_wait_until):
+          publish('waiting_usb_ncm', waiting_reason=str(error), reconnect_delay_s=.25, error_domain='usb_ncm_startup')
+          time.sleep(.25)
+          continue
         log.warning('NCM display retry: %s', error)
         failures = min(5, failures + 1) if time.monotonic() - started < 30 else 1
         detail = str(error)
@@ -661,7 +723,7 @@ def main():
 def close_evidence(transport, error, role):
   """Local exception and socket tuple before close; never infer the RST origin."""
   evidence = {'role': role, 'local_close_pending': transport is not None,
-              'time_unix': time.time(), 'monotonic': time.monotonic()}
+              'time_unix': time.time(), 'monotonic': time.monotonic()}  # noqa: TID251 - correlate both machines' logs
   sock = getattr(transport, 'sock', None)
   for label, method in (('local_port', 'getsockname'), ('peer_port', 'getpeername')):
     try:

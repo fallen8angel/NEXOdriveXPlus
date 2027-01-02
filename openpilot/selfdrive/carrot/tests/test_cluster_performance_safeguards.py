@@ -476,6 +476,7 @@ def test_fast_changing_stroked_text_can_bypass_texture_cache(monkeypatch):
 def test_raw_stroked_text_preserves_draw_order_positions_and_colors(monkeypatch):
   renderer = object.__new__(ClusterUiRenderer)
   renderer._raw_stroked_text_enabled = True
+  renderer._raw_stroke_position = None
   renderer._font = object()
   renderer._korean_font = None
   renderer._text_measure_cache = {}
@@ -487,6 +488,7 @@ def test_raw_stroked_text_preserves_draw_order_positions_and_colors(monkeypatch)
       self.y = y
 
   def draw_text_ex(font, text, position, size, spacing, color):
+    assert position is renderer._raw_stroke_position
     calls.append((font, text, position.x, position.y, size, spacing, color))
 
   renderer._raw_draw_text_ex = draw_text_ex

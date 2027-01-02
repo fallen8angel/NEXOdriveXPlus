@@ -167,18 +167,34 @@ class HudTx:
       item = self.active
       self.last_send.update(elapsed_s=now - item['started'], pending_bytes=len(item['wire']) - item['offset'],
                             tx_waiting=True, rx_buffered_bytes=self.transport.rx.available)
+      writable = probe = False
+      if now < item['deadline']:
+        try:
+          readable, ready, _ = select.select([self.sock], [self.sock], [], 0)
+          self.last_send['rx_readable'] = bool(readable)
+          writable = bool(ready)
+          # Linux can still accept a partial HUD tail below POLLOUT.
+          probe = not writable and item['kind'] == P.Msg.HUD and item['offset'] > 0 and not self.sock.getblocking()
+        except (BlockingIOError, InterruptedError):
+          break
+        except OSError as error:
+          self._fail(error, type(error).__name__)
+        # Encoding and even a zero-timeout poll can cross the deadline.
+        now = self.clock()
       if now >= item['deadline']:
+        self.last_send['elapsed_s'] = now - item['started']
         if item['offset'] == 0:
+          self.last_send['tx_waiting'] = False
           self.active = None
           self._drop_unsent(item)
           continue
         reason = 'STATE partial control deadline expired' if item['kind'] == P.Msg.STATE_REQ else 'HUD partial message freshness deadline expired'
         self._fail(LinkError(reason), 'partial_send_expired')
+      if now >= end or not (writable or probe):
+        break
+      if probe:
+        self.last_send['tail_probes'] = self.last_send.get('tail_probes', 0) + 1
       try:
-        readable, writable, _ = select.select([self.sock], [self.sock], [], 0)
-        self.last_send['rx_readable'] = bool(readable)
-        if not writable:
-          break
         count = self.sock.send(memoryview(item['wire'])[item['offset']:])
         if count <= 0:
           raise BrokenPipeError('peer closed during HUD send')
@@ -187,7 +203,9 @@ class HudTx:
       except OSError as error:
         self._fail(error, type(error).__name__)
       item['offset'] += count
-      self.last_send['bytes_written'] = item['offset']
+      self.last_send.update(bytes_written=item['offset'], pending_bytes=len(item['wire']) - item['offset'])
+      if not writable:
+        self.last_send['tail_probe_bytes'] = self.last_send.get('tail_probe_bytes', 0) + count
       if item['offset'] == len(item['wire']):
         finished = self.clock()
         self.last_send.update(tx_waiting=False, pending_bytes=0, elapsed_s=finished - item['started'])
@@ -202,6 +220,8 @@ class HudTx:
                              'hud_seq': self.last_hud_seq}
           self.status['state_wire'] = dict(self.state_wire)
         self.active = None
+      if not writable:
+        break
     self.status.update(wire_send=dict(self.last_send), tx_queue_depth=len(self.queue) + int(self.active is not None),
                        connection_id=self.connection_id)
 

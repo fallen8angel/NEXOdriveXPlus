@@ -14,7 +14,6 @@ import struct
 import subprocess
 import sys
 import time
-import urllib.request
 
 MANIFEST_URL = 'https://upload.shind0.synology.me/models/jetlink-host-stable/manifest.json'
 
@@ -43,7 +42,7 @@ def candidate_logs(root):
   elif isinstance(report.get('candidate'), dict):
     value = report['candidate']
   keys = ('state', 'phase', 'failed_phase', 'failure_code', 'error', 'source_model_sha256', 'source_commit', 'runtime', 'gpu_device',
-          'artifact_sha256', 'numerical_validation_passed', 'gpu_synthetic_verified', 'policy', 'case_count',
+          'artifact_sha256', 'numerical_validation_passed', 'synthetic_bitwise_identical', 'gpu_synthetic_verified', 'policy', 'case_count',
           'dataset_scope', 'worst_by_slice', 'reference', 'candidate_cpu_reference', 'timing', 'synthetic_fps',
           'memory_before', 'memory_after', 'numerical_equivalence_verified')
   receipts = []
@@ -71,7 +70,8 @@ def candidate_logs(root):
             'NEXO GELU FP32 후보 검증 · 기록 조회만 수행',
             '감독 상태: ' + str(report.get('state') or '미수행'),
             '검증 단계: ' + str(value.get('failed_phase') or value.get('phase') or '미수행'),
-            '정확도: ' + ('기준 통과 · 합성 입력 한정' if value.get('numerical_validation_passed') is True else '미완료 또는 기준 미통과'),
+            '합성 입력의 허용 오차 기준을 ' + ('통과했습니다.' if value.get('numerical_validation_passed') is True else '통과한 기록이 없습니다.'),
+            '합성 입력의 FP16 비트 일치를 ' + ('확인했습니다.' if value.get('synthetic_bitwise_identical') is True else '확인하지 못했습니다.'),
             'GPU 합성 비교: ' + ('완료 기록 있음' if value.get('gpu_synthetic_verified') is True else '미검증'),
             'CPU 기준: ' + str(value.get('reference') or '미검증'),
             '평균/p50/p95/최대 ms: ' + str((value.get('timing') or {}).get('synchronized_inference_ms') or '미측정'),
@@ -1084,6 +1084,26 @@ def experiment_logs(root):
           'model_sha256': candidate.get('model_sha256'),
           'failed_build_excerpts': logs, 'build_artifacts_preserved_in_stage': True,
           'note': '최대 4개 실패의 제한된 로그입니다. 실험 폴더의 VERBOSE 로그는 각 32MiB까지 보존하고 초과 시 잘림을 표시합니다. plan은 활성화하지 않습니다.'}}
+  if current == 'fe_gelu_replay':
+    # This helper also runs via SSH stdin, without the Jetson Python package.
+    # Expose only bounded aggregate measurements. No input, plan or camera data.
+    def replay_summary(value):
+      summary = {}
+      if isinstance(value, dict):
+        for key in ('bit_exact', 'cuda_graph_captured'):
+          if type(value.get(key)) is bool:
+            summary[key] = value[key]
+        for group in ('static', 'recurrent', 'raw_vs_replay', 'repeat_vs_replay', 'candidate_call_ms'):
+          metrics = value.get(group)
+          if isinstance(metrics, dict):
+            summary[group] = {k: metrics[k] for k in ('frames', 'elements', 'different_values', 'max_abs_error',
+                               'first_difference', 'samples', 'p95', 'maximum', 'at_least_50_ms')
+                              if type(metrics.get(k)) in (int, float)}
+      return summary
+    response['experiments']['cpu_replay'] = replay_summary(candidate.get('cpu_replay'))
+    for item, raw in zip(trials, (row for row in rows[:12] if isinstance(row, dict)), strict=True):
+      if item.get('name') == current:
+        item['gpu_replay'] = replay_summary(raw.get('gpu_replay'))
   while len(json.dumps(response, ensure_ascii=False).encode('utf-8')) > 60000 and logs:
     logs.pop()
     response['experiments']['excerpt_budget_truncated'] = True
@@ -1498,13 +1518,23 @@ def _power_mode():
 
 
 def _meminfo():
-  allowed = ('MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree', 'Cached', 'SReclaimable')
-  result = {}
+  # Keep optional Tegra charges from the same read as MemAvailable, even
+  # when no sub-second boot pair survives. Never count them as free RAM.
+  allowed = ('MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree', 'Cached', 'SReclaimable',
+             'AnonPages', 'Shmem', 'SUnreclaim', 'CmaFree', 'NvMapMemUsed')
+  result, seen = {}, set()
   for line in _safe_text('/proc/meminfo', 8192).splitlines():
     key, _, value = line.partition(':')
-    bits = value.strip().split()
-    if key in allowed and bits and bits[0].isdecimal():
-      result[key.lower() + '_kb'] = int(bits[0])
+    if key not in allowed:
+      continue
+    field = key.lower() + '_kb'
+    if field in seen:
+      result.pop(field, None)
+      continue
+    seen.add(field)
+    bits = value.split()
+    if len(bits) == 2 and bits[1] == 'kB' and re.fullmatch('[0-9]{1,20}', bits[0]):
+      result[field] = int(bits[0])
   return result
 
 
@@ -1529,6 +1559,17 @@ def _python_gc():
           'monitoring_only': True}
 
 
+def _startup_pair(pair, stamp):
+  if not isinstance(pair, list) or len(pair) != 2:
+    return False
+  for item in pair:
+    if (not isinstance(item, list) or len(item) != 4 or type(item[0]) not in (int, float)
+        or not 0 <= item[0] <= stamp or not all(type(kb) is int and 0 < kb <= 16 << 20 for kb in item[1:])
+        or item[2] < item[1]):
+      return False
+  return pair[0][0] <= pair[1][0] and pair[0][2] <= pair[1][2]
+
+
 def performance_sample(units, root, interval=.35):
   """Read-only on-demand CPU/GPU/memory/scheduler/GC + HUD evidence.
 
@@ -1542,7 +1583,8 @@ def performance_sample(units, root, interval=.35):
     pids['nexo-hud-renderer'] = gc['pid']
   cpu_before, thread_before, started = _cpu_counters(), _thread_counters(pids), time.monotonic()
   time.sleep(interval)
-  elapsed = time.monotonic()-started
+  counters_at = time.monotonic()
+  elapsed = counters_at - started
   cpu_after, thread_after = _cpu_counters(), _thread_counters(pids)
   processes = [{'service': service, 'pid': pid, **_proc_memory(pid)}
                for service, pid in pids.items()]
@@ -1557,21 +1599,50 @@ def performance_sample(units, root, interval=.35):
   panel = record(Path('/dev/shm/nexo-jetson/hud-status.json'))
   stamp = panel.get('updated')
   if type(stamp) in (int, float) and 0 <= time.monotonic() - stamp < 3:
+    if type(panel.get('pid')) is int and panel['pid'] == pids.get('nexo-hud-renderer'):
+      for key in ('start_assets', 'start_font'):
+        if _startup_pair(panel.get(key), stamp):
+          hud[key] = panel[key]
+      converted, copy_ms = panel.get('start_font_r8'), panel.get('start_font_copy_ms')
+      if type(converted) is int and converted in (0, 1) and type(copy_ms) in (int, float) and 0 <= copy_ms < 60000:
+        hud.update(start_font_r8=converted, start_font_copy_ms=copy_ms)
+        rows = panel.get('start_font_rows')
+        if converted and type(rows) is int and rows in (2048, 4096):
+          hud['start_font_rows'] = rows
+      for key in ('start_trim_before_kb', 'start_trim_after_kb', 'start_trim_return', 'start_trim_ms'):
+        value = panel.get(key)
+        if type(value) in (int, float) and 0 <= value <= 16 << 20:
+          hud[key] = value
     for key in ('render_ms', 'panel_send_ms', 'encoder_wait_ms'):
       value = panel.get(key)
       if type(value) in (int, float) and 0 <= value < 10000:
         hud[key] = value
   control = control_state(root)
   engine = control.get('engine', {})
+  clocks, mode = _gpu_evidence(), _power_mode()
+  # Timestamp the memory sample after any slow hardware or power queries.
+  sampled = time.monotonic()
+  memory = _meminfo()
+  # Match performance_history._service_fields' 250 ms alignment limit.
+  # Bound the renderer read from before the process scan, without rounding.
+  if not 0 <= sampled - counters_at <= .25:
+    processes = [row for row in processes if row['service'] != 'nexo-hud-renderer']
+  # The trace was read before the queries. A future/invalid timestamp at
+  # that read cannot become valid merely because sampling took a while.
+  updated = trace.get('updated')
+  trace_age = None
+  if (hud_trace.get('trace_age_s') is not None and type(updated) in (int, float)
+      and 0 <= sampled - updated < 86400):
+    trace_age = round(sampled - updated, 3)
   return {'ok': True, 'performance': {
     'schema_version': 1, 'read_only': True,
-    'sample_monotonic': round(time.monotonic(), 3), 'interval_s': round(elapsed, 3),
+    'sample_monotonic': round(sampled, 3), 'interval_s': round(elapsed, 3),
     'cpu_busy_pct': _cpu_usage(cpu_before, cpu_after),
-    'clocks': _gpu_evidence(), 'power_mode': _power_mode(),
-    'memory': _meminfo(), 'processes': processes,
+    'clocks': clocks, 'power_mode': mode,
+    'memory': memory, 'processes': processes,
     'server_scheduler_threads': _thread_usage(thread_before, thread_after, elapsed),
     'scheduler_observation_available': bool(thread_after),
-    'hud_python_gc': gc, 'hud_pipeline': hud, 'hud_trace_age_s': hud_trace.get('trace_age_s'),
+    'hud_python_gc': gc, 'hud_pipeline': hud, 'hud_trace_age_s': trace_age,
     'engine': {key: engine[key] for key in ('state','detail') if key in engine},
     'limitations': [
       'A short CPU/scheduler sample cannot establish the cause of a specific historical frame stall.',
@@ -1598,14 +1669,35 @@ def read_performance_history(path=Path('/dev/shm/nexo-jetson/performance-history
               'gpu_load_pct', 'power_mode', 'memavailable_kb', 'max_runqueue_wait_ms',
               'panel_gap_count', 'panel_gap_delta', 'panel_gap_max_s',
               'encoder_expired_count', 'hud_trace_age_s', 'engine_state',
-              'hud_gap_observed_in_interval')
-    samples = [{k: row[k] for k in fields if k in row}
-               for row in (value.get('samples') or [])[-48:] if isinstance(row, dict)]
+              'renderer_pid', 'renderer_pss_kb', 'renderer_private_dirty_kb', 'renderer_anonymous_kb',
+              'hud_gap_observed_in_interval', 'anonpages_kb', 'sunreclaim_kb', 'shmem_kb',
+              'hud_anon_kb', 'boot_anon_kb', 'xorg_anon_kb', 'link_anon_kb',
+              'hud_total_rss_kb', 'boot_total_rss_kb', 'xorg_total_rss_kb', 'link_total_rss_kb')
+    role_fields = tuple(f'hud_{role}_{key}' for role in ('renderer', 'encoder') for key in ('pid', 'ticks', 'anon_kb', 'file_kb'))
+    counter_fields = ('cmafree_kb', 'nvmapmemused_kb', 'memfree_kb', 'active(file)_kb', 'inactive(file)_kb', 'sreclaimable_kb', *role_fields)
+    def counter_values(row):
+      return {k: row[k] for k in counter_fields if type(row.get(k)) is int and 0 <= row[k] <= 16 << 20}
+    rows = value.get('samples', [])
+    # Discarding an invalid middle row would turn separated readings into
+    # an apparent consecutive pair for both memory and HUD counters.
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows[-48:]):
+      raise ValueError('malformed performance history')
+    samples = [{**{k: row[k] for k in fields if k in row}, **counter_values(row)} for row in rows[-48:]]
+    # Optional boot samples are independent of the main timeline and cannot
+    # contribute to the admission streak. Expose only bounded numeric fields.
+    boot_fields = ('jetson_mono_s', *(k for k in fields if k.endswith('_kb')))
+    def clean_pair(pair):
+      if isinstance(pair, list) and len(pair) == 2 and all(isinstance(row, dict) for row in pair):
+        return [{**{k: v for k, v in row.items() if k in boot_fields and type(v) in (int, float) and 0 <= v <= 16 << 20},
+                 **counter_values(row)} for row in pair]
+      return None
+    peaks = value.get('boot_peaks')
+    boot_peaks = {k: clean_pair(peaks.get(k)) for k in ('before', 'after')} if isinstance(peaks, dict) else {}
     corr = value.get('correlation') or {}
     return {'ok': True, 'history': {'available': True,
             'fresh': delta is not None and 0 <= delta < 20,
             'age_s': round(delta, 2) if delta is not None else None,
-            'read_only': True, 'samples': samples,
+            'read_only': True, 'samples': samples, 'boot_pair': clean_pair(value.get('boot_pair')), 'boot_peaks': boot_peaks,
             'correlation': {k: corr[k] for k in ('gap_samples', 'gap_with_high_cpu',
               'gap_with_scheduler_wait', 'causation_proven', 'note') if k in corr},
             'note': '젯슨 로컬 시계의 기록이며 콤마4 시간과 직접 비교할 수 없습니다.'}}
@@ -1680,6 +1772,7 @@ def usb_devices():
 
 
 def latest_carrot(root, units):
+  import urllib.request
   # Only inspect metadata. Download/stage/activation functions are never called.
   with urllib.request.urlopen(MANIFEST_URL, timeout=3) as response:
     if response.url != MANIFEST_URL:

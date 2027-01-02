@@ -1,24 +1,18 @@
 from __future__ import annotations
 
-import asyncio
 from collections import deque
 from dataclasses import dataclass, replace
 import json
 import socket
 import threading
 import time
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
-from aiohttp import web
+from openpilot.selfdrive.carrot import carrot_navi_cereal as navi_ipc
 
-from openpilot.selfdrive.carrot.carrot_navi import (
-    CATALOG,
-    MAP_HZ_MAX,
-    CarrotNaviReceiver,
-    ItemRecord,
-    create_app,
-)
-from openpilot.selfdrive.carrot.carrot_navi_cereal import build_carrot_navi_payload
+if TYPE_CHECKING:
+    import asyncio
+    from aiohttp import web
 
 from cluster_h264_decoder import HardwareH264DecoderError, create_tici_h264_decoder
 from cluster_models import (
@@ -38,8 +32,8 @@ DEFAULT_NAVI_PORT = 7714
 MAP_FRAME_STALE_TIMEOUT_MS = 3000
 NAVI_IPC_DISCONNECT_TIMEOUT_S = 3.0
 H264_FLAG_KEYFRAME = 1
-H264_DECODE_QUEUE_MAX = MAP_HZ_MAX
-NAVI_IPC_ITEM_KEYS = tuple(f"{kind}:{name}" for kind, name in CATALOG)
+H264_DECODE_QUEUE_MAX = navi_ipc.MAP_HZ_MAX
+NAVI_IPC_ITEM_KEYS = tuple(f"{kind}:{name}" for kind, name in navi_ipc.CATALOG)
 NAVI_IPC_WAITING_ITEMS = tuple(NaviItemStatus(key, 0, False, "waiting") for key in NAVI_IPC_ITEM_KEYS)
 
 
@@ -93,7 +87,7 @@ class DiscoveryBeacon:
 
 
 class EmbeddedNaviReceiverServer:
-    def __init__(self, receiver: CarrotNaviReceiver, host: str, port: int) -> None:
+    def __init__(self, receiver: navi_ipc.CarrotNaviReceiver, host: str, port: int) -> None:
         self.receiver = receiver
         self.host = host
         self.port = int(port)
@@ -118,6 +112,7 @@ class EmbeddedNaviReceiverServer:
         runner = self._runner
         if loop is not None and loop.is_running():
             if runner is not None:
+                import asyncio
                 future = asyncio.run_coroutine_threadsafe(runner.cleanup(), loop)
                 try:
                     future.result(timeout=2.0)
@@ -129,10 +124,15 @@ class EmbeddedNaviReceiverServer:
         self._thread = None
 
     def _run(self) -> None:
+        import asyncio
+
         loop = asyncio.new_event_loop()
         self._loop = loop
         asyncio.set_event_loop(loop)
         try:
+            from aiohttp import web
+            from openpilot.selfdrive.carrot.carrot_navi import create_app
+
             runner = web.AppRunner(create_app(self.receiver), access_log=None)
             self._runner = runner
             loop.run_until_complete(runner.setup())
@@ -442,7 +442,7 @@ def _bool_word(value: Any, true_text: str, false_text: str) -> str:
     return true_text if bool(value) else false_text
 
 
-def _compact_app_status(record: ItemRecord | None) -> str:
+def _compact_app_status(record: navi_ipc.ItemRecord | None) -> str:
     value = record.value if record is not None and record.present and isinstance(record.value, dict) else {}
     if not value:
         return "APP waiting"
@@ -454,7 +454,7 @@ def _compact_app_status(record: ItemRecord | None) -> str:
     ))
 
 
-def _compact_camera_status(record: ItemRecord | None) -> str:
+def _compact_camera_status(record: navi_ipc.ItemRecord | None) -> str:
     value = record.value if record is not None and record.present and isinstance(record.value, dict) else {}
     if not value:
         return "CAM waiting"
@@ -466,7 +466,7 @@ def _compact_camera_status(record: ItemRecord | None) -> str:
     return f"CAM {mode} L{level}.{sub} T{tilt} B{bearing}"
 
 
-def _compact_composition_status(record: ItemRecord | None) -> str:
+def _compact_composition_status(record: navi_ipc.ItemRecord | None) -> str:
     value = record.value if record is not None and record.present and isinstance(record.value, dict) else {}
     if not value:
         return "UI waiting"
@@ -676,6 +676,8 @@ class NaviSimulatorSource:
         self.port = int(port)
         self.advertise_ip = advertise_ip or detect_advertise_ip(host)
         self.endpoint = f"{self.advertise_ip}:{self.port}"
+        from openpilot.selfdrive.carrot.carrot_navi import CarrotNaviReceiver
+
         self.receiver = CarrotNaviReceiver(port=self.port, map_theme=map_theme)
         self.server = EmbeddedNaviReceiverServer(self.receiver, host, self.port)
         self.beacon = DiscoveryBeacon(self.advertise_ip) if beacon_enabled else None
@@ -733,7 +735,7 @@ class NaviSimulatorSource:
             self._clear_media()
         if int(snapshot["state_generation"]) != self._last_state_generation:
             self._last_state_generation = int(snapshot["state_generation"])
-            payload = build_carrot_navi_payload(self.receiver.cereal_snapshot())
+            payload = navi_ipc.build_carrot_navi_payload(self.receiver.cereal_snapshot())
             self._navi_live = parse_carrot_navi(payload, now=now_s)
         if int(snapshot["media_generation"]) != self._last_media_generation:
             self._last_media_generation = int(snapshot["media_generation"])
@@ -808,9 +810,9 @@ class NaviSimulatorSource:
             self._media.pop("render:map_main", None)
 
     def _update_media(self, snapshot: dict[str, Any]) -> None:
-        records: dict[str, ItemRecord] = snapshot["records"]
-        configs: dict[str, ItemRecord] = snapshot["binary_configs"]
-        for kind, name in CATALOG:
+        records: dict[str, navi_ipc.ItemRecord] = snapshot["records"]
+        configs: dict[str, navi_ipc.ItemRecord] = snapshot["binary_configs"]
+        for kind, name in navi_ipc.CATALOG:
             if kind == "json":
                 continue
             key = f"{kind}:{name}"
@@ -843,8 +845,8 @@ class NaviSimulatorSource:
     def _decode_media_record(
         self,
         key: str,
-        record: ItemRecord,
-        config: ItemRecord | None,
+        record: navi_ipc.ItemRecord,
+        config: navi_ipc.ItemRecord | None,
     ) -> NaviMediaFrame | None:
         payload = record.payload or b""
         if record.message_type == 1:
@@ -879,7 +881,7 @@ class NaviSimulatorSource:
         return None
 
     def _dashboard(self, snapshot: dict[str, Any]) -> NaviDashboardState:
-        records: dict[str, ItemRecord] = snapshot["records"]
+        records: dict[str, navi_ipc.ItemRecord] = snapshot["records"]
         now_millis = time.time_ns() // 1_000_000
         last_received = int(snapshot.get("last_received_at_ms", 0))
         age_ms = max(0, now_millis - last_received) if last_received > 0 else None
@@ -890,7 +892,7 @@ class NaviSimulatorSource:
                 present=records[f"{kind}:{name}"].present if f"{kind}:{name}" in records else False,
                 reason=records[f"{kind}:{name}"].reason if f"{kind}:{name}" in records else "waiting",
             )
-            for kind, name in CATALOG
+            for kind, name in navi_ipc.CATALOG
         )
         return NaviDashboardState(
             connected=bool(snapshot["connected"]),

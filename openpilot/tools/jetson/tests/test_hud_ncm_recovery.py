@@ -58,6 +58,73 @@ def test_boot_mirror_in_landscape_then_portrait():
   assert mirrored.tobytes() == normal.transpose(Image.Transpose.FLIP_TOP_BOTTOM).tobytes()
 
 
+@pytest.fixture
+def boot_adapter(monkeypatch):
+  from openpilot.common import usbgpu_bus_lock as bus
+  monkeypatch.setattr(sys, 'path', sys.path.copy())
+  monkeypatch.setattr(bus, 'USBGPU_BUS_LOCK_PATH', 'unused')
+  monkeypatch.setitem(sys.modules, 'boot_display', SimpleNamespace(render=None))
+  monkeypatch.setitem(sys.modules, 'cluster_usb_display', SimpleNamespace(TuringUsbDisplay=object))
+  return boot_display.prepare()
+
+
+@pytest.mark.parametrize('mode', [0, 1])
+def test_boot_adapter_releases_landscape_before_jpeg(boot_adapter, monkeypatch, mode):
+  monkeypatch.setattr(boot_display, 'mirror_mode', lambda: mode)
+  frame = Image.new('RGB', (7, 3))
+  frame.putdata([(i, i * 3, i * 11) for i in range(21)])
+  original = frame if mode else frame.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+  expected = original.transpose(Image.Transpose.ROTATE_270)
+  portrait = boot_adapter.panel_frame(frame)
+  assert portrait.size == expected.size and portrait.tobytes() == expected.tobytes()
+  with pytest.raises(ValueError):
+    frame.load()
+
+
+def test_boot_adapter_releases_landscape_on_failure(boot_adapter, monkeypatch):
+  def fail():
+    raise OSError('settings unavailable')
+  monkeypatch.setattr(boot_display, 'mirror_mode', fail)
+  frame = Image.new('RGB', (7, 3))
+  with pytest.raises(OSError, match='settings unavailable'):
+    boot_adapter.panel_frame(frame)
+  with pytest.raises(ValueError):
+    frame.load()
+
+
+@pytest.mark.parametrize(('acquired', 'requested'), [(False, True), (True, False), (True, True)])
+def test_boot_trim_only_after_hud_handoff(boot_adapter, monkeypatch, acquired, requested):
+  from openpilot.tools.jetson import nexo_n16_parser_memory
+  events = []
+
+  @contextmanager
+  def owner():
+    yield acquired
+    events.append('unlocked')
+
+  def trim():
+    events.append('trim')
+    raise RuntimeError('allocator unavailable')
+
+  monkeypatch.setattr(boot_display, 'panel_owner', owner)
+  monkeypatch.setattr(boot_display, 'hud_requested', lambda: requested)
+  monkeypatch.setattr(nexo_n16_parser_memory, 'trim_glibc_heap', trim)
+  with boot_adapter.panel_owner() as granted:
+    assert granted is acquired
+    assert not events
+  assert events == ['unlocked'] + (['trim'] if acquired and requested else [])
+
+
+def test_boot_heap_helper_skips_package_inspection():
+  script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from openpilot.tools.jetson.nexo_n16_parser_memory import trim_glibc_heap
+assert 'importlib.metadata' not in sys.modules
+"""
+  subprocess.run([sys.executable, '-ISB', '-c', script, str(Path(__file__).resolve().parents[4])], check=True, timeout=10)
+
+
 def test_boot_failure_never_resets_usb():
   class Original:
     def _reset_and_reconnect(self):
@@ -209,3 +276,59 @@ def test_ncm_preparation_budget_is_separate_only_in_display_only(tmp_path, stand
   p.send(client, clock=lambda: now[0])
   assert sent == [pytest.approx(.012 if standalone else .002)]
   assert p.status['hud_prepare_ms'] == pytest.approx(10)
+
+
+def test_supervised_trace_uses_live_heartbeat_once_and_retries_copy(tmp_path, monkeypatch):
+  now, child, calls = [100.], Child(), []
+  child.pid = os.getpid()
+  monkeypatch.setattr(supervisor, 'RUNTIME', tmp_path)
+  obj = supervisor.RendererSupervisor(['--supervised-trace'], lambda: True, lambda: now[0], lambda *_a, **_kw: child)
+  obj.tick()
+  path = tmp_path / 'hud-pipeline-trace.json'
+  def write(dest, record):
+    if dest == path:
+      calls.append(record)
+      if len(calls) == 1:
+        raise OSError('copy failed')
+    atomic_json(dest, record)
+
+  monkeypatch.setattr(supervisor, 'atomic_json', write)
+  trace = {'updated': 100.1, 'last_write_mono': 100.1, 'completed_writes': 1}
+  panel = {'updated': 100.1, 'last_panel_send_mono': 100.1, 'pid': child.pid,
+           'hud_pipeline_trace': trace, 'other': 'private'}
+  now[0] = 100.25
+  for wrong in (dict(pid=child.pid + 1), dict(updated=100.15), dict(hud_pipeline_trace={}),
+                dict(hud_pipeline_trace=dict(trace, last_write_mono=100.0))):
+    atomic_json(tmp_path / 'hud-status.json', dict(panel, **wrong))
+    obj.tick()
+    assert not calls
+  atomic_json(tmp_path / 'hud-status.json', panel)
+  assert obj.tick()['last_successful_panel_mono'] == 100.1
+  assert not path.exists()
+  now[0] += .25
+  obj.tick()
+  obj.tick()
+  assert calls == [trace, trace]
+  assert json.loads(path.read_bytes()) == trace
+  trace.update(updated=100.6, last_write_mono=100.6)
+  atomic_json(tmp_path / 'hud-status.json', dict(panel, updated=100.6, last_panel_send_mono=100.6))
+  now[0] = 102.6
+  obj.tick()
+  assert len(calls) == 2
+
+
+def test_supervisor_error_epoch_is_separate_from_retry_clock(tmp_path, monkeypatch):
+  now = [100.]
+  monkeypatch.setattr(supervisor, 'RUNTIME', tmp_path)
+  monkeypatch.setattr(supervisor.time, 'time_ns', lambda: 1_700_000_000_250_000_000)
+  def fail(*a, **kw):
+    raise OSError('start failed')
+
+  obj = supervisor.RendererSupervisor(['--supervised-trace'], lambda: True, lambda: now[0], fail)
+  state = obj.tick()
+  assert state['last_error_time_unix'] == 1_700_000_000.25
+  monkeypatch.setattr(supervisor.time, 'time_ns', lambda: 0)
+  now[0] += 1
+  state = obj.tick()
+  assert state['cooldown_s'] == 1 and state['attempts'] == 1
+  assert state['last_error_time_unix'] == 1_700_000_000.25

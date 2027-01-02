@@ -24,9 +24,14 @@ class HudPipelineTrace:
     self._mode = None
     self._reason = None
     self._last_panel = None
+    self._panel_marks = None
+    self._panel_render = None
     self._panel_mode = None
     self._last_encoded = None
     self._last_input = None
+    self._completed_writes = 0
+    self._vehicle_writes = 0
+    self._over_50ms = self._over_100ms = 0
     self._panel_gap_count = 0
     self._panel_gap_max_s = 0.
     self._encoder_expired_count = 0
@@ -48,7 +53,7 @@ class HudPipelineTrace:
     self._clock_generation = 0
 
   def _event(self, now, kind, **details):
-    wall = time.time()
+    wall = time.time()  # noqa: TID251 - record wall clock steps against the monotonic interval
     offset = wall - now
     if self._wall_offset is not None and abs(offset - self._wall_offset) > 30:
       self._clock_generation += 1
@@ -101,39 +106,81 @@ class HudPipelineTrace:
         self._mode, self._reason = mode, reason
         self._event(now, 'input_mode', mode=mode, reason=reason or '', source_age_s=age_s)
 
-  def encoded(self, *, expired, mode, lease_remaining_s=None, wait_ms=None, now=None):
+  def encoded(self, *, expired, mode, lease_remaining_s=None, wait_ms=None, source_age_ms=None, render_ms=None, now=None):
     now = time.monotonic() if now is None else now
     with self._lock:
       if expired:
         self._encoder_expired_count += 1
         self._last_encoder_expired = now
-        self._event(now, 'encoder_expired', mode=mode, lease_remaining_s=lease_remaining_s, wait_ms=wait_ms)
+        self._event(now, 'encoder_expired', mode=mode, lease_remaining_s=lease_remaining_s, wait_ms=wait_ms,
+                    source_age_ms=source_age_ms, render_ms=render_ms)
       else:
         self._encoder_sent_count += 1
         self._last_encoded = now
 
-  def panel(self, *, now=None, mode=None, reason=None):
+  def panel(self, *, now=None, mode=None, reason=None, marks=None, render_bounds=None):
     now = time.monotonic() if now is None else now
+    if not (isinstance(marks, tuple) and len(marks) in (2, 4, 5) and all(type(t) in (int, float) for t in marks)
+            and 0 <= marks[0] <= marks[1] <= now):
+      marks = None
+    if not (marks and mode == 'vehicle' and isinstance(render_bounds, tuple) and len(render_bounds) == 3
+            and all(type(t) in (int, float) for t in render_bounds)
+            and 0 <= render_bounds[0] <= render_bounds[1] <= render_bounds[2] == marks[0] < render_bounds[0] + .5):
+      render_bounds = None
     with self._lock:
       if self._last_panel is not None:
         gap = now - self._last_panel
-        if gap > self._panel_gap_threshold_s:
+        # Count only final chunks. Keep the existing 150 ms alert independent.
+        ns = round(gap * 1e9)
+        self._over_50ms += int(ns > 50_000_000)
+        self._over_100ms += int(ns > 100_000_000)
+        if ns > round(self._panel_gap_threshold_s * 1e9):
           self._panel_gap_count += 1
           self._panel_gap_max_s = max(self._panel_gap_max_s, gap)
           self._last_gap = {'start_mono': self._last_panel, 'end_mono': now, 'duration_s': round(gap, 4),
                             'evidence': 'completed_frame_gap', 'physical_hud_verified': False}
-          self._event(now, 'panel_write_gap', duration_s=gap, mode=mode)
+          # Compare the same pair of completed frames at three boundaries.
+          # A longer interval at one boundary does not identify a CPU/USB cause.
+          stages = {}
+          if self._panel_marks and marks:
+            capture, ready = (a - b for a, b in zip(marks[:2], self._panel_marks[:2], strict=True))
+            if min(capture, ready) > 0:
+              stages = {'capture_gap_ms': capture * 1000, 'encoded_gap_ms': ready * 1000}
+              # The producer may already be drawing another picture when this one finishes.
+              # Only compare capture-matched FIFO timestamps, never the latest renderer status.
+              prev = self._panel_render
+              if prev and render_bounds and prev[2] <= render_bounds[0]:
+                start, end, checked = render_bounds
+                stages.update(render_start_gap_ms=(start - prev[0]) * 1000,
+                              previous_render_ms=(prev[1] - prev[0]) * 1000, render_ms=(end - start) * 1000,
+                              previous_check_ms=(prev[2] - prev[1]) * 1000, check_ms=(checked - end) * 1000)
+              # Submission covers the caller's time inside submit_rgba.
+              # Do not attribute scheduler delays to the codec or to USB.
+              previous = self._panel_marks
+              if (min(len(previous), len(marks)) >= 4 and previous[0] <= previous[2] <= previous[3] <= previous[1]
+                  and marks[0] <= marks[2] <= marks[3] <= marks[1] and previous[3] <= marks[2] and previous[3] < marks[3]):
+                stages.update(previous_submit_ms=(previous[3] - previous[2]) * 1000,
+                              submit_ms=(marks[3] - marks[2]) * 1000, submit_gap_ms=(marks[3] - previous[3]) * 1000)
+                if (len(previous) == len(marks) == 5 and previous[2] <= previous[4] <= previous[3]
+                    and marks[2] <= marks[4] <= marks[3]):
+                  stages.update(previous_yuv_ms=(previous[4] - previous[2]) * 1000, yuv_ms=(marks[4] - marks[2]) * 1000)
+          self._event(now, 'panel_write_gap', duration_s=gap, mode=mode, **stages)
       if mode is not None and (mode, reason) != self._panel_mode:
         self._panel_mode = (mode, reason)
         self._event(now, 'panel_content_changed', mode=mode, reason=reason or '')
+      self._completed_writes += 1
       if mode == 'vehicle':
+        self._vehicle_writes += 1
         self._last_vehicle_write = now
       self._last_panel = now
+      self._panel_marks = marks
+      self._panel_render = render_bounds
 
   def snapshot(self, *, now=None):
     now = time.monotonic() if now is None else now
     with self._lock:
-      age = lambda timestamp: max(0., now - timestamp) if timestamp is not None else None
+      def age(timestamp):
+        return max(0., now - timestamp) if timestamp is not None else None
       return {
         'version': 2,
         'updated': now,
@@ -142,6 +189,11 @@ class HudPipelineTrace:
         'input_age_s': _safe_number(age(self._last_input)),
         'encoded_age_s': _safe_number(age(self._last_encoded)),
         'panel_write_age_s': _safe_number(age(self._last_panel)),
+        'completed_writes': self._completed_writes,
+        'vehicle_writes': self._vehicle_writes,
+        'last_write_mono': self._last_panel,
+        'panel_interval_over_50ms': self._over_50ms,
+        'panel_interval_over_100ms': self._over_100ms,
         'panel_gap_count': self._panel_gap_count,
         'panel_gap_threshold_s': self._panel_gap_threshold_s,
         'panel_gap_max_s': _safe_number(self._panel_gap_max_s),

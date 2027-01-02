@@ -1,12 +1,14 @@
 from contextlib import contextmanager
 from functools import partial
+from threading import Event
 from types import SimpleNamespace as NS
+import weakref
 
 from PIL import Image
 import pytest
 
 from openpilot.tools.jetson import hud_ignition as ignition
-from openpilot.tools.jetson.startup_animation import StartupAnimation, claim, decode, eligible
+from openpilot.tools.jetson.startup_animation import ASSET, StartupAnimation, claim, decode, eligible
 
 
 def snapshot(cycle='a' * 32, **kw):
@@ -29,6 +31,77 @@ def test_real_gif_preserves_nine_frames_and_original_timing():
   frames, ends = decode()
   assert len(frames) == 9 and frames[0].size == (553, 309)
   assert ends[-1] == pytest.approx(2.07)
+  elapsed = 0.
+  with Image.open(ASSET) as source:
+    for i, frame in enumerate(frames):
+      source.seek(i)
+      elapsed += source.info['duration'] / 1000
+      assert ends[i] == pytest.approx(elapsed)
+      assert frame.mode == 'RGBA' and frame.size == source.size
+      assert frame.tobytes() == source.convert('RGBA').tobytes()
+  # Decoder disposal and subsequent writes must not alias any other frame.
+  pixels = [frame.getpixel((0, 0)) for frame in frames]
+  for i, frame in enumerate(frames):
+    frame.putpixel((0, 0), tuple(255 - v for v in pixels[i]))
+    assert [later.getpixel((0, 0)) for later in frames[i+1:]] == pixels[i+1:]
+
+
+def test_replaced_layer_released_before_allocating_next_one(tmp_path, monkeypatch):
+  now, s = [0.], snapshot()
+  p = player(tmp_path, now)
+  try:
+    assert p.compose(FRAME, s, s) != FRAME
+    previous, new = weakref.ref(p.cached), Image.new
+    released = []
+    def observe(*args, **kwargs):
+      released.append(previous() is None)
+      return new(*args, **kwargs)
+    monkeypatch.setattr(Image, 'new', observe)
+    now[0] = p.future.result()[1][0]
+    assert p.compose(FRAME, s, s) != FRAME
+    assert released and released[0]
+  finally:
+    p.close()
+
+
+def test_wait_for_first_session_then_release_decoded_frames_after_fade(tmp_path):
+  now, s = [0.], snapshot()
+  p = player(tmp_path, now)
+  images = [weakref.ref(image) for image in p.future.result()[0]]
+  assert p.compose(FRAME, None, None) == FRAME
+  assert not p.finished and all(ref() is not None for ref in images)
+  assert p.compose(FRAME, s, s) != FRAME
+  now[0] = 2.38
+  assert p.compose(FRAME, s, s) == FRAME
+  assert p.finished and p.future is p.cached is None
+  p.pool.shutdown()  # Only the test waits for the worker to drop its last reference.
+  assert all(ref() is None for ref in images)
+  p.close()
+  p.close()
+  assert p.compose(FRAME, s, s) == FRAME
+
+
+def test_interrupt_does_not_wait_for_a_running_decoder(monkeypatch):
+  started, release, done = Event(), Event(), Event()
+
+  def blocked_decode(asset):
+    started.set()
+    release.wait(5)
+    done.set()
+
+  monkeypatch.setattr('openpilot.tools.jetson.startup_animation.decode', blocked_decode)
+  p = StartupAnimation(claim_cycle=lambda _: True, boot=lambda: 'boot')
+  try:
+    assert started.wait(3)
+    s = snapshot()
+    assert p.compose(FRAME, s, s) == FRAME
+    assert p.compose(FRAME, s, None) == FRAME
+    assert p.finished and p.future is None and not done.is_set()
+    assert p.compose(FRAME, s, s) == FRAME
+  finally:
+    release.set()
+    p.close()
+    p.pool.shutdown()
 
 
 def test_observed_off_on_only_and_persistent_service_restarts(tmp_path):
@@ -93,6 +166,7 @@ def test_restart_usb_recovery_does_not_replay_and_new_cycle_does(tmp_path):
   for _ in range(3):
     next_player = player(tmp_path, now)
     assert next_player.compose(FRAME, s, s) == FRAME
+    assert next_player.finished and next_player.future is None
     next_player.close()
   next_player = player(tmp_path, now)
   s = snapshot('b' * 32)
@@ -123,6 +197,7 @@ def test_priority_interrupt_is_immediate_and_permanent(tmp_path, cause):
   else:
     current['hud_startup']['safe'] = False
   assert p.compose(FRAME, s, current) == FRAME
+  assert p.finished and p.future is p.cached is None
   assert p.compose(FRAME, s, s) == FRAME
   p.close()
 
@@ -144,12 +219,16 @@ def test_live_park_crossfade_no_black_frame_and_no_loop(tmp_path):
   p.close()
 
 
-def test_portrait_mirror_matches_existing_transform(tmp_path):
+@pytest.mark.parametrize('portrait, flip_x', [(False, False), (False, True), (True, False), (True, True)])
+def test_orientation_matches_existing_transform(tmp_path, portrait, flip_x):
   now, s = [0.], snapshot()
   p = player(tmp_path, now)
-  normal = Image.frombytes('RGBA', (320, 80), p.compose(FRAME, s, s)[0])
-  rotated = p.compose((bytes(320*80*4), 80, 320), s, s, portrait=True, flip_x=True)[0]
-  assert rotated == normal.transpose(Image.Transpose.FLIP_LEFT_RIGHT).transpose(Image.Transpose.ROTATE_270).tobytes()
+  expected = Image.frombytes('RGBA', (320, 80), p.compose(FRAME, s, s)[0])
+  if flip_x:
+    expected = expected.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+  if portrait:
+    expected = expected.transpose(Image.Transpose.ROTATE_270)
+  assert p.compose((FRAME[0], *expected.size), s, s, portrait=portrait, flip_x=flip_x) == (expected.tobytes(), *expected.size)
   p.close()
 
 
@@ -159,6 +238,7 @@ def test_broken_asset_falls_through_to_normal_hud(tmp_path, bad):
   path.write_bytes(bad)
   p = player(tmp_path, [0.], asset=path)
   assert p.compose(FRAME, snapshot(), snapshot()) == FRAME
+  assert p.finished and p.future is None
   p.close()
 
 
@@ -167,6 +247,7 @@ def test_claim_failure_and_late_join_skip_without_blocking_hud(tmp_path):
   p = player(tmp_path, [0.])
   p.claim_cycle = lambda cycle: (_ for _ in ()).throw(OSError())
   assert p.compose(FRAME, s, s) == FRAME
+  assert p.finished and p.future is None
   p.close()
   s['hud_startup']['age'] = 91.
   s.pop('hud_ncm_session')
@@ -196,7 +277,8 @@ def test_metadata_safety_is_derived_from_actual_fresh_vehicle_messages(monkeypat
                      leftBlinker=False, rightBlinker=False),
           selfdriveState=NS(alertText1='', alertText2='', alertSize='none', alertStatus='normal'))
   monkeypatch.setattr(ignition, 'read_fresh', lambda *args: dict(on=True, cycle='a'*32, age=2.))
-  read = lambda: ignition.startup_metadata(sm, 10, nexo=True, park_enabled=True)
+  def read():
+    return ignition.startup_metadata(sm, 10, nexo=True, park_enabled=True)
   assert read()['safe']
   for gear in ('drive', 'neutral', 'reverse', 'unknown'):
     sm['carState'].gearShifter = gear
@@ -251,3 +333,86 @@ def test_cold_boot_without_ignition_and_unsafe_first_frame(tmp_path):
   p = player(tmp_path, [0.], boot=lambda: 'second')
   assert p.compose(FRAME, s, s) == FRAME
   p.close()
+
+
+@pytest.mark.parametrize('case', ['duplicate', 'unsafe', 'lost', 'ready'])
+def test_renderer_decodes_only_after_claim_and_two_safe_snapshots(case, monkeypatch):
+  claims, requests = [], []
+  def reserve(boot):
+    claims.append(boot)
+    return case != 'duplicate'
+
+  p = StartupAnimation(claim_cycle=reserve, boot=lambda: 'test', clock=lambda: 0., defer_decode=True)
+  submit = p.pool.submit
+  def record(fn, asset):
+    requests.append(asset)
+    return submit(fn, asset)
+
+  monkeypatch.setattr(p.pool, 'submit', record)
+  try:
+    assert p.future is None and p.compose(FRAME, None, None) is FRAME
+    assert not claims and not requests
+    s, latest = snapshot(), snapshot()
+    if case == 'unsafe':
+      latest['hud_startup']['safe'] = False
+    assert p.compose(FRAME, s, latest) is FRAME
+    assert claims == ['test']
+    if case in ('duplicate', 'unsafe'):
+      assert p.finished and p.future is None and not requests
+      assert p.compose(FRAME, s, s) is FRAME and not requests
+    else:
+      assert requests == [ASSET]
+      if case == 'lost':
+        assert p.compose(FRAME, s, None) is FRAME
+        assert p.finished and p.future is None
+      else:
+        p.future.result(timeout=5)
+        assert p.compose(FRAME, s, latest) != FRAME
+        assert requests == [ASSET] and claims == ['test']
+  finally:
+    p.close()
+    p.pool.shutdown()
+
+
+def test_bad_gif_skips_unrelated_image_decoders(tmp_path, monkeypatch):
+  path = tmp_path / 'invalid.gif'
+  path.write_bytes(b'broken')
+  original = Image.open
+  calls = []
+
+  def observe(file, **kwargs):
+    calls.append((file, kwargs.get('formats')))
+    return original(file, **kwargs)
+
+  monkeypatch.setattr(Image, 'open', observe)
+  with pytest.raises(OSError):
+    decode(path)
+  assert calls == [(path, ('GIF',))]
+
+
+def test_crossfade_borrows_live_pixels_only_until_return(tmp_path):
+  copies = []
+
+  class LivePixels(bytearray):
+    def __bytes__(self):
+      copies.append(len(self))
+      return bytes(memoryview(self))
+
+  now, s = [0.], snapshot()
+  p = player(tmp_path, now)
+  try:
+    p.compose(FRAME, s, s)
+    ends = p.future.result()[1]
+    now[0] = ends[-1] + .15
+    raw = LivePixels(FRAME[0])
+    result = p.compose((raw, *FRAME[1:]), s, s)
+    assert not copies and raw == FRAME[0]
+    assert isinstance(result[0], bytes)
+    raw.clear()  # The renderer can unload the captured image immediately.
+    expected = Image.blend(p.cached, Image.frombytes('RGBA', FRAME[1:], FRAME[0]), (now[0] - ends[-1]) / .3)
+    assert result == (expected.tobytes(), *FRAME[1:])
+    interleaved = bytearray(len(FRAME[0]) * 2)
+    interleaved[::2] = FRAME[0]
+    assert p.compose((memoryview(interleaved)[::2], *FRAME[1:]), s, s) == result
+  finally:
+    p.close()

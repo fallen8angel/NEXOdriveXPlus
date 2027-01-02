@@ -11,23 +11,49 @@ POLICY = {'id': 'nexo-gelu-observation-v1', 'atol': .005, 'rtol': .005,
 SLICES = {'outputs': (0, 2576), 'lead': (917, 1061), 'lead_prob': (1061, 1064),
           'hidden_state': (1064, 1576), 'plan': (1576, 2566)}
 CASES = 8
+_FP16_IMAGE_BLOCK = 16384
+_IMAGE_LEVELS = 256
+# int64 draws and the FP16 lookup table coexist with the output image.
+FP16_IMAGE_SCRATCH_BYTES = 8 * _FP16_IMAGE_BLOCK + 2 * _IMAGE_LEVELS
 
 
 class CPUReference:
   """Execute the unchanged graph with explicit CPU provider and no graph fusion."""
-  def __init__(self, path):
+  def __init__(self, path, *, threads=2, bounded_memory=False, disable_prepacking=False):
     import onnxruntime as ort
     options = ort.SessionOptions()
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-    options.intra_op_num_threads = 2
+    if type(threads) is not int or threads not in (1, 2):
+      raise ValueError('Unbounded reference thread count')
+    options.intra_op_num_threads = threads
     options.inter_op_num_threads = 1
+    if bounded_memory:
+      # Same opt-in CPU allocator policy as the N16 partition comparison.
+      options.enable_cpu_mem_arena = False
+      options.enable_mem_pattern = False
+    if disable_prepacking:
+      # Workstation trial only. Prepacking a formerly dynamic Gemm weight
+      # changes the CPU accumulation order on some ORT builds.
+      options.add_session_config_entry('session.disable_prepacking', '1')
     self.session = ort.InferenceSession(str(path), sess_options=options, providers=['CPUExecutionProvider'])
-    self.names = [v.name for v in self.session.get_outputs()]
-    self.fp16_images = {v.name for v in self.session.get_inputs()
-                        if v.name in ('img', 'big_img') and v.type == 'tensor(float16)'}
-    self.evidence = {'backend': 'onnxruntime', 'version': ort.__version__, 'provider': 'CPUExecutionProvider',
-                     'graph_optimization': 'disabled', 'original_gpu_reference': False,
-                     'checked_uint8_to_fp16_images': sorted(self.fp16_images)}
+    try:
+      # Check the live session, as in the N16 CPU parity harness. Requesting
+      # a provider alone does not establish the origin of the reference.
+      if disable_prepacking and self.session.get_session_options().get_session_config_entry('session.disable_prepacking') != '1':
+        raise ValueError('FE CPU prepacking still enabled')
+      providers = self.session.get_providers()
+      if providers != ['CPUExecutionProvider']:
+        raise ValueError('FE reference requires an exclusive CPU provider')
+      self.names = [v.name for v in self.session.get_outputs()]
+      self.fp16_images = {v.name for v in self.session.get_inputs()
+                          if v.name in ('img', 'big_img') and v.type == 'tensor(float16)'}
+      self.evidence = {'backend': 'onnxruntime', 'version': ort.__version__, 'provider': providers[0],
+                       'graph_optimization': 'disabled', 'original_gpu_reference': False,
+                       'checked_uint8_to_fp16_images': sorted(self.fp16_images)}
+    except BaseException:
+      # Construction failed before the caller could enter closing().
+      self.close()
+      raise
 
   def run(self, feeds):
     import numpy as np
@@ -40,18 +66,61 @@ class CPUReference:
     self.session = None
 
 
-def feeds_for_case(contract, index):
+def random_image(rng, shape, dtype, *, candidate=False):
+  """Preserve the original int64 draw sequence. Direct uint8 draws differ."""
+  import numpy as np
+  values = np.empty(shape, dtype)
+  flat = values.reshape(-1)
+  # Only the fixed FE candidate uses this shortcut. Keep the independent
+  # CPU oracle on integers(0, 256) and check the candidate digest before use.
+  if (candidate and values.dtype == np.uint8 and values.shape == (1, 12, 128, 256) and np.little_endian
+      and type(rng) is np.random.Generator and type(rng.bit_generator) is np.random.PCG64
+      and not rng.bit_generator.state['has_uint32']):
+    # NumPy draws one uint32 per int64 in this range, selecting its high
+    # byte. Two draws share a PCG64 word. Let NumPy consume the final pair
+    # so the cached uint32 and subsequent draws also match the oracle.
+    for start in range(0, flat.size - 2, 65536):
+      part = flat[start:min(start + 65536, flat.size - 2)]
+      part[:] = rng.bit_generator.random_raw(part.size // 2).view(np.uint8)[3::4]
+    flat[-2:] = rng.integers(0, _IMAGE_LEVELS, 2)
+    return values
+  # FE warmup uses the Jetlink queues.py lookup pattern. Keep the same
+  # int64 draws, bounded to 128 KiB, and an independent table as in the
+  # FE reference digest. The original UINT8 stimulus stays unchanged.
+  table = np.arange(_IMAGE_LEVELS, dtype=np.float16) if values.dtype == np.float16 else None
+  block = _FP16_IMAGE_BLOCK if table is not None else 65536
+  for start in range(0, flat.size, block):
+    part = flat[start:start+block]
+    if table is None:
+      part[:] = rng.integers(0, _IMAGE_LEVELS, part.size)
+    else:
+      np.take(table, rng.integers(0, _IMAGE_LEVELS, part.size), out=part, mode='clip')
+  return values
+
+
+def feeds_for_case(contract, index, *, bounded_memory=False, candidate=False):
   """Diverse but synthetic frames/contexts; never described as recorded driving."""
   import numpy as np
-  import onnx
   if type(index) is not int or not 0 <= index < CASES:
     raise ValueError('Unknown bounded synthetic case')
+  if not bounded_memory:
+    import onnx
   rng = np.random.default_rng(20261118 + index)
   feeds = {}
   for item in sorted(contract['inputs'], key=lambda v: v['name']):
     name, shape = item['name'], tuple(item['shape'])
-    dtype = onnx.helper.tensor_dtype_to_np_dtype(getattr(onnx.TensorProto, item['dtype']))
-    if name in ('img', 'big_img'):
+    image = name in ('img', 'big_img')
+    if bounded_memory:
+      # FE replays the checked original contract after the ONNX worker exits.
+      if item['dtype'] != ('UINT8' if image else 'FLOAT16'):
+        raise ValueError('Unexpected FE reference input dtype')
+      dtype = np.uint8 if image else np.float16
+    else:
+      dtype = onnx.helper.tensor_dtype_to_np_dtype(getattr(onnx.TensorProto, item['dtype']))
+    if image and bounded_memory:
+      values = (np.full(shape, 0 if index == 0 else 255, dtype=dtype) if index < 2
+                else random_image(rng, shape, dtype, candidate=candidate))
+    elif image:
       values = np.full(shape, 0 if index == 0 else 255) if index < 2 else rng.integers(0, 256, shape)
     elif name == 'features_buffer':
       values = np.zeros(shape) if index == 0 else rng.uniform(-1, 1, shape)
@@ -92,7 +161,10 @@ def comparison(observed, reference):
     limit = POLICY['atol'] + POLICY['rtol'] * np.abs(expected.astype(np.float64))
     base = compare_outputs({'outputs': value}, {'outputs': expected})['outputs']
     failures = int(np.count_nonzero(delta > limit))
-    result[label] = {**base, 'p95_abs_error': float(np.percentile(delta, 95)),
+    # Validate FP16 before reinterpreting the bits. Signed zeros compare
+    # numerically equal but differ on the wire and in the recurrent state.
+    different = int(np.count_nonzero(value.view(np.uint16) != expected.view(np.uint16)))
+    result[label] = {**base, 'different_values': different, 'p95_abs_error': float(np.percentile(delta, 95)),
                      'max_tolerance_ratio': float(np.max(delta / limit)),
                      'outside_tolerance': failures, 'passed': failures == 0}
   return result
@@ -118,7 +190,8 @@ def validate_cases(original, candidate, gpu, contract, samples=20):
       for label, metrics in row[name].items():
         aggregate = worst[name].setdefault(label, {'passed': True, 'outside_tolerance': 0})
         aggregate['passed'] &= metrics['passed']
-        aggregate['outside_tolerance'] += metrics['outside_tolerance']
+        for count in ('outside_tolerance', 'different_values', 'elements'):
+          aggregate[count] = aggregate.get(count, 0) + metrics[count]
         for key in ('max_abs_error', 'rmse', 'p95_abs_error', 'max_tolerance_ratio'):
           aggregate[key] = max(aggregate.get(key, 0.), metrics[key])
     rows.append(row)

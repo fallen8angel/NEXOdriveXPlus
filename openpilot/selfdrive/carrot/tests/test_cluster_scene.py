@@ -973,3 +973,146 @@ def test_corner_radar_detail_mode_still_obeys_display_budget() -> None:
 
   assert len(displayed) == cluster_scene.CORNER_RADAR_DISPLAY_POINT_LIMIT
   assert len({point.label for point in displayed}) == len(displayed)
+
+
+@pytest.mark.parametrize("icon", ["traffic", "wheel"])
+@pytest.mark.parametrize("case", ["pixels", "empty", "bad_format", "converted"])
+def test_hud_icon_pixels_and_ownership(monkeypatch, tmp_path, icon, case):
+  rl = cluster_renderer.rl
+  width, height = 15, 9
+  rgba = rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8
+  original = bytearray(width * height * 4)
+  if case != "empty":
+    for x, y, color in ((0, 0, (255, 255, 255, 0)), (1, 0, (219, 255, 255, 8)), (6, 4, (220, 220, 220, 9)),
+                        (13, 8, (255, 219, 255, 255)), (12, 7, (255, 255, 219, 255))):
+      pos = (y * width + x) * 4
+      original[pos:pos+4] = bytes(color)
+  data = rl.ffi.new("unsigned char[]", bytes(original))
+  image = SimpleNamespace(data=data, format=rgba if case in ("pixels", "empty") else 2, width=width, height=height)
+  texture = SimpleNamespace(id=1)
+  crops, uploads, freed = [], [], []
+  path = tmp_path / "sample.png"
+  path.touch()
+  monkeypatch.setattr(cluster_renderer, "LFA_ICON_PATH", path)
+  monkeypatch.setattr(rl, "load_image", lambda _: image)
+  monkeypatch.setattr(rl, "is_image_valid", lambda current: current is image)
+  monkeypatch.setattr(rl, "image_format", lambda obj, fmt: setattr(obj, "format", fmt) if case == "converted" else None)
+  monkeypatch.setattr(rl, "image_crop", lambda obj, rect: crops.append((rect.x, rect.y, rect.width, rect.height)))
+  monkeypatch.setattr(rl, "load_texture_from_image", lambda obj: uploads.append(obj) or texture)
+  monkeypatch.setattr(rl, "set_texture_filter", lambda *_: None)
+  monkeypatch.setattr(rl, "unload_image", freed.append)
+  renderer = ClusterUiRenderer()
+  result = renderer._load_alpha_cropped_icon_texture(path, "test") if icon == "traffic" else renderer._load_lfa_active_texture()
+  accepted = case != "bad_format" and (case != "empty" or icon == "wheel")
+  assert result is (texture if accepted else None)
+  assert uploads == ([image] if accepted else []) and freed == [image]
+  assert crops == ([(4, 2, 11, 7)] if accepted and icon == "traffic" else [])
+  if accepted and icon == "wheel" and case != "empty":
+    start = (4 * width + 6) * 4
+    original[start:start+3] = bytes(GREEN)
+  assert bytes(rl.ffi.buffer(data, len(original))) == original
+
+
+@pytest.mark.parametrize("fault", ["unready", "font", "unload", "window", "normal"])
+def test_hud_window_ownership_and_restart(monkeypatch, fault):
+  renderer, rl = ClusterUiRenderer(), cluster_renderer.rl
+  events = []
+
+  def primary_font():
+    events.append("font")
+    renderer._owns_font = True
+    return object()
+
+  def korean_font():
+    if fault == "font":
+      raise MemoryError("Korean font")
+
+  def unload(_):
+    events.append("unload")
+    if fault == "unload":
+      raise OSError("unload")
+
+  def close_window():
+    events.append("close")
+    if fault == "window":
+      raise OSError("window")
+
+  monkeypatch.setattr(rl, "set_trace_log_level", lambda _: None)
+  monkeypatch.setattr(rl, "set_config_flags", lambda _: None)
+  monkeypatch.setattr(rl, "init_window", lambda *_: events.append("init"))
+  monkeypatch.setattr(rl, "is_window_ready", lambda: fault != "unready")
+  monkeypatch.setattr(rl, "close_window", close_window)
+  monkeypatch.setattr(rl, "unload_font", unload)
+  monkeypatch.setattr(renderer, "_load_font", primary_font)
+  monkeypatch.setattr(renderer, "_load_korean_font", korean_font)
+  for name in ("_load_vehicle_model", "_load_follow_vehicle_texture", "_load_drive_status_textures"):
+    monkeypatch.setattr(renderer, name, lambda: None)
+
+  try:
+    if fault in ("unready", "font"):
+      with pytest.raises(RuntimeError if fault == "unready" else MemoryError):
+        renderer.open(hidden=True)
+    else:
+      renderer.open(hidden=True)
+  finally:
+    if fault in ("unload", "window"):
+      with pytest.raises(OSError, match=fault):
+        renderer.close()
+    else:
+      renderer.close()
+  assert not renderer._window_open
+  renderer.close()
+  assert events == (["init"] if fault == "unready" else ["init", "font", "unload", "close"])
+
+  events.clear()
+  fault = "normal"
+  renderer.open(hidden=True)
+  renderer.open(hidden=True)
+  renderer.close()
+  assert events == ["init", "font", "unload", "close"]
+
+
+@pytest.mark.parametrize('anchor', ['center', 'right', 'left', 'other'])
+def test_raw_label_positions_are_reused_by_value_and_preserve_stroke_order(monkeypatch, anchor):
+  renderer, rl = ClusterUiRenderer(), cluster_renderer.rl
+  renderer._font, renderer._korean_font = object(), object()
+  records, allocated = [], []
+
+  def position(x, y):
+    allocated.append(SimpleNamespace(x=x, y=y))
+    return allocated[-1]
+
+  def draw(font, text, pos, size, spacing, color):
+    records.append((font, text, pos.x, pos.y, size, spacing, color))
+
+  monkeypatch.setattr(rl, "Vector2", position)
+  monkeypatch.setattr(cluster_renderer, "rl_color", lambda color: color)
+  renderer._raw_draw_text_ex = draw
+  renderer._raw_stroked_text_enabled = True
+  renderer._measure_text = lambda *_: (29., 14.)
+  for index, text in enumerate(("P", "경고", "12\x7f", "12\x80", "거리 30m", "D")):
+    records.clear()
+    assert renderer._draw_stroked_text_raw(text, 20.25 + index, 37., 75, "text", "outline", 2, anchor)
+    font = renderer._korean_font if any(ord(c) > 127 for c in text) else renderer._font
+    x = 20.25 + index - {"center": 14.5, "right": 29.}.get(anchor, 0.)
+    y = 37. if anchor == "other" else 30.
+    offsets = ((-2, 0), (2, 0), (0, -2), (0, 2), (-2, -2), (2, -2), (-2, 2), (2, 2), (0, 0))
+    assert records == [(font, text.encode(), x+dx, y+dy, 75, 1.5, "outline" if dx or dy else "text") for dx, dy in offsets]
+  assert len(allocated) == 1
+  renderer._raw_stroked_text_enabled = False
+  records.clear()
+  assert not renderer._draw_stroked_text_raw("꺼짐", 0, 0, 20, "text", "outline", 2, anchor)
+  assert not records
+
+
+@pytest.mark.parametrize("color,alpha,expected", [
+  ((31, 45, 70), None, (31, 45, 70, 255)),
+  ((31, 45, 70, 0), None, (31, 45, 70, 0)),
+  ((31, 45, 70, 20), 0, (31, 45, 70, 0)),
+  ((31.5, 45.2, 70.9, 2.2), 97.8, (31, 45, 70, 97)),
+  ((True, False, 70, 2.2), None, (1, 0, 70, 2)),
+])
+def test_renderer_color_key_stays_normalized(monkeypatch, color, alpha, expected):
+  monkeypatch.setattr(cluster_renderer, "_cached_rl_color", lambda *rgba: rgba)
+  value = cluster_renderer.rl_color(color, alpha)
+  assert value == expected and all(type(v) is int for v in value)

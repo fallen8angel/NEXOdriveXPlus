@@ -12,10 +12,15 @@ case "$mode" in
   *) exit 64 ;;
 esac
 cd /data/openpilot
-# A background updater can replace FETCH_HEAD during the manual ADB / USB handoff.
-ref=refs/remotes/origin/research/nexo-overnight-validation
-if ! git show-ref --verify --quiet "$ref"; then ref=FETCH_HEAD; fi
-if ! git merge-base --is-ancestor "$rev" "$ref"; then
+# Use the same pinned FE history for both halves of the detached test.
+# A concurrent updater can replace FETCH_HEAD. Never fall back on a failed
+# ancestry check, even when the older research ref still contains the commit.
+export GIT_NO_REPLACE_OBJECTS=1
+ref=refs/remotes/origin/research/nexo-fe-hud-ai-parity
+if ! git show-ref --verify --quiet "$ref"; then
+  ref=refs/remotes/origin/research/nexo-overnight-validation
+fi
+if ! tip=$(git show-ref --verify --hash "$ref") || ! git merge-base --is-ancestor "$rev" "$tip"; then
   printf '연구 커밋을 확인하지 못했습니다. %s (%s)\n' "$rev" "$ref" >&2
   exit 65
 fi
@@ -36,7 +41,7 @@ sys.path.insert(0,sys.argv[1])
 from openpilot.tools.nexo_usb import agnos_image
 (Path(sys.argv[1])/'app').write_bytes(agnos_image.archive(session=True))
 PY
-digest=2acf792aeb59c8024a2af01171f03e501d736d59f8c496cff0835b2c9ec93ba7
+digest=b7e7abc8d75e9ed04ac7b7d072824532c35abae609c08153c69fc86d6ce08b2d
 printf '%s  %s\n' "$digest" "$tmp/app" | sha256sum -c -
 printf 'verified_commit=%s\nverified_owner_sha256=%s\n' "$rev" "$digest"
 if [[ $mode == --verify-only ]]; then exit 0; fi

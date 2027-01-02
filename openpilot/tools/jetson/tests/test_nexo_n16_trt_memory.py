@@ -166,3 +166,58 @@ def test_tactic128_requires_explicit_mode_and_effective_readback():
                                 allow_tighter_tactic=True):
       vendor.build_engine()
   assert vendor.trt is original
+
+
+@pytest.mark.parametrize('tactic', [256, 512, 1024])
+@pytest.mark.parametrize('drift', ['pool', 'float_pool', 'threads', 'bool_threads', 'streams', 'bool_streams'])
+def test_bound_profiles_cannot_serialize_after_vendor_override(tactic, drift):
+  vendor, original = fake_vendor()
+  calls = []
+  with bounded_vendor_builder(vendor, tactic, allow_low_memory=tactic == 256,
+                              no_compilation_cache=tactic == 256, on_verified=lambda: calls.append('verified')):
+    builder = vendor.trt.Builder(None)
+    config = builder.create_builder_config()
+    builder._native.build_serialized_network = lambda *_: calls.append('native')
+    if drift.endswith('pool'):
+      config.pools[99] = 2048 * MIB if drift == 'pool' else float(tactic * MIB)
+    elif drift.endswith('threads'):
+      builder._native.max_threads = 4 if drift == 'threads' else True
+    else:
+      config.max_aux_streams = 2 if drift == 'streams' else False
+    with pytest.raises(RuntimeError, match='before build'):
+      builder.build_serialized_network(None, config)
+    assert not calls
+  assert vendor.trt is original
+
+
+@pytest.mark.parametrize('drift', ['pool', 'compilation', 'timing'])
+def test_post_verification_override_cannot_reach_native_build(drift):
+  vendor, original = fake_vendor()
+  calls = []
+
+  def checked():
+    calls.append('verified')
+    if drift == 'pool':
+      config.pools[99] = 512 * MIB
+    else:
+      changed = getattr(original.BuilderFlag, f'DISABLE_{drift.upper()}_CACHE')
+      config.get_flag = lambda flag: None if flag == changed else flag in config.flags
+
+  with bounded_vendor_builder(vendor, 256, allow_low_memory=True, no_compilation_cache=True, on_verified=checked):
+    builder = vendor.trt.Builder(None)
+    config = builder.create_builder_config()
+    builder._native.build_serialized_network = lambda *_: calls.append('native')
+    with pytest.raises(RuntimeError):
+      builder.build_serialized_network(None, config)
+    assert calls == ['verified']
+  assert vendor.trt is original
+
+
+@pytest.mark.parametrize('level', [False, 0., 3.])
+def test_lean_level_requires_an_explicit_integer(level):
+  vendor, original = fake_vendor()
+  with pytest.raises(ValueError, match='lean builder profile'):
+    with bounded_vendor_builder(vendor, 256, allow_low_memory=True, no_compilation_cache=True,
+                                verify_lean_level=level, on_verified=lambda: None):
+      pytest.fail('invalid profile admitted')
+  assert vendor.trt is original

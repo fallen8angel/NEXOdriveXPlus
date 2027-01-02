@@ -20,14 +20,25 @@ MEMORY_FIELDS = frozenset(('MemAvailable', 'MemFree', 'MemTotal', 'SwapFree', 'S
 
 
 def meminfo_bytes(path: Path = Path('/proc/meminfo'), fields=MEMORY_FIELDS) -> dict[str, int]:
-  result = {}
+  # Both the passive boot sampler and reserve checks need unambiguous
+  # KiB fields. A bad optional field must not hide later measurements.
+  result, seen = {}, set()
   try:
-    for line in path.read_text().splitlines():
-      key, sep, value = line.partition(':')
-      if sep and key in fields:
-        result[key + '_bytes'] = int(value.split()[0]) * 1024
-  except (OSError, ValueError, IndexError):
-    pass
+    lines = path.read_text().split('\n')
+  except (OSError, ValueError):
+    return {}
+  for line in lines:
+    key, _, value = line.partition(':')
+    if key not in fields:
+      continue
+    field = key + '_bytes'
+    if field in seen:
+      result.pop(field, None)
+      continue
+    seen.add(field)
+    words = [word for word in value.replace('\t', ' ').split(' ') if word]
+    if len(words) == 2 and words[1] == 'kB' and len(words[0]) <= 20 and words[0].isascii() and words[0].isdigit():
+      result[field] = int(words[0]) * 1024
   return result
 
 
@@ -182,7 +193,7 @@ def proc_memory_bytes(root_pid: int, proc: Path = Path('/proc'), *, isolated_gro
 
 def system_sample(pid: int | None = None, *, now: float | None = None,
                   isolated_group=False, expected_builder_pid=None) -> dict:
-  value = {'elapsed_wall_unix': round(time.time() if now is None else now, 3)}
+  value = {'elapsed_wall_unix': round(time.time() if now is None else now, 3)}  # noqa: TID251 - Unix timestamp, never an interval
   value.update(meminfo_bytes())
   if pid is not None:
     value.update(proc_memory_bytes(pid, isolated_group=isolated_group,

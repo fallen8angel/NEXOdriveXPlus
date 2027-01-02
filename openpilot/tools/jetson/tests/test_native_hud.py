@@ -213,3 +213,41 @@ def test_only_completed_ncm_hello_stamps_native_hud(session, monkeypatch):
   owner._send_json(P.Msg.HELLO_RESP, 3, {'protocol': 2})
   owner.handle(Message(P.Msg.HUD, 4, 0, packet))
   assert read_fresh(native_host.SNAPSHOT, now=1000.)['hud_ncm_session'] == owner.startup_session != 'x'*32
+
+
+@pytest.mark.parametrize('jetson_s', [40., 240.])
+@pytest.mark.parametrize('stamp_ns', [98_000_000_000, 94_000_000_001, 94_000_000_000, 0, 100_000_000_001, 50_000_000_000])
+def test_hud_speed_uses_original_receipt_across_clock_offsets(monkeypatch, jetson_s, stamp_ns):
+  import base64
+  monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / 'selfdrive/carrot/cluster'))
+  from cluster_navi import fresh_carrot_navi, parse_carrot_navi
+  name = 'carrotNavi'
+  remote = hud.RemoteSubMaster([name])
+  value = snapshot()
+  monkeypatch.setattr(hud, 'read_snapshot', lambda: value)
+  # A different navigation field changes a second later without new speed data.
+  for elapsed in (0, 1):
+    sent = 100 + elapsed
+    mono = sent * 10**9
+    event = log.Event.new_message(logMonoTime=mono, carrotNavi=dict(
+      schemaVersion=1, connected=True, generation=elapsed + 1, sessionId='fe', speed=dict(
+        meta=dict(present=True, receivedMonoTimeNanos=stamp_ns), sdiPresent=True,
+        sdiType=1, sdiSpeedLimitKph=90, sdiDistanceM=350)))
+    value.update(sent=sent, updated=jetson_s + elapsed)
+    for field, item in [('events', base64.b64encode(event.to_bytes())), ('mono', mono),
+                        ('received', float(sent)), ('alive', True), ('valid', True)]:
+      value[field][name] = item
+    remote.update()
+    speed = remote[name].speed
+    local = stamp_ns + round((jetson_s - 100) * 1e9)
+    if stamp_ns == 0 or stamp_ns > mono or local <= 0:
+      assert not speed.meta.present
+      break
+    assert speed.meta.receivedMonoTimeNanos == local
+    assert event.carrotNavi.speed.meta.receivedMonoTimeNanos == stamp_ns
+    state = parse_carrot_navi(remote[name], now=value['updated'])
+    if mono - stamp_ns >= 6_000_000_000:
+      assert state is None
+    else:
+      assert (state.speed.sdi_speed_limit_kph, state.speed.sdi_distance_m) == (90, 350)
+      assert fresh_carrot_navi(state, now=local / 1e9 + 6)[0] is None

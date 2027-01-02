@@ -59,22 +59,39 @@ class CachedSnapshotReader:
     self.value = None
     self.next_read = 0.
     self.last_read = None
+    self._issued = self._published = 0
 
-  def read(self):
-    with self.lock:
-      now = time.monotonic()
-      if self.last_read is None or now < self.last_read or now >= self.next_read:
-        value = read_fresh(SNAPSHOT, HUD_INPUT_LEASE_S, limit=MAX_SNAPSHOT + 1024)
-        try:
-          value = validate_snapshot(value) if value is not None else None
-        except ValueError:
-          value = None
+  def read(self, *, refresh_after=None):
+    # The renderer and the FFmpeg output thread both check the atomically
+    # replaced snapshot. A delayed scene read must not hold up a chunk.
+    for _ in range(2):
+      with self.lock:
+        now = time.monotonic()
+        if (self.last_read is not None and self.last_read <= now < self.next_read
+            and (refresh_after is None or self.last_read >= refresh_after)):
+          value = self.value
+          break
+        self._issued += 1
+        ticket = self._issued
+      value = read_fresh(SNAPSHOT, HUD_INPUT_LEASE_S, limit=MAX_SNAPSHOT + 1024)
+      try:
+        value = validate_snapshot(value) if value is not None else None
+      except ValueError:
+        value = None
+      with self.lock:
+        # A newer read (even a missing/invalid one) wins. Check its
+        # cache deadline on the next pass before borrowing that result.
+        if ticket < self._published:
+          continue
+        self._published = ticket
         self.value = value
         self.last_read = now
         self.next_read = now + HUD_READ_CACHE_S
         if value and finite(value.get('updated')):
           self.next_read = min(self.next_read, value['updated'] + HUD_INPUT_LEASE_S)
-      value = self.value
+        break
+    else:
+      return None  # Two superseded reads. Never spin or replay a stale session.
     # Re-evaluate even within the cache window: an expired or future timestamp
     # must NEVER remain visible merely because a cached read is still active.
     updated = value.get('updated') if isinstance(value, dict) else None
@@ -85,8 +102,8 @@ class CachedSnapshotReader:
 _SNAPSHOT_READER = CachedSnapshotReader()
 
 
-def read_snapshot():
-  return _SNAPSHOT_READER.read()
+def read_snapshot(*, refresh_after=None):
+  return _SNAPSHOT_READER.read(refresh_after=refresh_after)
 
 
 def received_snapshot(value, ncm_session):
@@ -297,7 +314,7 @@ class SnapshotBuilder:
   def packet(self, cameras=None):
     from openpilot.cereal import log
     now = time.monotonic()
-    wall_time = time.time()
+    wall_time = time.time()  # noqa: TID251 - Comma Unix epoch for the HUD clock only, never for expiry
     self.sm.update(0)
     for name in SERVICES:
       if self.sm.updated[name]:

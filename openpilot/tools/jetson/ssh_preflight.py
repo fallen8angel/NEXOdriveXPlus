@@ -454,7 +454,8 @@ def probe(target, identity_file=None, *, live_port=None):
       # connection. Pin the validated peer and route on that same invocation.
       args[1:1] = ['-v', '-4', '-b', JETSON, '-p', str(live_port), '-o', 'Hostname=' + COMMA,
                    '-o', 'CanonicalizeHostname=no', '-o', 'ProxyCommand=none', '-o', 'ProxyJump=none',
-                   '-o', 'ClearAllForwardings=yes', '-o', 'PermitLocalCommand=no']
+                   '-o', 'ClearAllForwardings=yes', '-o', 'PermitLocalCommand=no', '-o', 'UpdateHostKeys=no',
+                   '-o', 'ForwardAgent=no', '-o', 'ControlMaster=no', '-o', 'RemoteCommand=none']
     # Fresh, strictly authenticated connection. Avoid Python site startup and
     # expensive public-key inventory on the periodic safety read.
     args += ['python3', '-S', '-'] if live else ['python3', '-']

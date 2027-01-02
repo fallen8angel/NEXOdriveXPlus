@@ -92,6 +92,8 @@ def test_real_original_and_fp32_gelu_cpu_outputs_are_compared_without_relabeling
       row = accuracy.comparison(values, reference)
       expected = np.abs(values['outputs'].astype(np.float64) - reference['outputs'].astype(np.float64))
       assert row['outputs']['max_abs_error'] == float(expected.max())
+      assert row['outputs']['different_values'] == np.count_nonzero(
+        values['outputs'].view(np.uint16) != reference['outputs'].view(np.uint16))
       assert row['outputs']['outside_tolerance'] == np.count_nonzero(
         expected > accuracy.POLICY['atol'] + accuracy.POLICY['rtol'] * np.abs(reference['outputs'].astype(np.float64)))
       rows.append(row)

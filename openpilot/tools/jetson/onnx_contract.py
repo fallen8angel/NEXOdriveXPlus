@@ -40,7 +40,6 @@ def inspect_model(path, expected_sha256):
   model = onnx.load_model_from_string(raw)
   if any(uses_external_data(tensor) for tensor in _graph_tensors(model.graph)):
     raise ValueError('External tensor files are not covered by the model digest')
-  onnx.checker.check_model(model, full_check=True)
 
   def interface(values):
     result = []
@@ -58,9 +57,14 @@ def inspect_model(path, expected_sha256):
       raise ValueError('Empty model interface')
     return result
 
-  return {'sha256': actual, 'nbytes': len(raw), 'inputs': interface(model.graph.input),
-          'outputs': interface(model.graph.output),
-          'metadata': {value.key: value.value for value in model.metadata_props}}
+  contract = {'sha256': actual, 'nbytes': len(raw), 'inputs': interface(model.graph.input),
+              'outputs': interface(model.graph.output),
+              'metadata': {value.key: value.value for value in model.metadata_props}}
+  # The checker serializes ModelProto inputs. Release the parsed weights and
+  # check the exact hashed bytes instead of copying them or reopening the path.
+  del model
+  onnx.checker.check_model(raw, full_check=True)
+  return contract
 
 
 def verify_pair(original, candidate, original_sha256, candidate_sha256):
@@ -88,7 +92,7 @@ def validate_outputs(values, shapes, dtypes=None):
     raise ValueError('NEXO TensorRT output shape/dtype/finite contract failed')
 
 
-def benchmark_engine(engine, prepare, shapes, dtypes, warmups=3, samples=20):
+def benchmark_engine(engine, prepare, shapes, dtypes, warmups=3, samples=20, *, verify=None):
   """Time synchronized engine.run(), including transfers; never a kernel-only claim."""
   import numpy as np
   if type(warmups) is not int or type(samples) is not int or not 1 <= warmups <= 20 or not 2 <= samples <= 100:
@@ -100,6 +104,8 @@ def benchmark_engine(engine, prepare, shapes, dtypes, warmups=3, samples=20):
     values = engine.run()  # Pinned TrtEngine.run() synchronizes its CUDA stream.
     elapsed = (time.perf_counter() - started) * 1000
     validate_outputs(values, shapes, dtypes)
+    if verify is not None:
+      verify(values)  # Outside the timed interval, before a subsequent run reuses pinned outputs.
     if not np.isfinite(elapsed) or elapsed < 0:
       raise ValueError('Invalid synchronized inference timing')
     if index >= warmups:

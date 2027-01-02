@@ -1,6 +1,9 @@
 import hashlib
 import io
 import json
+import subprocess
+import sys
+import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -70,6 +73,27 @@ def test_refuses_unsafe_source_and_avoids_duplicate(tmp_path):
     external.source_path(tmp_path, spec)
 
 
+def test_fe_storage_check_does_not_load_the_downloader():
+  # Other tests use the management API, which imports urllib.request on its own.
+  script = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from openpilot.tools.jetson import carrot_external_stage as stage
+stage.read_report = lambda _: {}
+try:
+  stage.protected_data(Path('/missing'))
+except ValueError:
+  pass
+else:
+  raise AssertionError('unprotected storage accepted')
+assert 'urllib.request' not in sys.modules
+assert 'openpilot.tools.jetson.carrot_external_trial' not in sys.modules
+assert 'openpilot.tools.jetson.nexo_n16_trt_trial' not in sys.modules
+"""
+  subprocess.run([sys.executable, '-ISB', '-c', script, str(Path(__file__).resolve().parents[4])], check=True)
+
+
 def test_stage_model_requires_offroad_first():
   with pytest.raises(RuntimeError, match='Offroad'):
     staging.stage_model(Path('/missing'), lambda: False)
@@ -82,9 +106,9 @@ def test_stage_atomic_and_private(tmp_path, monkeypatch, condition):
       return 'https://upload.shind0.synology.me/models/test'
 
   spec = {'sha256': hashlib.sha256(b'model').hexdigest(), 'nbytes': 5}
-  monkeypatch.setattr(staging, 'trial_spec', lambda: ({'models': {external.MODEL_ID: {'onnx_url': Response().geturl()}}}, spec))
+  monkeypatch.setattr(external, 'trial_spec', lambda: ({'models': {external.MODEL_ID: {'onnx_url': Response().geturl()}}}, spec))
   monkeypatch.setattr(staging, 'protected_data', lambda root: None)
-  monkeypatch.setattr(staging.urllib.request, 'urlopen', lambda *a, **kw: Response(b'other' if condition == 'digest' else b'model'))
+  monkeypatch.setattr(urllib.request, 'urlopen', lambda *a, **kw: Response(b'other' if condition == 'digest' else b'model'))
   monkeypatch.setattr(staging.shutil, 'disk_usage', lambda _: SimpleNamespace(free=1 if condition == 'disk' else 5 << 30))
   for path in ('current', 'updates', 'cache/models', 'cache/engines'):
     (tmp_path / path).mkdir(parents=True)
@@ -97,7 +121,7 @@ def test_stage_atomic_and_private(tmp_path, monkeypatch, condition):
     return staging.stage_model(tmp_path, lambda: next(guards))
   if condition == 'success':
     assert call()['state'] == 'verified_research_file'
-    monkeypatch.setattr(staging.urllib.request, 'urlopen', lambda *a, **kw: pytest.fail('Repeated download'))
+    monkeypatch.setattr(urllib.request, 'urlopen', lambda *a, **kw: pytest.fail('Repeated download'))
     assert call()['state'] == 'already_verified'
   else:
     with pytest.raises((RuntimeError, ValueError)):

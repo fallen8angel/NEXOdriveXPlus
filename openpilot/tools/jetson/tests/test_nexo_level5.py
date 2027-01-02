@@ -2800,6 +2800,129 @@ def test_tuned_idle_duplicate_never_waits_for_readiness(monkeypatch):
   assert polls == [([sock], 0)] and pair.next_rx == [2, 3] and 2 in pair.pending
 
 
+@pytest.mark.parametrize('panel', [False, True])
+@pytest.mark.parametrize('fragment', [False, True])
+@pytest.mark.parametrize('conflict', [False, True])
+def test_idle_checks_ready_secondary_after_reserve_reply(monkeypatch, panel, fragment, conflict):
+  import time
+  from socket import MSG_PEEK, socketpair
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+
+  monkeypatch.setattr(level5, 'HOME_HUD', panel)
+  transport = level5.bench_tcp if panel else Link
+  with ExitStack() as stack:
+    a, b, c, d, e, f = [transport(stack.enter_context(s)) for _ in range(3) for s in socketpair()]
+    rx = level5.PairedUSB((b, d), 2, eager=True, reserve=f, duplex=True)
+    key, kind = os.urandom(32), Msg.INFER_RESP
+    level5.usb_send(e, key+b'reserve', kind, 1, (2).to_bytes(4, 'little')+b'body')
+    assert level5.usb_receive(rx, key, kind, 2, 4) == b'body'
+    assert rx.next_rx == [2, 2] and 2 in rx.pending
+    if fragment:
+      a.sock.sendall(b'J')
+    level5.usb_send(c, key+b'pair\x01', kind, 2, b'diff' if conflict else b'body')
+    # Leave a future frame queued on the same lane. Idle must never consume it.
+    level5.usb_send(c, key+b'pair\x01', kind, 3, b'next')
+    deadline = time.perf_counter_ns() + 100_000_000
+    if panel:
+      journal = dict(last_frame=1)
+      def drain():
+        return level5.home_idle(rx, key, kind, deadline, deadline-50_000_000, journal)[0]
+    else:
+      def drain():
+        return rx.drain_idle(key, kind, deadline)
+    if conflict:
+      with pytest.raises(ValueError, match='Conflicting paired copy'):
+        drain()
+      if panel:
+        assert journal['idle_receive']['lane'] == 1
+      return
+    assert drain() == 1
+    assert rx.next_rx == [2, 3] and rx.next_frame == 3 and 2 in rx.pending
+    assert d.sock.recv(1, MSG_PEEK) == b'J'
+    assert b.rx.available == int(fragment)
+
+
+@pytest.mark.parametrize('lane', [0, 1])
+@pytest.mark.parametrize('conflict', [False, True])
+def test_home_partial_reserve_keeps_ready_duplicate_check(monkeypatch, lane, conflict):
+  import time
+  from socket import socketpair
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  from openpilot.tools.jetson.transport import base
+
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  with ExitStack() as stack:
+    a, b, c, d, e, f = [level5.bench_tcp(stack.enter_context(sock)) for _ in range(3) for sock in socketpair()]
+    rx = level5.PairedUSB((b, d), 2, eager=True, reserve=f, duplex=True)
+    key, kind, body = os.urandom(32), Msg.INFER_RESP, b'first'
+    senders = (a, c)
+    level5.usb_send(senders[1-lane], key+b'pair'+bytes([1-lane]), kind, 2, body)
+    assert level5.usb_receive(rx, key, kind, 2, len(body)) == body
+    level5.usb_send(senders[lane], key+b'pair'+bytes([lane]), kind, 2, b'other' if conflict else body)
+    level5.usb_send(e, key+b'reserve', kind, 1, (2).to_bytes(4, 'little')+body)
+    packet = f.sock.recv(4096)
+    e.sock.sendall(packet[:1])
+    journal = dict(last_frame=1)
+    now = time.perf_counter_ns()
+    # Only the reserve prefix is incomplete. Do not depend on host scheduling.
+    monkeypatch.setattr(base, 'time', SimpleNamespace(monotonic=lambda: 0))
+    if conflict:
+      with pytest.raises(ValueError, match='Conflicting paired copy'):
+        level5.home_idle(rx, key, kind, now+50_000_000, now, journal)
+      assert journal['idle_receive']['lane'] == lane
+    else:
+      assert level5.home_idle(rx, key, kind, now+50_000_000, now, journal) == (1, 0, 0)
+      assert not rx.pending and rx.next_rx == [3, 3]
+    assert f.rx.available == 1 and not f.wait_reads and rx.next_frame == 3
+    e.sock.sendall(packet[1:])
+    assert rx.read_reserve(key, kind, 3) is None and rx.reply_count == 1
+
+
+@pytest.mark.parametrize('lane', [0, 1])
+@pytest.mark.parametrize('conflict', [False, True])
+def test_home_primary_timeout_not_renewed_after_other_copy(monkeypatch, lane, conflict):
+  import time
+  from socket import socketpair
+  from openpilot.selfdrive.modeld.jetlink.protocol import HEADER_SIZE, Msg
+  from openpilot.tools.jetson.transport import base
+
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  with ExitStack() as stack:
+    a, b, c, d, e, f = [level5.bench_tcp(stack.enter_context(sock)) for _ in range(3) for sock in socketpair()]
+    rx = level5.PairedUSB((b, d), 2, eager=True, reserve=f, duplex=True)
+    key, kind, body = os.urandom(32), Msg.INFER_RESP, b'first'
+    level5.usb_send(e, key+b'reserve', kind, 1, (2).to_bytes(4, 'little')+body)
+    assert level5.usb_receive(rx, key, kind, 2, len(body)) == body
+    for j, sender in enumerate((a, c)):
+      level5.usb_send(sender, key+b'pair'+bytes([j]), kind, 2, b'other' if conflict and j == lane else body)
+    # The first read uses up the entire per-lane allowance while another
+    # duplicate is ready. A new outer poll must not restart that clock.
+    receiver = rx.links[lane]
+    read = receiver._read_into
+    elapsed = 0.
+
+    def pause(dest, timeout):
+      nonlocal elapsed
+      size = read(dest, timeout)
+      elapsed = .0008
+      return size
+
+    now = time.perf_counter_ns()
+    monkeypatch.setattr(base, 'time', SimpleNamespace(monotonic=lambda: elapsed))
+    with monkeypatch.context() as patch:
+      patch.setattr(receiver, '_read_into', pause)
+      assert level5.home_idle(rx, key, kind, now+50_000_000, now, dict(last_frame=1)) == (1, 0, 0)
+    assert rx.next_rx[lane] == 2 and rx.next_rx[1-lane] == 3 and set(rx.pending) == {2}
+    assert receiver.rx.available == HEADER_SIZE+33 and not receiver.idle_probe
+    if conflict:
+      with pytest.raises(ValueError, match='Conflicting paired copy'):
+        rx.drain_idle(key, kind, time.perf_counter_ns()+50_000_000)
+    else:
+      assert rx.drain_idle(key, kind, time.perf_counter_ns()+50_000_000) == 1
+      assert not rx.pending and rx.next_rx == [3, 3]
+
+
 @pytest.mark.parametrize('fault', ['none', 'conflict', 'partial'])
 def test_tuned_idle_drain_preserves_deadline_and_checks_duplicate(fault):
   import time
@@ -2829,6 +2952,53 @@ def test_tuned_idle_drain_preserves_deadline_and_checks_duplicate(fault):
     assert rx.drain_idle(key, kind, time.perf_counter_ns()+1_000_000_000) == 2
     assert level5.usb_receive(rx, key, kind, 4, 3) == b'end'
     assert rx.summary()['copies_verified'] == 2
+
+
+@pytest.mark.parametrize('conflict', [False, True])
+@pytest.mark.parametrize('expired', [False, True])
+def test_idle_duplicate_timeout_cannot_hide_conflict(monkeypatch, conflict, expired):
+  from socket import socketpair
+  import time
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  from openpilot.selfdrive.modeld.jetlink.protocol import HEADER_SIZE, Msg
+  from openpilot.tools.jetson.transport import base
+
+  with ExitStack() as stack:
+    a, b, c, d = [Link(stack.enter_context(sock)) for _ in range(2) for sock in socketpair()]
+    rx = level5.PairedUSB((b, d), 1, eager=True)
+    key, kind = os.urandom(32), Msg.INFER_RESP
+    level5.usb_send(c, key+b'pair\x01', kind, 2, b'ok')
+    assert level5.usb_receive(rx, key, kind, 2, 2) == b'ok'
+    level5.usb_send(a, key+b'pair\x00', kind, 2, b'no' if conflict else b'ok')
+    level5.usb_send(a, key, kind, 3, b'end')
+
+    # Simulate a preemption just after reading the duplicate's header.
+    # Keep both the real parser and the normal final receive on local sockets.
+    now = 0.
+    read = b._read_into
+    def pause(dest, timeout):
+      nonlocal now
+      count = read(dest, timeout)
+      now = .000800000 if expired else .000799999
+      return count
+
+    with monkeypatch.context() as patch:
+      patch.setattr(base, 'time', SimpleNamespace(monotonic=lambda: now))
+      patch.setattr(b, '_read_into', pause)
+      until = time.perf_counter_ns() + 1_000_000_000
+      if conflict and not expired:
+        with pytest.raises(ValueError, match='Conflicting'):
+          rx.drain_idle(key, kind, until)
+        return
+      assert rx.drain_idle(key, kind, until) == int(not expired)
+    if expired:
+      assert rx.next_rx == [2, 3] and set(rx.pending) == {2} and b.rx.available == HEADER_SIZE
+    if conflict:
+      with pytest.raises(ValueError, match='Conflicting'):
+        level5.usb_receive(rx, key, kind, 3, 3)
+    else:
+      assert level5.usb_receive(rx, key, kind, 3, 3) == b'end'
+      assert not rx.pending and rx.summary()['copies_verified'] == 1
 
 
 def test_paired_duplicate_must_match_even_on_final_receipt():
@@ -3401,6 +3571,149 @@ def test_folded_source_and_command(monkeypatch, capsys):
     level5.main()
 
 
+@pytest.mark.parametrize('lane', [0, 1])
+@pytest.mark.parametrize('case', ['match', 'conflict', 'fragment', 'timeout', 'late'])
+def test_eager_reserve_checks_ready_requests_before_prediction(monkeypatch, lane, case):
+  from socket import MSG_PEEK, socketpair
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  from openpilot.tools.jetson.transport import base
+
+  monkeypatch.setattr(level5, 'HOME_HUD', True)
+  with ExitStack() as stack:
+    a, b, c, d, e, f = [level5.bench_tcp(stack.enter_context(sock)) for _ in range(3) for sock in socketpair()]
+    rx = level5.PairedUSB((b, d), 2, eager=True, reserve=f, receive_reserve=True, duplex=True, recovery=True)
+    key, kind, body = os.urandom(32), Msg.INFER_REQ, b'first'
+    level5.usb_send(e, key+b'reserve', kind, 1, (2).to_bytes(4, 'little')+body)
+    for j, sender in enumerate((a, c)):
+      payload = b'wrong' if j == lane and case == 'conflict' else body
+      level5.usb_send(sender, key+b'pair'+bytes([j]), kind, 2, payload)
+      if j == lane and case == 'fragment':
+        packet = rx.links[j].sock.recv(4096)
+        sender.sock.sendall(packet[:1])
+      else:
+        # A new request may already follow the duplicate on this lane.
+        level5.usb_send(sender, key+b'pair'+bytes([j]), kind, 3, b'next')
+    assert rx.next_frame == 2
+    target = rx.links[lane]
+    receive = target.recv
+    calls = []
+    now = 0.
+
+    def checked(timeout):
+      nonlocal now
+      calls.append(timeout)
+      if case == 'timeout':
+        raise base.LinkTimeout('preempted with a complete duplicate queued')
+      result = receive(timeout=timeout)
+      if case == 'late':
+        now = .0005
+      return result
+
+    with monkeypatch.context() as patch:
+      patch.setattr(target, 'recv', checked)
+      patch.setattr(level5, 'time', SimpleNamespace(monotonic=lambda: now))
+      patch.setattr(base, 'time', SimpleNamespace(monotonic=lambda: now))
+      if case in ('conflict', 'timeout', 'late'):
+        reason = {'conflict': 'Conflicting paired copy', 'timeout': 'Unverified paired copy', 'late': 'Paired USB receive expired'}
+        with pytest.raises(ValueError, match=reason[case]):
+          rx.paired_receive(key, kind, 2, len(body), until=.0005)
+        assert calls == [.0005]
+        return
+      assert rx.paired_receive(key, kind, 2, len(body), until=.0005) == body
+    assert rx.rescue_first == 1 and rx.early_copies == 0 and rx.next_frame == 3
+    assert rx.next_rx[1-lane] == 3 and rx.links[1-lane].sock.recv(1, MSG_PEEK) == b'J'
+    if case == 'fragment':
+      assert not calls and rx.next_rx[lane] == 2 and set(rx.pending) == {2}
+      assert target.sock.recv(1, MSG_PEEK) == packet[:1]
+      (a, c)[lane].sock.sendall(packet[1:])
+      level5.usb_send((a, c)[lane], key+b'pair'+bytes([lane]), kind, 3, b'next')
+    else:
+      assert calls == [.0005] and rx.next_rx == [3, 3] and not rx.pending
+    assert rx.paired_receive(key, kind, 3, len(body)) == b'next'
+
+
+@pytest.mark.parametrize('reserve_first', [False, True])
+@pytest.mark.parametrize('buffered', [0, 1, 32])
+def test_eager_short_request_is_not_a_fragment(monkeypatch, reserve_first, buffered):
+  from socket import socketpair
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  from openpilot.tools.jetson.transport import base
+
+  with ExitStack() as stack:
+    a, b, c, d, e, f = [level5.bench_tcp(stack.enter_context(sock)) for _ in range(3) for sock in socketpair()]
+    rx = level5.PairedUSB((b, d), 1, eager=True, reserve=f, receive_reserve=True, duplex=True, recovery=True)
+    rx.three_way = True
+    key, kind = os.urandom(32), Msg.INFER_REQ
+    if reserve_first:
+      level5.usb_send(e, key+b'reserve', kind, 1, (2).to_bytes(4, 'little')+b'first')
+    else:
+      level5.usb_send(a, key+b'pair\x00', kind, 2, b'first')
+    level5.usb_send(c, key+b'pair\x01', kind, 2, b'xx')
+    if buffered:
+      d.rx.writable()[:buffered] = d.sock.recv(buffered)
+      d.rx.committed(buffered)
+    monkeypatch.setattr(base, 'time', SimpleNamespace(monotonic=lambda: 0.))
+    with pytest.raises(ValueError, match='Conflicting paired copy'):
+      rx.paired_receive(key, kind, 2, 5)
+
+
+@pytest.mark.parametrize('prefix', [0, 1, 20, None, 'fragment'])
+@pytest.mark.parametrize('second', [b'one', b'two'])
+def test_eager_timeout_never_returns_while_complete_duplicate_is_unverified(monkeypatch, prefix, second):
+  from socket import socketpair
+  from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
+  from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  from openpilot.tools.jetson.transport.base import LinkTimeout
+  with ExitStack() as stack:
+    a, b, c, d = [Link(stack.enter_context(sock)) for _ in range(2) for sock in socketpair()]
+    key, kind = os.urandom(32), Msg.INFER_REQ
+    rx = level5.PairedUSB((b, d), 1, eager=True)
+    level5.usb_send(a, key+b'pair\x00', kind, 2, b'one')
+    calls, deferred = [], []
+    receive, duplicate = b.recv, d.recv
+
+    def primary(timeout):
+      # Establish which lane won before injecting the duplicate timeout.
+      message = receive(timeout=timeout)
+      level5.usb_send(c, key+b'pair\x01', kind, 2, second)
+      if prefix == 'fragment':
+        packet = d.sock.recv(4096)
+        c.sock.sendall(packet[:1])
+        deferred.append(packet[1:])
+      elif prefix:
+        d._fill(prefix, timeout)
+      return message
+
+    if prefix is None:
+      def unavailable(*_):
+        raise OSError
+      monkeypatch.setattr(level5.fcntl, 'ioctl', unavailable)
+
+    def preempted(timeout):
+      calls.append(timeout)
+      raise LinkTimeout('preempted before duplicate verification')
+
+    monkeypatch.setattr(b, 'recv', primary)
+    monkeypatch.setattr(d, 'recv', preempted)
+    if prefix == 'fragment':
+      import time
+      assert level5.usb_receive(rx, key, kind, 2, 3) == b'one'
+      assert calls == [.0008] and rx.early_copies == 0 and 2 in rx.pending
+      monkeypatch.setattr(d, 'recv', duplicate)
+      c.sock.sendall(deferred.pop())
+      until = time.perf_counter_ns() + 100_000_000
+      if second == b'one':
+        assert rx.drain_idle(key, kind, until) == 1 and not rx.pending
+      else:
+        with pytest.raises(ValueError, match='Conflicting paired copy'):
+          rx.drain_idle(key, kind, until)
+      return
+    with pytest.raises(ValueError, match='Unverified paired copy'):
+      level5.usb_receive(rx, key, kind, 2, 3)
+    assert calls == [.0008] and rx.early_copies == 0 and 2 in rx.pending
+    assert d.rx.available == (prefix or 0) and rx.next_rx == [3, 2]
+
+
 @pytest.mark.parametrize('conflict', [False, True])
 def test_eager_authenticates_both_ready_copies(conflict):
   from socket import socketpair
@@ -3775,6 +4088,53 @@ def test_receipt_drain_cannot_restart_outage_budget(monkeypatch):
   monkeypatch.setattr(level5, 'usb_receive', receive)
   assert pair.paired_receive(bytes(32), 9, 3, 4, until=10.25) == b'done'
   assert not pair.pending
+
+
+@pytest.mark.parametrize('lane', ['primary', 'reserve', 'duplicate', 'fragment', 'receipt', 'initial'])
+@pytest.mark.parametrize('boundary', ['poll', 'last_ns', 'read', 'late'])
+def test_paired_read_checks_absolute_deadline(monkeypatch, lane, boundary):
+  # Both ends use the same PairedUSB source. Control only the receive clock
+  # and the transport boundary, without replacing the frame accounting.
+  from openpilot.tools.jetson.transport.base import LinkTimeout
+  now = [10.]
+  end = 10.25
+  left = 0 if boundary == 'poll' else .00025
+  finish = {'last_ns': end-1e-9, 'read': end, 'late': end+1e-9, 'poll': end}[boundary]
+  links = [SimpleNamespace(sock=object()) for _ in range(3)]
+  second = lane in ('duplicate', 'fragment')
+  pair = level5.PairedUSB(links[:2], 1, reserve=links[2] if lane == 'reserve' else None,
+                          receive_reserve=lane == 'reserve', eager=second)
+  seq = 1 if lane == 'initial' else 3 if lane == 'receipt' else 2
+  if lane == 'receipt':
+    pair.next_frame = 3
+    pair.next_rx = [3, 3]
+  target = links[2 if lane == 'reserve' else int(second)]
+  calls = []
+  def ready(sockets, *_):
+    if second and len(sockets) == 2:
+      return [links[0].sock], [], []
+    now[0] = end-left
+    return [target.sock], [], []
+  def receive(link, secret, kind, frame, maximum, *, timeout):
+    if link is target:
+      calls.append(timeout)
+      now[0] = finish
+      if lane == 'fragment':
+        raise LinkTimeout('partial duplicate')
+    return (b'\x02\x00\x00\x00' if lane == 'reserve' else b'') + b'ok'
+  monkeypatch.setattr(level5, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(level5, 'select', SimpleNamespace(select=ready))
+  monkeypatch.setattr(level5, 'usb_receive', receive)
+  if lane in ('initial', 'receipt'):
+    now[0] = end-left
+  if boundary == 'last_ns':
+    assert pair.paired_receive(b'k', 9, seq, 4, until=end) == b'ok'
+  else:
+    with pytest.raises(ValueError, match='[Ee]xpired'):
+      pair.paired_receive(b'k', 9, seq, 4, until=end)
+    if not second:
+      assert not pair.pending and not pair.history and not pair.rescue_count
+  assert calls == ([] if not left else [pytest.approx(left)])
 
 
 def test_partial_copy_cannot_restart_shared_receive_deadline(monkeypatch):
@@ -4428,10 +4788,11 @@ def test_projection_splits_only_output_axis(monkeypatch, blocks):
     assert old.raw_data == new.raw_data and old.name == new.name
 
 
-@pytest.mark.parametrize('delay', ['requests', 'responses', 'both'])
+@pytest.mark.parametrize('delay', ['requests', 'responses', 'both', 'queued'])
 def test_silent_primary_recovery_without_tcp_info(monkeypatch, delay):
   from concurrent.futures import ThreadPoolExecutor
   from socket import socketpair
+  from threading import Event
   from openpilot.selfdrive.modeld.jetlink.ncm_transport import JetlinkNcmTcpTransport as Link
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
   scope = {}
@@ -4448,25 +4809,40 @@ def test_silent_primary_recovery_without_tcp_info(monkeypatch, delay):
     monkeypatch.setattr(level5, 'tcp_retrans', lambda _: 0)
     scope['tcp_retrans'] = lambda _: 0
     held = []
-    for lane in {'requests': (a, c), 'responses': (b, d), 'both': (a, b, c, d)}[delay]:
+    for lane in {'requests': (a, c), 'responses': (b, d), 'queued': (b, d), 'both': (a, b, c, d)}[delay]:
       def hold(*args, dst=lane, **kwargs):
         held.append((dst, args, kwargs))
         dst.last_send = dict(bytes_written=72)
       lane.send = hold
     key = bytes(32)
+    ready, queued = Event(), Event()
+    if delay == 'queued':
+      # Force both authenticated requests to be ready on the first poll.
+      # The reserve stream wins, but both ordinary copies still need checking.
+      send = e.send
+      def enqueue(*args, **kwargs):
+        send(*args, **kwargs)
+        queued.set()
+      e.send = enqueue
     def serve():
+      ready.set()
+      if delay == 'queued':
+        assert queued.wait(timeout=2)
       assert server.paired_receive(key, Msg.INFER_REQ, 2, 8) == b'input'
       server.paired_send(key, Msg.INFER_RESP, 2, b'encoded')
       assert server.paired_receive(key, Msg.INFER_REQ, 3, 3) == b'end'
       server.paired_send(key, Msg.INFER_RESP, 3, b'done')
     with ThreadPoolExecutor(1) as worker:
       task = worker.submit(serve)
+      # Do not charge worker startup to an exchange that has not yet begun.
+      assert ready.wait(timeout=2)
       assert level5.bounded_exchange(client, key, 2, b'input', level5.time.perf_counter_ns())[1] == b'encoded'
       for lane, args, kwargs in held:
         del lane.send
         lane.send(*args, **kwargs)
       assert level5.bounded_exchange(client, key, 3, b'end', level5.time.perf_counter_ns())[1] == b'done'
       task.result(timeout=2)
+    assert not server.pending and server.next_rx == [3, 3]
     assert client.summary()['silence_copies'] == server.rescue_count == 1
     assert server.summary()['silence_copies'] == client.reply_count == int(delay != 'requests')
     assert client.rescue_first == int(delay != 'requests') and server.rescue_first == int(delay != 'responses')
@@ -5671,11 +6047,17 @@ def test_panel20_guard_lost_during_render():
   assert events == ['write']
 
 
-@pytest.mark.parametrize('ack,receipt,earlier,expected', [
-  ([1, 1], False, False, 1), ([0, 1], False, False, 0),
-  ([1, 1], True, False, 0), ([1, 1], False, True, 1), ([None, None], False, False, 0)])
-def test_panel20_immediate_pair_and_deferred_ack(monkeypatch, ack, receipt, earlier, expected):
+@pytest.mark.parametrize('ack,receipt,earlier_ns,expected', [
+  ([1, 1], False, None, 1), ([0, 1], False, None, 0), ([1, 1], True, None, 0),
+  ([1, 1], False, 10_000_000, 1), ([None, None], False, None, 0),
+  ([1, 1], False, 250_000_000, 0), ([1, 1], False, 255_220_000, 0)])
+def test_panel20_immediate_pair_and_deferred_ack(monkeypatch, ack, receipt, earlier_ns, expected):
   from openpilot.selfdrive.modeld.jetlink.protocol import Msg
+  # No actual I/O here. Drive both clocks together so host preemption
+  # cannot turn the ordering check into an unplanned timeout.
+  now = [10_000_000_000]
+  clock = SimpleNamespace(monotonic=lambda: now[0]/1e9, perf_counter_ns=lambda: now[0])
+  monkeypatch.setattr(level5, 'time', clock)
   lanes = [SimpleNamespace(sock=object()) for _ in range(3)]
   options = level5.PairedUSB.options('native_tuned', True, request=True, immediate=True)
   assert options['gap_ms'] == 0
@@ -5696,18 +6078,25 @@ def test_panel20_immediate_pair_and_deferred_ack(monkeypatch, ack, receipt, earl
     assert [when for when, _ in observations] == sorted(when for when, _ in observations)
     if receipt:
       tx.last_intake = seq
-    if earlier:
+    if earlier_ns is not None:
+      now[0] += earlier_ns
       tx.silence_copy(secret, Msg.INFER_REQ, seq, b'input', until)
+    now[0] = max(now[0], round(observations[0][0]*1e9))
     observations[0][1]()
     observations[0][1]()
     assert tx.rescue_count == expected
-    assert ('aux_start_ms' in tx.last_probe) == (expected == 1 and not earlier)
+    assert ('aux_start_ms' in tx.last_probe) == (expected == 1 and earlier_ns is None)
     return b'output'
   monkeypatch.setattr(level5, 'usb_send', send)
   monkeypatch.setattr(level5, 'tcp_outage', lambda _: [dict(unacked=v) if v is not None else None for v in next(samples)])
   monkeypatch.setattr(level5, 'select', SimpleNamespace(select=lambda *_: pytest.fail('blocked before receiving')))
   monkeypatch.setattr(tx, 'paired_receive', receive)
-  assert level5.bounded_exchange(tx, bytes(32), 2, b'input', level5.time.perf_counter_ns())[1] == b'output'
+  if earlier_ns is not None and earlier_ns >= 250_000_000:
+    with pytest.raises(ValueError, match=r'frame 1 reply aborted .*limit 250 ms.*Expired before reserve write'):
+      level5.bounded_exchange(tx, bytes(32), 2, b'input', clock.perf_counter_ns())
+    assert tx.rescue_count == tx.silence_copies == 0
+  else:
+    assert level5.bounded_exchange(tx, bytes(32), 2, b'input', clock.perf_counter_ns())[1] == b'output'
   assert calls.count(lanes[2].sock) == expected
 
 
@@ -6029,20 +6418,34 @@ def test_panel_recovery_requires_fresh_link_after_cooldown(monkeypatch):
     level5.recovery_step(None, b'', 4, state, None)
 
 
-def test_panel_replay_checks_each_recomputed_output(spec):
+@pytest.mark.parametrize('native', [False, True])
+def test_panel_replay_checks_each_recomputed_output(spec, native):
   import numpy as np
+  from openpilot.tools.jetson.fe_gelu import recurrent_buffers
   expected = [np.full(2576, i, np.float16) for i in range(3)]
   frames = [bytes(level5.IMAGE_SIZE)]*3
   history = []
+  def fresh(model):
+    return recurrent_buffers(model, original=True)
+
   def run(image, packed, queue):
+    if native:
+      rings, dest = queue
+      rings.step_into(image, packed, dest)
+      assert all(dest[key].dtype == np.uint8 for key in ('img', 'big_img'))
+      assert np.all(packed[12:] == float(len(history) % 3 == 2))
     history.append(queue)
     return expected[(len(history)-1) % 3]
-  replay = level5.recovery_replay(spec, frames, expected, run)
+  factory = fresh if native else None
+  replay = level5.recovery_replay(spec, frames, expected, run, new_history=factory)
   for _ in range(2):
     assert replay(1, True) is expected[1]
     assert replay(2, False) is expected[2]
   assert history[0] is history[2] and history[2] is not history[3]
-  bad = level5.recovery_replay(spec, frames, expected, lambda *_: expected[2])
+  if native:
+    for key in history[0][1]:
+      assert not np.shares_memory(history[0][1][key], history[3][1][key])
+  bad = level5.recovery_replay(spec, frames, expected, lambda *_: expected[2], new_history=factory)
   with pytest.raises(ValueError, match='feedback drift'):
     bad(1, True)
 
@@ -6434,7 +6837,7 @@ def test_panel_reply_window_reverts_after_pressure():
     level5.verify_reply_windows(path, 6)
 
 
-@pytest.mark.parametrize('case', ['copy', 'conflict', 'future', 'intake', 'future_intake', 'partial', 'deadline', 'end'])
+@pytest.mark.parametrize('case', ['copy', 'conflict', 'future', 'intake', 'late_intake', 'future_intake', 'partial', 'deadline', 'end'])
 def test_panel_idle_verifies_old_frames_only(case):
   import time
   from socket import socketpair
@@ -6458,6 +6861,23 @@ def test_panel_idle_verifies_old_frames_only(case):
     if case in ('conflict', 'future', 'future_intake', 'end'):
       with pytest.raises(ValueError, match='Conflicting reserve|Unsolicited idle|Early reserve'):
         level5.panel_idle(rx, key, kind, deadline)
+      return
+    if case == 'late_intake':
+      # Stall immediately after the authenticated receipt. Preserve the
+      # duplicate for the next idle slot, never for the next prediction.
+      now = [deadline-25_000_000]
+      read = rx.read_reserve
+      def stall(*args, **kwargs):
+        data = read(*args, **kwargs)
+        now[0] += 26_000_000
+        return data
+      with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(level5, 'time', SimpleNamespace(perf_counter_ns=lambda: now[0], monotonic=time.monotonic))
+        monkeypatch.setattr(rx, 'read_reserve', stall)
+        assert level5.panel_idle(rx, key, kind, deadline) == (0, 0, 1)
+        assert 2 in rx.pending and rx.next_rx == [3, 2] and rx.next_frame == 3
+        assert level5.panel_idle(rx, key, kind, now[0]+25_000_000) == (1, 0, 0)
+        assert not rx.pending and rx.next_rx == [3, 3] and rx.next_frame == 3
       return
     counts = level5.panel_idle(rx, key, kind, deadline)
     assert rx.next_frame == 3 and rx.rescue_first == 0
@@ -6876,7 +7296,7 @@ def test_panel_home_scene_receipts(monkeypatch, fault):
 
 
 @pytest.mark.parametrize('case', ['pass', 'delay', 'old', 'drift', 'renderer', 'abort', 'slow', 'wrong', 'offroad_view', 'partial',
-                                  'peak', 'first', 'skip', 'service', 'late_panel', 'short_panel', 'static', 'original'])
+                                  'peak', 'first', 'equal_peak', 'equal_first', 'skip', 'service', 'late_panel', 'short_panel', 'static', 'original'])
 def test_panel_home_cli(monkeypatch, capsys, case):
   def trial(mode, **options):
     assert mode == level5.NATIVE_USB and options['panel'] and level5.HOME_HUD and level5.JETLINK_RENDERER
@@ -6888,7 +7308,8 @@ def test_panel_home_cli(monkeypatch, capsys, case):
     renderer = dict(source='cluster_live_offroad' if case == 'offroad_view' else 'cluster_sim_drive', writes_20fps=True,
                     render_and_output_within_50ms=True, simultaneous_pass=case != 'renderer')
     usb.update(steady_slot_hz=20, misses=0, skipped=int(case == 'skip'), service_over_50ms=int(case == 'service'),
-               first_ms=50.000001 if case == 'first' else 50, worst_ms=dict(total=50.000001 if case == 'peak' else 50))
+               first_ms={'first': 50.000001, 'equal_first': 50}.get(case, 49.999999),
+               worst_ms=dict(total={'peak': 50.000001, 'equal_peak': 50}.get(case, 49.999999)))
     panel = dict(missed=0, skipped=0, late_total=0, writes=8999 if case == 'short_panel' else 9000,
                  peak_render_and_output_ns=50_000_000+int(case == 'late_panel'))
     tuned = dict(usb=usb, panel20=panel, sample_20hz_exact=case != 'slow', sample_byte_identical=case != 'wrong',
@@ -8533,7 +8954,8 @@ def test_home_stop_preserves_original_exception(monkeypatch, sent):
 
 @pytest.mark.parametrize('lane', [0, 1, 2])
 @pytest.mark.parametrize('cut', [1, 35, 65])
-def test_home_idle_fragment_never_waits_or_discards(monkeypatch, lane, cut):
+@pytest.mark.parametrize('ready_ns', [None, 44_999_999, 45_000_000])
+def test_home_idle_fragment_never_waits_or_discards(monkeypatch, lane, cut, ready_ns):
   import hashlib
   import socket
   import time
@@ -8559,8 +8981,21 @@ def test_home_idle_fragment_never_waits_or_discards(monkeypatch, lane, cut):
     sender.sendall(packet[:cut])
     now = time.perf_counter_ns()
     journal = dict(last_frame=69)
+    if ready_ns is not None:
+      # Real socketpair, deterministic preemption after select. The
+      # original case still uses the live clock for the entire exchange.
+      stamps = iter([now])
+      clock = SimpleNamespace(perf_counter_ns=lambda: next(stamps, now + ready_ns), monotonic=time.monotonic)
+      monkeypatch.setattr(level5, 'time', clock)
     assert level5.home_idle(link, key, kind, now+50_000_000, now, journal) == (0, 0, 0)
-    assert receiver.rx.available == cut and not receiver.idle_probe and link.next_frame == 71
+    assert not receiver.idle_probe and link.next_frame == 71
+    if ready_ns == 45_000_000:
+      # At the 3 ms wake reserve plus 2 ms drain limit the prefix must
+      # still be in the socket. Prove its bytes without consuming it.
+      assert not receiver.rx.available and receiver.direct_reads == 0
+      assert receiver.sock.recv(cut, socket.MSG_PEEK) == packet[:cut]
+    else:
+      assert receiver.rx.available == cut
     sender.sendall(packet[cut:])
     assert level5.usb_receive(receiver, auth, kind, seq, 1024) == body and not receiver.rx.available
 

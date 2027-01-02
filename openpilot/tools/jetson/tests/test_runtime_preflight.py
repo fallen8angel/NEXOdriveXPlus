@@ -1,5 +1,4 @@
 """Missing deployment dependencies and service prerequisites must fail before downtime."""
-import json
 from pathlib import Path
 import subprocess
 import hashlib
@@ -21,8 +20,9 @@ def test_windows_package_checksums_have_unix_line_endings_and_no_self_reference(
 
 
 @pytest.mark.parametrize('missing', ['openpilot/common/usbgpu_bus_lock.py', 'tools/jetlink/xorg_auth.py',
-                                    'carrot-server/tools/jetlink/boot_display.py'])
-def test_export_rejects_missing_boot_and_xorg_dependencies(missing):
+                                    'carrot-server/tools/jetlink/boot_display.py', 'openpilot/tools/jetson/hud_font.py',
+                                    'openpilot/tools/jetson/hud_memory.py', 'openpilot/tools/jetson/hud_tpms.py'])
+def test_export_rejects_missing_display_dependencies(missing):
   files = dict.fromkeys(runtime_audit.REQUIRED, b'')
   del files[missing]
   with pytest.raises(ValueError, match=missing):
@@ -43,7 +43,7 @@ def service_fixture(monkeypatch, tmp_path, condition='ConditionPathExists=/opt/c
           raise subprocess.CalledProcessError(1, args, output='path does not exist')
       return 'Conditions succeeded'
     if args[1] == 'cat':
-      return ('[Unit]\n' + condition + '\n[Service]\n'
+      return ('[Unit]\n' + condition + '\n[Service]\n' +
               'ExecStartPre=/usr/bin/python3 /opt/carrot-jetlink/current/tools/jetlink/xorg_auth.py jetlink\n')
     if 'LoadState' in args:
       return 'loaded'

@@ -20,6 +20,15 @@ from typing import Any
 
 from aiohttp import WSMsgType, web
 
+if __package__:
+  from . import carrot_navi_cereal as _ipc
+else:
+  # Direct script execution, including Python's isolated mode without a project import path.
+  from pathlib import Path
+  from runpy import run_path
+  from types import SimpleNamespace
+  _ipc = SimpleNamespace(**run_path(str(Path(__file__).with_name("carrot_navi_cereal.py"))))
+
 
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 7714
@@ -37,7 +46,7 @@ MAP_TYPES = frozenset(("normal", "satellite"))
 MAP_RENDER_WIDTH = 960
 MAP_RENDER_HEIGHT = 540
 MAP_HZ_MIN = 1
-MAP_HZ_MAX = 60
+MAP_HZ_MAX = _ipc.MAP_HZ_MAX
 MAP_HZ_DEFAULT = 10
 MAP_BITRATE_KBPS_MIN = 1
 MAP_BITRATE_KBPS_MAX = 12_000
@@ -61,30 +70,16 @@ MAP_HZ_BY_MODE = {
 }
 BINARY_HEADER = struct.Struct(">4sBBBBIIQQIHH")
 
-JSON_NAMES = (
-  "vehicle", "guidance_current", "guidance_next", "lane_current",
-  "lane_ahead", "speed", "traffic_signal", "crossroad", "route",
-  "navigation_status", "app_status", "camera_state", "composition_state",
-)
+JSON_NAMES = _ipc.JSON_NAMES
 CLUSTER_JSON_NAMES = frozenset({
   "vehicle", "guidance_current", "guidance_next", "lane_current",
   "lane_ahead", "speed", "traffic_signal", "crossroad", "route",
   "navigation_status",
 })
-IMAGE_NAMES = (
-  "tbt_current_compact", "tbt_current_full", "tbt_next",
-  "traffic_signal", "lane_top", "lane_bottom",
-  "safety_primary", "safety_secondary", "safety_section",
-  "crossroad_minimized", "crossroad_expanded",
-  "center_tbt_icon", "center_tbt_text", "center_tbt_fee",
-)
+IMAGE_NAMES = _ipc.IMAGE_NAMES
 CLUSTER_ENABLED_IMAGE_NAMES = frozenset(name for name in IMAGE_NAMES if name != "lane_top")
-RENDER_NAMES = ("map_main",)
-CATALOG = tuple(
-  [("json", name) for name in JSON_NAMES]
-  + [("image", name) for name in IMAGE_NAMES]
-  + [("render", name) for name in RENDER_NAMES]
-)
+RENDER_NAMES = _ipc.RENDER_NAMES
+CATALOG = _ipc.CATALOG
 CATALOG_SET = frozenset(CATALOG)
 JSON_ARRAY_NAMES = frozenset(("lane_ahead",))
 CLEAR_REASONS = {

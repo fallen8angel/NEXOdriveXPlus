@@ -115,26 +115,38 @@ def test_h264_stop_uses_bounded_nonblocking_status_drain():
   assert all(call[3]["no_ack_drain_attempts"] == 1 for call in calls)
 
 
-def test_connected_marker_clears_before_even_failed_encoder_teardown():
+def test_connected_marker_clears_before_even_failed_encoder_teardown(capsys):
+  from cluster_profile import close_session_resources, restore_gc_after_run
+
   # Execute the actual cleanup with a stalled/failing encoder; no renderer or
   # USB hardware is loaded by this focused regression.
   path = CLUSTER_DIR / 'main.py'
   tree = ast.parse(path.read_text(encoding='utf-8'))
   run = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'run_demo')
   cleanup = next(node.finalbody for node in ast.walk(run) if isinstance(node, ast.Try)
-                 and any(isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute)
-                         and child.func.attr == 'release_nv12_dmabuf_output'
+                 and any(isinstance(child, ast.Call) and isinstance(child.func, ast.Name)
+                         and child.func.id == 'close_session_resources'
                          for statement in node.finalbody for child in ast.walk(statement)))
-  connected = [True]
+  events = []
 
   def close():
-    assert connected == [False]
+    # The session helper catches callback failures. Check order outside it.
+    events.append('encoder')
     raise RuntimeError('encoder teardown failed')
 
-  namespace = {'usb_display': object(), '_set_cluster_hud_connected': lambda state: connected.__setitem__(0, state),
-               'signal_installed': False, 'gc_hook': None, 'network_address_provider': SimpleNamespace(close=lambda: None),
-               'cluster_core_usage_sampler': None, 'renderer': SimpleNamespace(release_nv12_dmabuf_output=lambda: None),
-               'h264_pipeline': SimpleNamespace(close=close)}
-  with pytest.raises(RuntimeError, match='encoder teardown failed'):
-    exec(compile(ast.Module(body=cleanup, type_ignores=[]), str(path), 'exec'), namespace)
-  assert connected == [False]
+  namespace = dict(_set_cluster_hud_connected=lambda state: events.append(('connected', state)),
+                   close_session_resources=close_session_resources, restore_gc_after_run=restore_gc_after_run,
+                   previous_gc_thresholds=None, signal_installed=False, gc_hook=None,
+                   network_address_provider=SimpleNamespace(close=lambda: None), cluster_core_usage_sampler=None,
+                   controller=None, route_tools_window=None, route_source=None, live_source=None, navi_source=None,
+                   h264_pipeline=SimpleNamespace(close=close), usb_pipeline=None,
+                   usb_display=SimpleNamespace(close=lambda: events.append('usb')),
+                   renderer=SimpleNamespace(release_nv12_dmabuf_output=lambda: events.append('dmabuf'),
+                                            close=lambda: events.append('renderer')))
+  with pytest.raises(RuntimeError, match='original render failure'):
+    try:
+      raise RuntimeError('original render failure')
+    finally:
+      exec(compile(ast.Module(body=cleanup, type_ignores=[]), str(path), 'exec'), namespace)
+  assert events == [('connected', False), 'dmabuf', 'encoder', 'usb', 'renderer']
+  assert 'encoder teardown failed' in capsys.readouterr().out

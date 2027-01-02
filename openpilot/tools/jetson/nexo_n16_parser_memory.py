@@ -4,10 +4,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
-import subprocess
-import platform
 from pathlib import Path
-from importlib.metadata import version, PackageNotFoundError
 
 from openpilot.tools.jetson.nexo_n16_diagnostics import meminfo_bytes
 
@@ -22,6 +19,11 @@ def _text(path):
 
 def host_fingerprint():
   """Read-only hints for comparing a candidate build host; not a compatibility certificate."""
+  # The boot display also uses trim_glibc_heap. Keep package inspection off its path.
+  import platform
+  import subprocess
+  from importlib.metadata import version, PackageNotFoundError
+
   packages = {}
   for name in ('tensorrt', 'tensorrt-cu12', 'onnx', 'numpy'):
     try:

@@ -54,8 +54,35 @@ jobs:
             --output "$RUNNER_TEMP/n16-vendor-patch.py"
           PYTHONPATH="$PWD" python tools/ci/n16_native_patch_equivalence.py \
             --donor "$RUNNER_TEMP/n16-donor-patch.py" --vendor "$RUNNER_TEMP/n16-vendor-patch.py"
+      - name: Compare original FE and parser inputs on Arm64 CPU (8 fixed and 140 recurrent frames)
+        env:
+          OPENBLAS_NUM_THREADS: "1"
+          OMP_NUM_THREADS: "1"
+        run: |
+          set -euo pipefail
+          vendor="$RUNNER_TEMP/fe-jetson"
+          revision=d0dc96fa32410403dfb2fefff3e2909c11ec109b
+          git init -q "$vendor"
+          git -C "$vendor" fetch -q --no-tags --depth=1 https://github.com/ajouatom/carrot-jetson.git "$revision"
+          git -C "$vendor" checkout -q --detach "$revision"
+          export PYTHONPATH="$PWD:$vendor/third_party/jetlink"
+          python -m pytest -q -c /dev/null --noconftest openpilot/tools/jetson/tests/test_fe_continuous.py \
+            openpilot/tools/jetson/tests/test_onnx_inputs.py::test_reference_evaluator_is_deferred_but_required_for_adaptation
+          python -m openpilot.tools.jetson.fe_gelu
       - name: Exercise native CPU graph splitting, recurrence and mismatch detection
         run: python -m pytest -q -c /dev/null --noconftest openpilot/tools/jetson/tests/test_nexo_n16_cpu_plan.py openpilot/tools/jetson/tests/test_nexo_n16_fp32_reference.py openpilot/tools/jetson/tests/test_nexo_n16_final_output_impact.py
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.10'
+      - name: Check the isolated FE Arm64 CPU handoff with the pinned Python 3.10 wheel
+        env:
+          OPENBLAS_NUM_THREADS: "1"
+          OMP_NUM_THREADS: "1"
+        run: |
+          set -euo pipefail
+          python -m pip install --only-binary=:all: numpy==1.26.4 onnx==1.20.1
+          python -m pip download --only-binary=:all: --no-deps --dest "$RUNNER_TEMP/fe-ort" onnxruntime==1.23.2
+          python -IB tools/ci/fe_arm_handoff.py
 
   n16_official_arm_acceptance:
     if: github.event_name == 'workflow_dispatch' && inputs.n16_arm_acceptance
@@ -261,6 +288,8 @@ jobs:
           python -m pytest -q -o addopts='' -o asyncio_mode=auto
           --confcutdir=openpilot/tools/jetson/tests
           openpilot/tools/jetson/tests/test_hud_observations.py
+          openpilot/tools/jetson/tests/test_startup_animation.py
+          openpilot/tools/jetson/tests/test_fe_timeline.py
           openpilot/tools/jetson/tests/test_hud_link_soak.py
           openpilot/tools/jetson/tests/test_hud_signal_filter.py
           openpilot/tools/jetson/tests/test_hud_signals.py

@@ -1,6 +1,7 @@
 import multiprocessing
 import os
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -83,6 +84,46 @@ def test_guard_lease_expires_and_never_recovers(monkeypatch):
   lease.failure = True
   lease.deadline = now[0] + 10
   assert not lease.allowed()
+
+
+@pytest.mark.parametrize('scenario', ['exiting', 'unrelated', 'stuck', 'unreadable', 'empty', 'alive', 'spent', 'invalid_tid'])
+def test_guard_lease_checks_exiting_linux_task(monkeypatch, scenario):
+  now = [0.]
+  polls = []
+
+  def join(timeout):
+    assert timeout == supervisor.GUARD_LEASE_S
+    if scenario == 'spent':
+      now[0] += timeout
+
+  def sleep(delay):
+    assert 0 < delay <= .001
+    now[0] += delay
+
+  def tasks(path):
+    assert path == '/proc/self/task'
+    polls.append(now[0])
+    if scenario == 'unreadable':
+      raise OSError
+    if scenario == 'empty':
+      return []
+    # The pre-fork guard must still decide whether other tasks are safe.
+    return ['10', '11'] + ([] if scenario == 'unrelated' or (scenario == 'exiting' and len(polls) > 2) else ['12'])
+
+  lease = supervisor.GuardLease(lambda: True)
+  lease.thread = SimpleNamespace(join=join, is_alive=lambda: scenario == 'alive', native_id=None if scenario == 'invalid_tid' else 12)
+  monkeypatch.setattr(supervisor, 'os', SimpleNamespace(listdir=tasks))
+  monkeypatch.setattr(supervisor, 'time', SimpleNamespace(monotonic=lambda: now[0], sleep=sleep))
+  assert lease.close() is (scenario in ('exiting', 'unrelated'))
+  assert lease.stop.is_set()
+  if scenario == 'exiting':
+    assert len(polls) == 3 and 0 < now[0] <= .05
+  if scenario == 'unrelated':
+    assert len(polls) == 1 and now[0] == 0
+  if scenario == 'stuck':
+    assert 0 < now[0] <= .05
+  if scenario == 'spent':
+    assert now[0] == supervisor.GUARD_LEASE_S
 
 
 def test_private_path_permissions_and_symlinks(tmp_path):

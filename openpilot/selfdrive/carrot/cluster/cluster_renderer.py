@@ -656,14 +656,15 @@ def rgba_key(color: tuple[int, int, int] | tuple[int, int, int, int]) -> tuple[i
     else:
         r, g, b = color
         a = 255
+    if type(r) is type(g) is type(b) is type(a) is int:
+        return r, g, b, a
     return int(r), int(g), int(b), int(a)
 
 
 def rl_color(color: tuple[int, int, int] | tuple[int, int, int, int], alpha: int | None = None) -> rl.Color:
+    # rgba_key already normalizes each component to int.
     r, g, b, a = rgba_key(color)
-    if alpha is not None:
-        a = alpha
-    return _cached_rl_color(int(r), int(g), int(b), int(a))
+    return _cached_rl_color(r, g, b, a if alpha is None else int(alpha))
 
 
 def radar_point_distance_label(point: RadarPointMarker, is_metric: bool = True) -> str:
@@ -996,6 +997,7 @@ class ClusterUiRenderer:
         ] = OrderedDict()
         self._stroked_text_texture_cache_enabled = os.environ.get("CLUSTER_STROKED_TEXT_TEXTURE_CACHE", "1") != "0"
         self._raw_draw_text_ex = getattr(getattr(rl, "rl", None), "DrawTextEx", None)
+        self._raw_stroke_position = None
         self._raw_stroked_text_enabled = (
             os.environ.get("CLUSTER_RAW_STROKED_TEXT", "1") != "0"
             and self._raw_draw_text_ex is not None
@@ -1236,6 +1238,10 @@ class ClusterUiRenderer:
             rl.set_config_flags(flags)
         profile_stage = self._profile_start()
         rl.init_window(self.width, self.height, self.title)
+        # Own the context before font/model setup can fail or be interrupted.
+        self._window_open = rl.is_window_ready()
+        if not self._window_open:
+            raise RuntimeError("HUD graphics window initialization failed")
         self._profile_add("renderer.open.init_window", profile_stage)
         if self.target_fps > 0:
             profile_stage = self._profile_start()
@@ -1254,10 +1260,19 @@ class ClusterUiRenderer:
         profile_stage = self._profile_start()
         self._load_drive_status_textures()
         self._profile_add("renderer.open.load_drive_status_textures", profile_stage)
-        self._window_open = True
         self._profile_add("renderer.open.total", profile_total)
 
     def close(self) -> None:
+        try:
+            self._close_resources()
+        finally:
+            if self._window_open:
+                try:
+                    rl.close_window()
+                finally:
+                    self._window_open = False
+
+    def _close_resources(self) -> None:
         self._reverse_camera.close()
         side_camera = getattr(self, "_side_camera", None)
         if side_camera is not None:
@@ -1375,8 +1390,6 @@ class ClusterUiRenderer:
         self._camera_overlay_strip_pair_visibility = bytearray()
         self._route_video_size = None
         self._route_video_frame_id = None
-        rl.close_window()
-        self._window_open = False
 
     def should_close(self) -> bool:
         return bool(self._window_open and rl.window_should_close())
@@ -2841,16 +2854,18 @@ class ClusterUiRenderer:
             Path("/usr/local/share/fonts/JetBrainsMono-Medium.ttf"),
         ]
 
+    _navi_font_ranges = (
+        range(0x20, 0x0250),
+        range(0x2000, 0x2070),
+        range(0x20A9, 0x20AA),
+        range(0x3131, 0x3190),
+        range(0xAC00, 0xD7A4),
+    )
+
     @staticmethod
     @lru_cache(maxsize=1)
     def _navi_font_codepoints() -> tuple[int, ...]:
-        return (
-            *range(0x20, 0x0250),
-            *range(0x2000, 0x2070),
-            0x20A9,
-            *range(0x3131, 0x3190),
-            *range(0xAC00, 0xD7A4),
-        )
+        return tuple(code for block in ClusterUiRenderer._navi_font_ranges for code in block)
 
     def _load_vehicle_model(self) -> None:
         if self._vehicle_model_load_attempted:
@@ -2915,31 +2930,37 @@ class ClusterUiRenderer:
             print(f"{label} icon load failed: {exc}")
             return None
 
+    @staticmethod
+    def _icon_rgba(image):
+        if not rl.is_image_valid(image):
+            return None
+        rgba = rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8
+        if image.format != rgba:
+            rl.image_format(image, rgba)
+            if not rl.is_image_valid(image) or image.format != rgba:
+                return None
+        # Borrow the raylib image only until the next crop or unload.
+        return np.frombuffer(rl.ffi.buffer(image.data, image.width * image.height * 4),
+                             dtype=np.uint8).reshape(image.height, image.width, 4)
+
     def _load_alpha_cropped_icon_texture(self, path: Path, label: str):
         if not path.exists():
             return None
         image = None
         try:
             image = rl.load_image(str(path))
-            if not rl.is_image_valid(image):
+            pixels = self._icon_rgba(image)
+            if pixels is None:
                 return None
-            if image.format != rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8:
-                rl.image_format(image, rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8)
-
-            data = rl.ffi.cast("unsigned char *", image.data)
-            min_x, min_y = image.width, image.height
-            max_x = max_y = -1
-            for y in range(image.height):
-                for x in range(image.width):
-                    if int(data[(y * image.width + x) * 4 + 3]) <= 8:
-                        continue
-                    min_x = min(min_x, x)
-                    min_y = min(min_y, y)
-                    max_x = max(max_x, x)
-                    max_y = max(max_y, y)
-            if max_x < min_x or max_y < min_y:
+            # Use Carrot's _crop_car_image reductions with the FE icon's original alpha cutoff.
+            alpha = pixels[..., 3]
+            rows = np.flatnonzero(alpha.max(axis=1) > 8)
+            if not rows.size:
                 return None
-
+            cols = np.flatnonzero(alpha.max(axis=0) > 8)
+            del alpha, pixels
+            min_x, max_x = int(cols[0]), int(cols[-1])
+            min_y, max_y = int(rows[0]), int(rows[-1])
             padding = 2
             min_x = max(0, min_x - padding)
             min_y = max(0, min_y - padding)
@@ -2965,25 +2986,12 @@ class ClusterUiRenderer:
         image = None
         try:
             image = rl.load_image(str(LFA_ICON_PATH))
-            if not rl.is_image_valid(image):
+            pixels = self._icon_rgba(image)
+            if pixels is None:
                 return None
-            if image.format != rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8:
-                rl.image_format(image, rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8)
-
-            data = rl.ffi.cast("unsigned char *", image.data)
-            byte_count = image.width * image.height * 4
-            green_r, green_g, green_b = GREEN
-            for offset in range(0, byte_count, 4):
-                alpha = int(data[offset + 3])
-                if alpha == 0:
-                    continue
-                red = int(data[offset])
-                green = int(data[offset + 1])
-                blue = int(data[offset + 2])
-                if red >= 220 and green >= 220 and blue >= 220:
-                    data[offset] = green_r
-                    data[offset + 1] = green_g
-                    data[offset + 2] = green_b
+            mask = (pixels[..., 3] != 0) & (pixels[..., :3].min(axis=2) >= 220)
+            pixels[mask, :3] = GREEN
+            del pixels
 
             texture = rl.load_texture_from_image(image)
             if texture.id <= 0:
@@ -7714,7 +7722,7 @@ class ClusterUiRenderer:
     def _font_for_text(self, text: str):
         if self._font is None:
             self._font = rl.get_font_default()
-        if self._korean_font is not None and any(ord(char) > 0x7F for char in text):
+        if self._korean_font is not None and not text.isascii():
             return self._korean_font
         return self._font
 
@@ -7787,7 +7795,11 @@ class ClusterUiRenderer:
         spacing = max(1.0, size * 0.02)
         text_width, text_height = self._measure_text(text, size, spacing, font)
         encoded_text = text.encode("utf-8")
-        position = rl.Vector2(0.0, 0.0)
+        # The renderer draws on its GL thread. DrawTextEx takes Vector2 by
+        # value and both coordinates are overwritten for each outline pass.
+        if self._raw_stroke_position is None:
+            self._raw_stroke_position = rl.Vector2(0.0, 0.0)
+        position = self._raw_stroke_position
         fill = rl_color(color)
         stroke = rl_color(stroke_color)
 

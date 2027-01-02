@@ -120,7 +120,8 @@ def test_trial_really_builds_loads_runs_checks_contract_and_never_approves_vehic
 def test_failed_trial_preserves_diagnostics_without_loading_gpu(builder, trials, tmp_path, monkeypatch):
   builder['plan'] = None
   read_text = Path.read_text
-  monkeypatch.setattr(Path, 'read_text', lambda p, *a, **kw: 'MemAvailable: 1024000 kB' if p == Path('/proc/meminfo') else read_text(p, *a, **kw))
+  sample = 'MemTotal: 8388608 kB\nMemAvailable: 1024000 kB'
+  monkeypatch.setattr(Path, 'read_text', lambda p, *a, **kw: sample if p == Path('/proc/meminfo') else read_text(p, *a, **kw))
   monkeypatch.setattr(exp, 'memory_snapshot', dict)
   row, values = exp.run_trial(trials[0], tmp_path / 'failed', 2, builder=builder['vendor'],
     engine_type=lambda *_: pytest.fail('failed build must not load an engine'), trt=builder['trt'])

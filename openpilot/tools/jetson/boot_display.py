@@ -1,26 +1,50 @@
 """DATA-only boot-screen adapter; APP's recovery screen remains untouched."""
 import base64
+from contextlib import contextmanager
 from pathlib import Path
 import signal
 import sys
 import time
 
-from openpilot.tools.jetson.display_owner import hud_requested, panel_owner
+from openpilot.tools.jetson.display_owner import bound_panel_heap, hud_requested, panel_owner
 from openpilot.tools.jetson.snapshot import read_snapshot
 from openpilot.tools.jetson.state import RUNTIME, atomic_json, read_fresh
 
 MIRROR = RUNTIME / 'panel-settings.json'
 
 
+def mirror_setting(value):
+  """Only the orientation and the original snapshot time may leave the renderer."""
+  try:
+    mode = int(base64.b64decode(value['params'].get('ClusterHudMirror', ''), validate=True) or b'0') & 1
+    return {'updated': value['updated'], 'mirror': mode}
+  except (ValueError, KeyError, TypeError, AttributeError):
+    return None
+
+
+def persist_mirror(setting, now):
+  # The boot fallback consumes a setting, never a heartbeat. A delayed
+  # supervisor pass must not replace a more recent boot-display decision.
+  try:
+    saved = read_fresh(MIRROR, float('inf'), now, 128)
+    if saved is not None and type(saved.get('mirror')) is int and saved['mirror'] in (0, 1):
+      if saved['updated'] > setting['updated'] or saved['mirror'] == setting['mirror']:
+        return saved['mirror']
+    atomic_json(MIRROR, setting)
+    return setting['mirror']
+  except OSError:
+    return None
+
+
+def remember_mirror(value):
+  setting = mirror_setting(value)
+  return persist_mirror(setting, setting['updated']) if setting is not None else None
+
+
 def mirror_mode():
-  value = read_snapshot()
-  if value is not None:
-    try:
-      mode = int(base64.b64decode(value['params'].get('ClusterHudMirror', ''), validate=True) or b'0') & 1
-      atomic_json(MIRROR, {'updated': value['updated'], 'mirror': mode})
-      return mode
-    except (OSError, ValueError, KeyError):
-      pass
+  mode = remember_mirror(read_snapshot())
+  if mode is not None:
+    return mode
   return int((read_fresh(MIRROR, float('inf')) or {}).get('mirror', 0)) & 1
 
 
@@ -28,9 +52,29 @@ def panel_frame(frame, mode=None):
   from PIL import Image
   mode = mirror_mode() if mode is None else mode
   # Mirror in landscape coordinates BEFORE portrait upload, like FFmpeg HUD.
-  if not (mode & 1):
-    frame = frame.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-  return frame.transpose(Image.Transpose.ROTATE_270)
+  return frame.transpose(Image.Transpose.ROTATE_270 if mode & 1 else Image.Transpose.TRANSVERSE)
+
+
+def _consume_boot_frame(frame):
+  # Vendor main keeps the last landscape frame in a local while the HUD owns
+  # the panel. Only this single-use callback owns it, never panel_frame callers.
+  try:
+    return panel_frame(frame)
+  finally:
+    frame.close()
+
+
+@contextmanager
+def _boot_panel_owner():
+  with panel_owner() as acquired:
+    yield acquired
+  # Never delay the HUD's USB lock or trim on the polling / frame paths.
+  if acquired and hud_requested():
+    try:
+      from openpilot.tools.jetson.nexo_n16_parser_memory import trim_glibc_heap
+      trim_glibc_heap()
+    except (ImportError, OSError, RuntimeError, AttributeError, ValueError):
+      pass  # The diagnostic display must work without allocator support.
 
 
 def diagnostic_panel(original):
@@ -69,8 +113,8 @@ def prepare():
   import openpilot.common.usbgpu_bus_lock as bus
   bus.USBGPU_BUS_LOCK_PATH = '/run/carrot-jetlink-display/usb.lock'
   usb.TuringUsbDisplay = diagnostic_panel(usb.TuringUsbDisplay)
-  vendor.hud_requested, vendor.panel_owner = hud_requested, panel_owner
-  vendor.panel_frame = panel_frame
+  vendor.hud_requested, vendor.panel_owner = hud_requested, _boot_panel_owner
+  vendor.panel_frame = _consume_boot_frame
   render = vendor.render
   vendor.render = lambda status, **kw: render(status, root=root, **kw)
   return vendor
@@ -81,6 +125,9 @@ def main():
   def stop(*_):
     raise SystemExit(0)  # Run vendor finally: close USB before unlocking.
   signal.signal(signal.SIGTERM, stop)
+  # Keep the large landscape and portrait surfaces off the retained
+  # heap during Offroad display. Never tune the preflight interpreter.
+  bound_panel_heap(1 << 20)
   vendor.main()
 
 
