@@ -1421,3 +1421,41 @@ def test_panel_bitmap_shares_only_one_opening_font_check(monkeypatch, tmp_path, 
     assert len(reads) == 2  # An independent open must recheck the same file.
   elif case != 'corrupt':
     assert len(reads) == 2
+
+
+@pytest.mark.parametrize('failure', [False, True])
+def test_muxer_and_glyph_loader_share_inflight_font_check(monkeypatch, failure):
+  import sys
+  import threading
+
+  # The muxer reached the font first but has not finished hashing it when
+  # the glyph loader arrives. An interrupted read must still allow retry.
+  entered, ready = threading.Event(), threading.Event()
+  checks, warnings = [], []
+  font = encoder._WARNING_FONT
+
+  def check(path, identity, real=encoder._check_panel_font):
+    checks.append(threading.current_thread())
+    if len(checks) == 1:
+      entered.set()
+      if not ready.wait(10) or failure:
+        raise OSError('interrupted warmup')
+    return real(path, identity)
+
+  base = SimpleNamespace(_available_ffmpeg_muxers=lambda *_: {'avi'})
+  monkeypatch.setitem(sys.modules, 'cluster_h264_pipeline', SimpleNamespace(H264UsbPipeline=base))
+  monkeypatch.setenv('NEXO_PANEL_OWNER', '1')
+  monkeypatch.setattr(encoder, '_compact_warnings', True)
+  monkeypatch.setattr(encoder.os, 'access', lambda *_: True)
+  monkeypatch.setattr(encoder, '_binary_id', lambda path, real=encoder._binary_id: (1,) if isinstance(path, str) else real(path))
+  monkeypatch.setattr(encoder, '_opening', threading.local())
+  monkeypatch.setattr(encoder, '_check_panel_font', check)
+  monkeypatch.setattr(encoder, '_warning_archive', lambda path: warnings.append(encoder.verified_panel_font(path)))
+  with encoder.prepare_muxer(dict(native_panel_heap=True)):
+    assert entered.wait(10)
+    ready.set()
+    assert encoder.verified_panel_font(font)
+
+  assert warnings == ([] if failure else [True])
+  assert len(checks) == 1 + int(failure)
+  assert checks[0] is not threading.current_thread()

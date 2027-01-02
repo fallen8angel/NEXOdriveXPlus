@@ -789,3 +789,80 @@ def test_original_trim_cannot_spend_session_reserve(tmp_path, monkeypatch, small
     with pytest.raises(RuntimeError if stamp == 99 else fe.ContinuousBudgetError):
       fe.reference(tmp_path, check_budget=saved.check_budget)
   assert opened == ([True] if stamp == 99 else [])
+
+
+@pytest.mark.parametrize('writing', [True, False])
+@pytest.mark.parametrize('phase', ['last_row', 'reference', 'output', 'eof'])
+@pytest.mark.parametrize('stamp', [9, 99, 100])
+def test_history_transfer_ends_inside_reserve(tmp_path, small_spec, monkeypatch, writing, phase, stamp):  # noqa: F811
+  # A later EOF read or memory check must not mask the expired or reversed sample.
+  now = 10
+  marks = []
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 1)
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic_ns=lambda: now))
+
+  def mark(name):
+    nonlocal now
+    marks.append(name)
+    if name == phase:
+      now = stamp
+    elif phase in marks:
+      now = 99
+
+  class Digest:
+    def __init__(self, *args):
+      self.digest = hashlib.sha256(*args)
+
+    def update(self, data):
+      self.digest.update(data)
+      mark('reference' if len(data) == history._ROW_BYTES else 'output')
+
+    def hexdigest(self):
+      return self.digest.hexdigest()
+
+  def rows():
+    mark('last_row')
+    yield bytes(history._ROW_BYTES)
+    mark('eof')
+
+  monkeypatch.setattr(history, 'hashlib', SimpleNamespace(sha256=Digest))
+  monkeypatch.setattr(fe, 'require_reserve', lambda: mark('memory'))
+  with closing(history.ContinuousHistory(tmp_path, fe.PERIOD_NS + 100)) as saved:
+    source = rows()
+    if not writing:
+      monkeypatch.setattr(saved.stream, 'read', lambda _: next(source, b''))
+    args = (small_spec, {}, os.getpid() + 1, source if writing else None)
+    if stamp == 99:
+      saved._transfer(*args)
+      assert marks == ['memory', 'last_row', 'memory', 'reference', 'output', 'eof', 'memory']
+    else:
+      with pytest.raises(fe.ContinuousBudgetError):
+        saved._transfer(*args)
+      assert marks[-1] == phase
+
+
+def test_reference_uniform_run_keeps_exact_bytes_and_checks(monkeypatch):
+  # Force two identical full blocks, invalidate on a single interior bit,
+  # then change cameras after a tail has overwritten the lookup workspace.
+  block = 6144
+  left = np.full(4 * block + 3, 37, np.uint8)
+  left[2 * block + 511] ^= 1
+  left[-3:] = 255
+  right = np.full(2 * block, 37, np.uint8)
+  raw = {'big_img': left, 'img': right}
+  expected = fe._input_hash({k: v.astype(np.float16) for k, v in raw.items()})
+  fill_calls, checks = [], []
+  empty = np.empty
+
+  class Scratch(np.ndarray):
+    def fill(self, value):
+      fill_calls.append(value)
+      super().fill(value)
+
+  def make(n, dtype):
+    buf = empty(n, dtype)
+    return buf.view(Scratch) if dtype == np.uint16 else buf
+
+  monkeypatch.setattr(np, 'empty', make)
+  assert fe._input_hash(raw, original=True, check_budget=lambda: checks.append(1)) == expected
+  assert len(checks) == 9 and len(fill_calls) == 3

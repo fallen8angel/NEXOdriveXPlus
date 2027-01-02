@@ -469,7 +469,14 @@ def prepare_muxer(timing):
   result = []
   # The two pinned archives use the same 11 MiB font. Share only this
   # opening's completed hash result, never the bytes or any GL state.
-  font_check = lru_cache(maxsize=1)(_check_panel_font)
+  cached_check = lru_cache(maxsize=1)(_check_panel_font)
+  check_lock = threading.Lock()
+
+  def font_check(font_path, identity):
+    # Concurrent lru_cache misses can hash all 11 MiB twice. Guard the
+    # lookup too, and leave failed reads uncached for the other caller.
+    with check_lock:
+      return cached_check(font_path, identity)
 
   def read():
     _opening.font_check = font_check

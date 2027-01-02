@@ -1010,6 +1010,40 @@ def test_host_rechecks_absolute_budget_before_libusb(monkeypatch, agnos_host, st
   assert calls == [('claim', 3), ('release', 3), 'close']
 
 
+@pytest.mark.parametrize('stage', ['zero_copy', 'bulk_read', 'reply'])
+@pytest.mark.parametrize('fault', ['none', 'between', 'reversed', 'expired'])
+def test_host_checks_each_libusb_completion(monkeypatch, agnos_host, stage, fault):
+  ids = (0x04d8, 0x1234)
+  claims = simulate_bulk_claim(monkeypatch, agnos_host, ids)
+  usb = sys.modules['usb1']
+  usb.USBErrorTimeout, usb.USBError = TimeoutError, OSError
+  usb.create_binary_buffer = lambda buf: (buf, None)
+  clock, calls = [10], []
+  monkeypatch.setattr(bench, 'time', SimpleNamespace(perf_counter_ns=lambda: clock[0]))
+
+  def transfer(*args, **kwargs):
+    calls.append(clock[0])
+    clock[0] = 20 if len(calls) == 1 else {'reversed': 19, 'expired': 30}.get(fault, 29)
+    return bytes(1) if stage == 'bulk_read' else 1
+
+  with bench.bulk_host(ids) as stream:
+    stream.frame_until = 30
+    stream.handle.bulkRead = stream.handle._bulkTransfer = stream.handle.bulkWrite = transfer
+    stream._zero_copy_reads = stage == 'zero_copy'
+    block = memoryview(bytearray(1024))
+
+    def fragment():
+      return stream._write([block]) if stage == 'reply' else stream._read_into(block, .01)
+
+    assert fragment() == 1
+    if fault == 'between':
+      clock[0] -= 1
+    with nullcontext() if fault == 'none' else pytest.raises(ValueError, match='Bulk deadline'):
+      assert fragment() == 1
+    assert calls == ([10] if fault == 'between' else [10, 20])
+  assert claims == [('claim', 3), ('release', 3), 'close']
+
+
 def test_short_write_fails_closed(monkeypatch):
   stream = bench.bulk_ffs(1, 2)
   def short_write(fd, bufs):

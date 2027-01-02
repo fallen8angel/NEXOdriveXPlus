@@ -626,7 +626,10 @@ def _input_hash(feeds, *, original=False, hash_progress=None, check_budget=None)
     if table.shape != (256,):
       raise ValueError('Incomplete FE reference camera table')
     scratch = np.empty(6144, np.uint16)
-    indices = np.empty(scratch.size, np.intp)
+    # Reuse the idle index storage for an exact copy of one constant
+    # block. It never aliases the converted words or the candidate LUT.
+    index_bytes = bytearray(scratch.size * np.dtype(np.intp).itemsize)
+    indices = np.ndarray(scratch.size, np.intp, buffer=index_bytes)
     full_index = indices[:]
     lookup = table.take
   for name, value in sorted(feeds.items()):
@@ -646,14 +649,18 @@ def _input_hash(feeds, *, original=False, hash_progress=None, check_budget=None)
       # Both FE cameras consist of whole blocks. Reuse the two views
       # across the pair and slice only for a short final block.
       complete = flat.size - flat.size % scratch.size
+      uniform = False
       for part in flat[:complete].reshape(-1, scratch.size):
-        # Uniform camera blocks still contribute every FP16 word. Only
-        # skip expanding the indices after checking the whole block.
-        if part[0] == part[-1] and part.min() == part.max():
-          scratch.fill(table[part[0]])
-        else:
-          full_index[:] = part
-          lookup(full_index, out=scratch, mode='wrap')
+        # Only an exact byte match may reuse the previous FP16 block.
+        # A lookup overwrites the indices, so invalidate before using it.
+        if not uniform or not index_bytes.startswith(part):
+          uniform = part[0] == part[-1] and part.min() == part.max()
+          if uniform:
+            scratch.fill(table[part[0]])
+            memoryview(index_bytes)[:part.size] = part
+          else:
+            full_index[:] = part
+            lookup(full_index, out=scratch, mode='wrap')
         digest.update(scratch)
         if check_budget is not None:
           check_budget()

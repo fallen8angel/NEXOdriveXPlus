@@ -279,6 +279,7 @@ class ContinuousHistory:
       if type(row) is not bytes or len(row) != width:
         raise ValueError('Incomplete FE continuous history')
       if i == fe.PACED_FRAMES - 1:
+        self.check_budget()
         fe.require_reserve()
       self.check_budget()
       if records is not None:
@@ -287,9 +288,14 @@ class ContinuousHistory:
         self.rows_written = i + 1
         self.check_budget()
       reference.update(row)
+      self.check_budget()
       outputs.update(memoryview(row)[64:])
       del row
+    # The last output has no next iteration to check its timestamp.
+    # Stop before probing EOF or building a receipt after an expired read.
+    self.check_budget()
     extra = self.stream.read(1) if records is None else next(records, None)
+    self.check_budget()
     if extra != (b'' if records is None else None):
       raise ValueError('Extra FE continuous history')
     receipt = dict(worker_pid=self.owner, cpu_pid=child, source_sha256=fe.reference_binding(identity),

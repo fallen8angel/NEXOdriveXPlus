@@ -7174,14 +7174,34 @@ def bulk_host(ids, *, expected=None):
 
   class TimedBulk(UsbBulkTransport):
     frame_until = None
+    io_floor_ns = 0
+
+    def _check_io(self):
+      # libusb rounds the timeout up to at least 1 ms and can return
+      # partial progress on timeout. Check completion before accepting it.
+      if self.frame_until is not None:
+        now = time.perf_counter_ns()
+        require(self.io_floor_ns <= now < self.frame_until, 'Bulk deadline exceeded')
+        self.io_floor_ns = now
 
     def _ms(self, timeout):
       # Jetlink starts each relative timeout after dispatch. Recheck the
       # original deadline at every libusb call, including fragmented I/O.
       if self.frame_until is not None:
-        left = bulk_remaining(self.frame_until)
+        self._check_io()
+        left = (self.frame_until - self.io_floor_ns) * 1e-9
         timeout = left if timeout is None else min(left, timeout)
       return super()._ms(timeout)
+
+    def _read_into(self, dest, timeout):
+      n = super()._read_into(dest, timeout)
+      self._check_io()
+      return n
+
+    def _write(self, bufs):
+      n = super()._write(bufs)
+      self._check_io()
+      return n
 
   iface = usb_interface()
   index = if_nametoindex(iface)

@@ -545,17 +545,24 @@ def fe_cpu_reserved(marks):
   return isinstance(marks, dict) and all(fe_heap_reserved(marks.get(stage)) for stage in ('export', 'reference', 'cpu', 'handoff'))
 
 
+def _watchdog_remaining(deadline, now, earliest):
+  from openpilot.tools.jetson.fe_study import WATCHDOG_S
+  if (type(deadline) is int and type(now) is int and type(earliest) is int
+      and 0 <= earliest <= now and deadline - now <= WATCHDOG_S * 10**9):
+    return max(0, deadline - now)
+  return None
+
+
 def _check_short_deadline(deadline, now, earliest):
-  if deadline is not None and (type(deadline) is not int or not earliest <= now < deadline):
+  if deadline is not None and not _watchdog_remaining(deadline, now, earliest):
     raise TimeoutError('FE runtime watchdog expired')
 
 
 def _reserve_paced_slots(row, now, earliest):
   """Keep the full replay in the original watchdog; never restart its timer."""
   from openpilot.tools.jetson import fe_gelu
-  deadline = row.get('fe_deadline_ns')
-  if type(deadline) is int and now >= earliest:
-    remaining = max(0, deadline - now)
+  remaining = _watchdog_remaining(row.get('fe_deadline_ns'), now, earliest)
+  if remaining is not None:
     if remaining >= fe_gelu.PACED_FRAMES * fe_gelu.PERIOD_NS:
       return remaining
     row['paced_remaining_ns'] = remaining
@@ -1214,17 +1221,8 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
     runtime_total = total
     return sample
 
-  def guard_runtime(step):
-    # The builder's sampler starts after these imports and CUDA discovery.
-    # A brief low can recover before Jetlink computes its workspace.
+  def guard_time():
     nonlocal last_admission
-    if selected_trial != fe_gelu.TRIAL:
-      return
-    available = runtime_memory().get('MemAvailable_bytes')
-    result.setdefault('runtime_checkpoints', {})[step] = available
-    pending = DIGEST_BLOCK_BYTES if step == 'model' else 0
-    if type(available) is not int or not (2 << 30) + pending <= available <= 16 << 30:
-      raise MemoryError('FE runtime reserve below 2 GiB or unknown at ' + step)
     now = time.monotonic_ns()
     if paced:
       admission = {'fe_deadline_ns': fe_deadline_ns}
@@ -1237,6 +1235,18 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
       _check_short_deadline(fe_deadline_ns, now, last_admission)
     last_admission = now
 
+  def guard_runtime(step):
+    # The builder's sampler starts after these imports and CUDA discovery.
+    # A brief low can recover before Jetlink computes its workspace.
+    if selected_trial != fe_gelu.TRIAL:
+      return
+    available = runtime_memory().get('MemAvailable_bytes')
+    result.setdefault('runtime_checkpoints', {})[step] = available
+    pending = DIGEST_BLOCK_BYTES if step == 'model' else 0
+    if type(available) is not int or not (2 << 30) + pending <= available <= 16 << 30:
+      raise MemoryError('FE runtime reserve below 2 GiB or unknown at ' + step)
+    guard_time()
+
   try:
     search = [str(release), str(release / 'carrot-server/third_party/jetlink')]
     sys.path[:0] = search[::-1] if selected_trial == fe_gelu.TRIAL else search
@@ -1247,6 +1257,10 @@ def worker(root, release, stage, samples=100, selected_trial=None, *, paced=Fals
         history = fe_gelu.continuous_module().ContinuousHistory(stage, fe_deadline_ns)
       elif type(paced) is not bool:
         raise ValueError('Unexpected FE replay mode')
+      elif paced or fe_deadline_ns is not None:
+        # ContinuousHistory checks its own budget at creation. Short and
+        # repeated trials must also validate the inherited clock before ORT.
+        guard_time()
       trial, fe_reference = fe_gelu.isolated_comparison(release / MODEL, stage / 'models', result, sidecar=fe_sidecar, history=history)
       if history is not None:
         history.check_budget()

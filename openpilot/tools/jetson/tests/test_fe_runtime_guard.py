@@ -397,3 +397,51 @@ def test_builder_keeps_stricter_of_jetlink_and_current_fe_reserve(monkeypatch, i
     assert len(result['builder_available_bytes']) == index + 1
     assert result['builder_available_bytes'][-1] == ((2 << 30) - 1024 if available == '2097151 kB' else None)
   assert build.available_bytes is original
+
+
+@pytest.mark.parametrize('paced', [False, True])
+@pytest.mark.parametrize('edge', ['expired', 'short', 'exact', 'limit', 'extended', 'reversed'])
+def test_watchdog_before_cpu_and_runtime(monkeypatch, tmp_path, paced, edge):
+  # The CPU child can spend tens of seconds before the first TensorRT
+  # import. Reject a bad inherited deadline before starting that child.
+  origin = 10**12
+  limit = fe_study.WATCHDOG_S * 10**9
+  minimum = fe.PACED_FRAMES * fe.PERIOD_NS if paced else 1
+  remaining = dict(expired=-1, short=minimum-1, exact=minimum, limit=limit,
+                   extended=limit+1, reversed=minimum+1)[edge]
+  seen = []
+
+  def compare(*args, **kwargs):
+    seen.append('cpu')
+    sample = proof()
+    args[2].update(cpu_replay=sample['cpu_replay'], heap=sample['heap'])
+    return {'name': fe.TRIAL}, (None, object())
+
+  def clock():
+    return origin - int(edge == 'reversed' and 'cpu' in seen)
+
+  def imported(name, *args, **kwargs):
+    if name == 'tensorrt':
+      seen.append('trt')
+      raise RuntimeError('simulated import')
+    return original(name, *args, **kwargs)
+
+  import builtins
+  original = builtins.__import__
+  monkeypatch.setattr(os, 'getsid', lambda _: os.getpid())
+  monkeypatch.setattr(sys, 'path', sys.path.copy())
+  monkeypatch.setattr(fe, 'isolated_comparison', compare)
+  monkeypatch.setattr(experiments, 'time', SimpleNamespace(monotonic_ns=clock))
+  monkeypatch.setattr(experiments, 'fe_host_memory', lambda: dict(MemAvailable_bytes=3 << 30, MemTotal_bytes=8 << 30))
+  with monkeypatch.context() as imports:
+    imports.setattr(builtins, '__import__', imported)
+    experiments.worker(tmp_path, tmp_path, tmp_path, selected_trial=fe.TRIAL, paced=paced, fe_deadline_ns=origin+remaining)
+  result = json.loads((tmp_path/'result.json').read_text())
+  assert result['state'] == 'failed' and not result['trials']
+  if edge in ('exact', 'limit'):
+    assert seen == ['cpu', 'trt'] and 'simulated import' in result['error']
+  else:
+    assert seen == (['cpu'] if edge == 'reversed' else [])
+    assert result['error'].startswith('TimeoutError:')
+    if paced:
+      assert fe_study.verdict(result, paced=True)['reason'] == 'GPU_9001_BUDGET'
