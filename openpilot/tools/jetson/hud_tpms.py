@@ -13,6 +13,7 @@ from openpilot.tools.jetson import hud_font as atlas
 
 OFFSETS = (0, 792, 796)
 X, Y, W, H = 1010, 390, 104, 79
+_INVERT = bytes(reversed(range(256)))
 ICON_SHA = 'e1677020610d90cc99e0f8389b52dfaef9a71efeb39548cce697ae410bef66bd'
 
 
@@ -21,7 +22,15 @@ def _draw(rl, texture, offset):
   rl.draw_texture_rec(texture, region, rl.Vector2(X, Y), rl.WHITE)
 
 
-def _clear_sample(gl, rl, offset, color):
+def _clear_sample(gl, rl, offset, color, target=None):
+  # The verified 2D pass has no depth test. Clear just the RGBA texels
+  # through desktop GL without changing the scissor box or the clear color.
+  clear = getattr(gl, 'glClearTexSubImage', None)
+  if target is not None and callable(clear):
+    u, i = ct.c_uint, ct.c_int
+    clear.argtypes, clear.restype = [u, i, i, i, i, i, i, i, u, u, ct.c_void_p], None
+    clear(target.texture.id, 0, X+offset, 480-Y-H, 0, W, H, 1, 0x1908, atlas.UBYTE, (ct.c_ubyte * 4)(*color))
+    return
   # compact() requires a private 1920x480 target with scissoring off.
   # Keep the original projection and unrestricted draw. Only the clear
   # needs to cover the exact bottom-left readback rectangle.
@@ -41,10 +50,10 @@ def _clear_sample(gl, rl, offset, color):
     api.rlScissor(*previous)
 
 
-def _sample(gl, rl, target, original, offset, color=None, texture=None):
+def _sample(gl, rl, target, original, offset, color=None, texture=None, expected=None):
   rl.begin_texture_mode(target)
   try:
-    _clear_sample(gl, rl, offset, rl.BLANK if color is None else color)
+    _clear_sample(gl, rl, offset, rl.BLANK if color is None else color, target)
     rl.rl_push_matrix()
     try:
       rl.rl_translatef(offset, 0, 0)
@@ -62,7 +71,8 @@ def _sample(gl, rl, target, original, offset, color=None, texture=None):
       rl.rl_pop_matrix()
   finally:
     rl.end_texture_mode()
-  pixels = ct.create_string_buffer(W*H*4)
+  # Even a missing black margin byte must fail the candidate comparison.
+  pixels = ct.create_string_buffer(W*H*4) if expected is None else ct.create_string_buffer(expected.translate(_INVERT), W*H*4)
   gl.glGetTextureSubImage(target.texture.id, 0, X+offset, 480-Y-H, 0, W, H, 1, 0x1908, atlas.UBYTE, len(pixels), pixels)
   if gl.glGetError():
     raise ValueError('Tire icon readback failed')
@@ -87,7 +97,8 @@ def _candidate(gl, rl, target, original):
     # Verify blending on this driver before releasing the original.
     for offset in OFFSETS:
       for color in (rl.BLACK, rl.WHITE):
-        if _sample(gl, rl, target, original, offset, color) != _sample(gl, rl, target, original, offset, color, texture):
+        expected = _sample(gl, rl, target, original, offset, color)
+        if expected != _sample(gl, rl, target, original, offset, color, texture, expected):
           return None
     result, texture = texture, None
     return result
@@ -112,7 +123,7 @@ def compact(renderer, rl):
   if not gl or rl.rl.rlGetActiveFramebuffer() or renderer._capture_target is not None:
     return False
   gl.glIsEnabled.argtypes, gl.glIsEnabled.restype = [ct.c_uint], ct.c_ubyte
-  if (not gl.glIsEnabled(0x0BE2) or gl.glIsEnabled(0x0C11)  # Require blending without a scissor.
+  if (not gl.glIsEnabled(0x0BE2) or gl.glIsEnabled(0x0C11) or gl.glIsEnabled(0x0B71)  # Blend, no scissor or depth test.
       or any(atlas._integer(gl.glGetIntegerv, k) for k in atlas.PIXEL_STATE) or gl.glGetError()):
     return False
   target = renderer._get_capture_target()

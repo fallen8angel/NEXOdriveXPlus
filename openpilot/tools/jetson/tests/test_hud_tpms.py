@@ -15,8 +15,9 @@ def test_keep_original_until_last_placement_verified(monkeypatch, fault):
   rl = NS(BLACK=0, WHITE=1, ffi=NS(cast=lambda kind, ptr: ptr), Image=lambda *a: a,
           load_texture_from_image=lambda view: texture, unload_texture=unloaded.append)
 
-  def sample(gl, rl, target, original, offset, color=None, candidate=None):
+  def sample(gl, rl, target, original, offset, color=None, candidate=None, expected=None):
     if candidate is not None:
+      assert expected == b'\x00'
       checks.append((offset, color))
       if (offset, color) == (796, 1):
         if fault == 'error':
@@ -49,7 +50,7 @@ def test_restore_gl_state_on_failure():
   assert events == ['begin', 'push', 'disable', 'enable', 'pop', 'end']
 
 
-@pytest.mark.parametrize('fault', ['none', 'file', 'layout', 'changed', 'scissor', 'blend', 'active', 'mismatch'])
+@pytest.mark.parametrize('fault', ['none', 'file', 'layout', 'changed', 'scissor', 'depth', 'blend', 'active', 'mismatch'])
 def test_private_renderer_selects_verified_slot_or_reloads_original(monkeypatch, tmp_path, fault):
   original = NS(id=12, width=1448, height=1086, format=7)
   replacement = NS(id=15)
@@ -81,8 +82,8 @@ def test_private_renderer_selects_verified_slot_or_reloads_original(monkeypatch,
       assert file == path
       return original
 
-  gl = NS(glGetError=lambda: 0, glGetIntegerv=lambda *a: None,
-          glIsEnabled=lambda key: fault != 'blend' if key == 0x0BE2 else fault == 'scissor')
+  enabled = {0x0BE2: fault != 'blend', 0x0C11: fault == 'scissor', 0x0B71: fault == 'depth'}
+  gl = NS(glGetError=lambda: 0, glGetIntegerv=lambda *a: None, glIsEnabled=lambda key: enabled[key])
   rl = NS(rl=NS(rlGetActiveFramebuffer=lambda: int(fault == 'active'), rlFramebufferComplete=lambda f: True),
           rl_get_matrix_transform=lambda: matrix, unload_texture=unloaded.append)
   monkeypatch.setattr(cache.atlas, '_desktop_gl', lambda: gl)
@@ -137,3 +138,50 @@ def test_tpms_clear_only_inside_verified_sample(offset, fault):
   else:
     expected = ['begin', 'enable', (1010 + offset, 11, 104, 79), ('clear', 17), 'disable', previous]
     assert events == expected + (['draw'] if fault == 'draw' else []) + ['end']
+
+
+@pytest.mark.parametrize('offset', cache.OFFSETS)
+@pytest.mark.parametrize('color', [(0, 0, 0, 0), (0, 0, 0, 255), (255, 255, 255, 255)])
+def test_direct_clear_preserves_texture_origin_and_color(offset, color):
+  calls = []
+
+  def clear(*args):
+    calls.append((*args[:-1], tuple(args[-1])))
+
+  target = NS(texture=NS(id=85))
+  cache._clear_sample(NS(glClearTexSubImage=clear), None, offset, color, target)
+  assert calls == [(85, 0, 1010+offset, 11, 0, 104, 79, 1, 0x1908, 0x1401, color)]
+
+
+@pytest.mark.parametrize('missing', [None, 0, 1, 2, 3, -1])
+@pytest.mark.parametrize('byte', [0, 127, 255])
+def test_incomplete_candidate_sample_rejects_even_a_black_byte(monkeypatch, missing, byte):
+  expected = bytes([byte]) * (cache.W*cache.H*4)
+  unloaded = []
+  reads = 0
+
+  def nop(*args):
+    pass
+
+  def read(*args):
+    nonlocal reads
+    reads += 1
+    buf = args[-1]
+    skipped = buf[missing] if missing is not None else None
+    # Read all three placements and both blend colors. Omit a single
+    # byte on the very last comparison, without reporting a GL error.
+    buf[:] = expected if reads > 3 else b'\xff' * len(buf)
+    if reads == 15 and missing is not None:
+      buf[missing] = skipped
+
+  texture = NS(width=cache.W, height=cache.H*3, format=7, id=91)
+  gl = NS(glGetTextureSubImage=read, glGetError=lambda: 0, glClearTexSubImage=nop)
+  rl = NS(BLACK=(0, 0, 0, 255), WHITE=(255, 255, 255, 255), BLANK=(0, 0, 0, 0), ffi=NS(cast=nop), Image=nop,
+          load_texture_from_image=lambda view: texture, unload_texture=unloaded.append,
+          begin_texture_mode=nop, end_texture_mode=nop, clear_background=nop, rl_push_matrix=nop, rl_pop_matrix=nop, rl_translatef=nop,
+          rl_disable_color_blend=nop, rl_enable_color_blend=nop, rl_draw_render_batch_active=nop)
+  monkeypatch.setattr(cache, '_draw', nop)
+  result = cache._candidate(gl, rl, NS(texture=NS(id=85)), lambda: True)
+  assert reads == 15
+  assert result is (texture if missing is None else None)
+  assert unloaded == ([] if missing is None else [texture])

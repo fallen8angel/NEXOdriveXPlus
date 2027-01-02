@@ -248,7 +248,8 @@ def test_only_history_expiry_is_a_replay_budget_failure(tmp_path, monkeypatch, e
 @pytest.mark.parametrize('phase', ['input', 'cpu', 'output', 'close', 'flush', 'model', 'ram_input', 'ram_cpu',
                                    'ram_output', 'ram_close', 'ram_flush', 'ram_model'])
 def test_history_write_stops_at_exact_replay_reserve(tmp_path, small_spec, monkeypatch, phase):  # noqa: F811
-  now = 0
+  # Keep both probes on one clock, with a 29 ns model interval even at expiry.
+  now = 71 if phase == 'cpu' else 29
   calls = []
   output = np.zeros((1, 2576), np.float16)
   def spend(stage):
@@ -256,6 +257,8 @@ def test_history_write_stops_at_exact_replay_reserve(tmp_path, small_spec, monke
     calls.append(stage)
     if phase == stage:
       now = 100
+    elif stage == 'cpu':
+      now += 29
 
   options = SimpleNamespace(intra_op_num_threads=1, inter_op_num_threads=1, graph_optimization_level=0,
                             enable_cpu_mem_arena=False, enable_mem_pattern=False)
@@ -281,8 +284,7 @@ def test_history_write_stops_at_exact_replay_reserve(tmp_path, small_spec, monke
   with closing(history.ContinuousHistory(tmp_path, fe.PERIOD_NS + 100)) as saved:
     monkeypatch.setattr(history, 'os', SimpleNamespace(getpid=lambda: saved.owner + 1, getppid=lambda: saved.owner))
     monkeypatch.setattr(saved.stream, 'flush', lambda: spend('flush'))
-    ticks = iter((29, 58))
-    monkeypatch.setattr(fe, 'time', SimpleNamespace(monotonic_ns=lambda: next(ticks)))
+    monkeypatch.setattr(fe, 'time', history.time)
     with pytest.raises(MemoryError if phase.startswith('ram_') else fe.ContinuousBudgetError):
       saved.write(tmp_path, baseline)
     phase = phase.removeprefix('ram_')
@@ -561,3 +563,58 @@ def test_reference_digest_reserve(tmp_path, small_spec, monkeypatch, phase, stam
       with pytest.raises(fe.ContinuousBudgetError):
         next(rows)
       assert events == list(stages[:stages.index(phase)+1])
+
+
+@pytest.mark.parametrize('start,end,expected_calls', [
+  (51, 75, 1), (70, 75, 2), (50, 99, 2), (10, 56, 1), (49, 75, 1), (100, 101, 1), (51, 51, 2),
+  (51, 49, 2), (51, 100, 2), (51, 101, 2), (True, 78, 1), (51, 90.5, 2),
+])
+def test_history_call_boundaries_cannot_be_hidden_by_other_samples(tmp_path, small_spec, monkeypatch, start, end, expected_calls):  # noqa: F811
+  # The guards alone are monotone. For the first two cases only the
+  # interleaved sequence reveals 70 -> 51 before or 75 -> 71 after a call.
+  options = SimpleNamespace(intra_op_num_threads=1, inter_op_num_threads=1, graph_optimization_level=0,
+                            enable_cpu_mem_arena=False, enable_mem_pattern=False)
+  session = SimpleNamespace(get_providers=lambda: ['CPUExecutionProvider'], get_session_options=lambda: options)
+  calls = []
+  cpu = SimpleNamespace(session=session, run=calls.append, close=lambda: None, fp16_images=set(),
+                        evidence=dict(version='1.23.2', graph_optimization='disabled'))
+
+  def records(spec, frames, run, *, check_budget):
+    for i in range(frames):
+      run(i)
+      yield bytes(history._ROW_BYTES)
+
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 2)
+  guards = (10, 70, 71) if end == 75 and start in (51, 70) else (10, 50, 99)
+  monkeypatch.setattr(history, 'time', SimpleNamespace(monotonic_ns=lambda: guards[len(calls)]))
+  monkeypatch.setattr(history, 'CPUReference', lambda *a, **kw: cpu)
+  monkeypatch.setattr(history, '_records', records)
+  monkeypatch.setattr(history, 'digest', lambda _: history.MODEL_SHA)
+  monkeypatch.setattr(fe, 'require_reserve', lambda: None)
+  ticks = iter((11, 50, start, end))
+  monkeypatch.setattr(fe, 'time', SimpleNamespace(monotonic_ns=lambda: next(ticks)))
+  baseline = ({}, small_spec, proof()['cpu_replay']['reference'], ())
+  with closing(history.ContinuousHistory(tmp_path, 2 * fe.PERIOD_NS + 100)) as saved:
+    monkeypatch.setattr(history, 'os', SimpleNamespace(getpid=lambda: saved.owner + 1, getppid=lambda: saved.owner))
+    if (start, end) == (50, 99):
+      assert saved.write(tmp_path, baseline)['cpu_pid'] == saved.owner + 1
+      assert saved.cpu_cost == dict(calls=2, total_ns=88)
+    else:
+      with pytest.raises(fe.ContinuousBudgetError):
+        saved.write(tmp_path, baseline)
+      assert saved.rows_written == 1 and saved.receipt is None
+    assert len(calls) == expected_calls
+
+
+@pytest.mark.parametrize('level', [0, 1, 127, 254, 255])
+def test_solid_reference_checks_every_pixel_and_tail(level):
+  raw = np.full(2 * 6144 + 3, level, np.uint8)
+  for index in (None, 0, 3072, 6143, 6144, -4, -1):
+    data = raw.copy()
+    if index is not None:
+      data[index] ^= 1
+    source = {'img': data, 'big_img': data[::-1].copy()}
+    expected = fe._input_hash({k: v.astype(np.float16) for k, v in source.items()})
+    checkpoints = []
+    assert fe._input_hash(source, original=True, check_budget=lambda marks=checkpoints: marks.append(1)) == expected
+    assert len(checkpoints) == 8

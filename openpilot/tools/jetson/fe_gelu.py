@@ -130,7 +130,7 @@ def valid_history_cost(cost, rows):
   return (type(rows) is int and 0 <= rows <= PACED_FRAMES
           and type(cost) is dict and cost.keys() == {'calls', 'total_ns'}
           and type(cost['calls']) is int and max(1, rows) <= cost['calls'] <= min(PACED_FRAMES, rows + 1)
-          and type(cost['total_ns']) is int and 0 < cost['total_ns'] <= WATCHDOG_S * 10**9)
+          and type(cost['total_ns']) is int and cost['calls'] <= cost['total_ns'] <= WATCHDOG_S * 10**9)
 
 
 def _cpu_payload(stream, source, directory, *, sidecar=False, run_id=None, history=None):
@@ -612,8 +612,14 @@ def _input_hash(feeds, *, original=False, hash_progress=None, check_budget=None)
       # across the pair and slice only for a short final block.
       complete = flat.size - flat.size % scratch.size
       for part in flat[:complete].reshape(-1, scratch.size):
-        full_index[:] = part
-        digest.update(lookup(full_index, out=scratch, mode='wrap'))
+        # Uniform camera blocks still contribute every FP16 word. Only
+        # skip expanding the indices after checking the whole block.
+        if part[0] == part[-1] and part.min() == part.max():
+          scratch.fill(table[part[0]])
+        else:
+          full_index[:] = part
+          lookup(full_index, out=scratch, mode='wrap')
+        digest.update(scratch)
         if check_budget is not None:
           check_budget()
       if complete < flat.size:
@@ -688,9 +694,10 @@ def _verified_baseline(baseline):
   return contract, spec, evidence, outputs, _verified_frames(evidence)
 
 
-def checked_cpu_runner(cpu, images, version, *, check_budget=None, call_cost=None):
+def checked_cpu_runner(cpu, images, version, *, check_budget=None, call_cost=None, check_stamp=None):
   """Bind FE comparison to the original CPU session and bounded allocator settings."""
   session = cpu.session
+  last_end = 0
 
   def check():
     if check_budget is not None:
@@ -706,6 +713,7 @@ def checked_cpu_runner(cpu, images, version, *, check_budget=None, call_cost=Non
       raise ValueError('Unexpected ONNX Runtime CPU backend settings')
 
   def run(feeds):
+    nonlocal last_end
     check()
     # Provider and option queries may consume the remaining replay reserve.
     # Keep this guard outside the measured model call.
@@ -713,10 +721,21 @@ def checked_cpu_runner(cpu, images, version, *, check_budget=None, call_cost=Non
       check_budget()
     if call_cost is not None:
       start = time.monotonic_ns()
+      if type(start) is not int or start < last_end:
+        raise ContinuousBudgetError('Invalid FE CPU call start')
+      if check_stamp is not None:
+        check_stamp(start)
     result = cpu.run(feeds)
     if call_cost is not None:
-      call_cost['total_ns'] += time.monotonic_ns() - start
+      # A later guard sample cannot repair a reversed model interval.
+      # Count a completed late call, but never write its output to history.
+      last_end = time.monotonic_ns()
+      if type(last_end) is not int or last_end <= start:
+        raise ContinuousBudgetError('Invalid FE CPU call interval')
+      call_cost['total_ns'] += last_end - start
       call_cost['calls'] += 1
+      if check_stamp is not None:
+        check_stamp(last_end)
     check()  # An in-call fallback or replacement invalidates even the last prediction.
     return result
 
@@ -1569,6 +1588,10 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
 
     def checkpoint(key, processed=None):
       nonlocal last_request, partials, copy_interval, cast_peak, copy_started, cast_cpu, narrow_cast
+      # A thread-time sample may resume after the slot. Read wall time
+      # last, before publishing the request or advancing the image ring.
+      if processed is not None and (key != 'send_copy_offset_ns' or processed in (0, boundaries['send_offset_ns'][-1])):
+        cpu_stamp = thread_time_ns()
       stamp = tick()
       if finished is not None:
         # CUDA has finished. Preserve every output for the bit audit, but
@@ -1603,7 +1626,7 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
           # Measure this thread separately from time spent off CPU. The
           # receive cursor is still unpublished at the final mark.
           if not processed:
-            copy_started = stamp, thread_time_ns()
+            copy_started = stamp, cpu_stamp
           elif processed == required[1]:
             copy_marks['copy_image_offset_ns'] = stamp - slot
           elif processed == required[2]:
@@ -1612,15 +1635,14 @@ def _paced_frames(spec, run, drive, history_size, *, clock, sleep, observe, jetl
             copy_marks['copy_state_offset_ns'] = stamp - slot
           elif processed == required[-1] and stamp >= last_request:
             began, cpu = copy_started
-            copy_interval = began - slot, stamp - slot, thread_time_ns() - cpu
+            copy_interval = began - slot, stamp - slot, cpu_stamp - cpu
         else:
           # Pair CPU with the longest elapsed block, not the busiest
           # block or the full queue. Each camera starts at byte zero.
-          cpu = thread_time_ns()
           elapsed = stamp - last_request
           if processed and elapsed >= 0 and (cast_peak is None or elapsed > cast_peak[0]):
-            cast_peak = (elapsed, 1 if key == 'img_cast_offset_ns' else 2, processed, cpu - cast_cpu)
-          cast_cpu = cpu
+            cast_peak = (elapsed, 1 if key == 'img_cast_offset_ns' else 2, processed, cpu_stamp - cast_cpu)
+          cast_cpu = cpu_stamp
         partials += 1
       elif partials != len(required) or processed is not None:
         raise ValueError('Unexpected FE Jetlink request timing')

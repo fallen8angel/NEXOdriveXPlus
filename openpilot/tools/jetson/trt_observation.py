@@ -444,6 +444,7 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
         if guard is not None:
           checking = True
           guard()
+          checking = False
       except (MemoryError, _InvalidGraph):
         raise
       except Exception:
@@ -452,6 +453,10 @@ def engine_class(vendor, *, checked_graph_release=False, fe_spec=None):
         self.graph_exec = None
         return False  # Subsequent real synchronized inference must still pass.
       finally:
+        # checked_warm removes its guard on exit. A rejection before
+        # instantiation must also prevent a later unguarded capture.
+        if checking:
+          self._instantiate = None
         # An interrupted enqueue must also end capture before close synchronizes.
         if capturing:
           try:

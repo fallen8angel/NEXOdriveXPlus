@@ -705,3 +705,68 @@ def test_camera_hash_uses_cumulative_slot_cost(monkeypatch, replay_spec, setup, 
   else:
     assert calls == [True] and not report['late'] and digest == sha256(output).hexdigest()
     assert blocks == [256] + [width] * (1280 // width)
+
+
+@pytest.mark.parametrize('mark', ['begin', 'commit', 'cast_start', 'cast_end'])
+@pytest.mark.parametrize('pause', [-1, 50_000_000, 49_999_998])
+def test_preemption_during_copy_or_cast_cpu_sample(monkeypatch, replay_spec, mark, pause):
+  # The CPU counter can itself block. The wall clock immediately before it
+  # cannot authorize publishing a complete message or advancing a camera.
+  from openpilot.tools.jetson import fe_jetlink
+  image = np.zeros(replay_spec.warped_shape, np.uint8)
+  state = np.zeros(replay_spec.packed_nelem, np.float32)
+  wanted = fe._input_hash({name: np.zeros(shape, np.float16) for name, shape in replay_spec.input_shapes.items()})
+  output = np.zeros((1, 2576), np.float16)
+  exchange = fe_jetlink.Replay.exchange
+  copies = {'begin': 0, 'commit': fe_jetlink.P.HEADER_SIZE + replay_spec.infer_req_nbytes}
+  boundary = ('send_copy_offset_ns', copies[mark]) if mark in copies else (
+    'img_cast_offset_ns', 0 if mark == 'cast_start' else image[0].nbytes)
+  now = 1
+  active = False
+  paused, launched = [], []
+
+  def sample():
+    nonlocal now
+    if active and not paused:  # Failure reporting can read the CPU clock again.
+      paused.append(True)
+      now += pause
+    return 0
+
+  def observe(link, *args):
+    checkpoint = link.request_checkpoint
+
+    def check(key, *pos):
+      nonlocal active
+      active = (key, *pos) == boundary
+      try:
+        return checkpoint(key, *pos)
+      finally:
+        active = False
+
+    link.request_checkpoint = check
+    try:
+      return exchange(link, *args)
+    finally:
+      if pause != 49_999_998:
+        assert link.client.t.rx.available == 0
+        assert link._queues.img_q.head == 0
+
+  def run(feeds):
+    nonlocal now
+    launched.append(True)
+    now += 1
+    return {'outputs': output}
+
+  def drive(submit):
+    submit(None, wanted, output.tobytes(), stimulus=(image, state, True))
+
+  monkeypatch.setattr(fe_jetlink.Replay, 'exchange', observe)
+  monkeypatch.setattr(fe, 'thread_time_ns', sample)
+  monkeypatch.setattr(fe, 'PACED_FRAMES', 1)
+  result, digest = fe._paced_frames(replay_spec, run, drive, 1, clock=lambda: now, sleep=None, observe=None, jetlink=True)
+  assert paused == [True]
+  if pause == 49_999_998:
+    assert digest and launched and not result['late'] and result['max_work_ns'] == fe.PERIOD_NS - 1
+  else:
+    assert not launched and digest is None and result['timing_failure_frame'] == 1
+    assert result[boundary[0]] == pause and 'img_queue_offset_ns' not in result

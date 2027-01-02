@@ -209,6 +209,9 @@ class ContinuousHistory:
   """Single-use CPU child -> supervised GPU worker. No pathname, published cache or external loader."""
 
   def __init__(self, directory, deadline_ns):
+    from openpilot.tools.jetson.fe_study import WATCHDOG_S
+    # The limit is fixed for this history. Avoid an import per camera block.
+    self._watchdog_ns = WATCHDOG_S * 10**9
     self.deadline_ns = deadline_ns
     self.owner = os.getpid()
     self.last_check_ns = 0
@@ -221,10 +224,12 @@ class ContinuousHistory:
     self.stream.close()
 
   def check_budget(self):
-    from openpilot.tools.jetson.fe_study import WATCHDOG_S
-    now = time.monotonic_ns()
+    self._check_stamp(time.monotonic_ns())
+
+  def _check_stamp(self, now):
+    # Model and guard samples must form one monotone sequence.
     if (type(now) is not int or now < self.last_check_ns or type(self.deadline_ns) is not int
-        or not fe.PACED_FRAMES * fe.PERIOD_NS < self.deadline_ns - now <= WATCHDOG_S * 10**9):
+        or not fe.PACED_FRAMES * fe.PERIOD_NS < self.deadline_ns - now <= self._watchdog_ns):
       raise fe.ContinuousBudgetError('Insufficient FE time for a continuous replay')
     self.last_check_ns = now
 
@@ -241,7 +246,8 @@ class ContinuousHistory:
     self.cpu_cost = dict(calls=0, total_ns=0)
     self.check_room()
     with closing(CPUReference(source, threads=1, bounded_memory=True)) as cpu:
-      run = fe.checked_cpu_runner(cpu, set(), VERSION, check_budget=self.check_room, call_cost=self.cpu_cost)
+      run = fe.checked_cpu_runner(cpu, set(), VERSION, check_budget=self.check_room, call_cost=self.cpu_cost,
+                                  check_stamp=self._check_stamp)
       receipt = self._transfer(spec, identity, os.getpid(), _records(spec, fe.PACED_FRAMES, run, check_budget=self.check_budget))
     self.check_room()
     self.stream.flush()

@@ -7170,6 +7170,7 @@ def bulk_ffs(reader, writer):
     tx_align = wire.GADGET_TX_ALIGN
     frame_until = None
     writev_ns = 0
+    first_write_ns = last_read_ns = None
 
     def send_tagged(self, secret, kind, seq, payload, timeout):
       started = time.perf_counter_ns()
@@ -7182,6 +7183,7 @@ def bulk_ffs(reader, writer):
       require(started <= ended < until, 'Bulk deadline exceeded')
       self.auth_ns = ended-started
       self.writev_ns = 0
+      self.first_write_ns = self.last_read_ns = None
       self.send(kind, seq, (tag, payload), timeout=bulk_remaining(until))
 
     def _read_limit(self, missing):
@@ -7200,7 +7202,8 @@ def bulk_ffs(reader, writer):
         require(started < until, 'Bulk deadline exceeded')
       n = os.readv(reader, bufs)
       if until is not None:
-        require(started <= time.perf_counter_ns() < until, 'Bulk deadline exceeded')
+        self.last_read_ns = time.perf_counter_ns()
+        require(started <= self.last_read_ns < until, 'Bulk deadline exceeded')
       require(n > 0, 'Bulk disconnected')
       return n
 
@@ -7214,6 +7217,8 @@ def bulk_ffs(reader, writer):
         require(started < self.frame_until, 'Bulk deadline exceeded')
       n = os.writev(writer, bufs)
       ended = time.perf_counter_ns()
+      if self.first_write_ns is None:
+        self.first_write_ns = started
       self.writev_ns += ended-started
       if self.frame_until is not None:
         require(started <= ended < self.frame_until, 'Bulk deadline exceeded')
@@ -7319,6 +7324,15 @@ def bulk_io(ids, secret, opener=bulk_endpoints):
           finish_cpu = time.thread_time_ns()
           finish_queue = home_runqueue_ns(fd) if fd is not None else None
           bulk_remaining(until)
+          # A FunctionFS reply must belong to this request, including
+          # when the transport split the write or read into fragments.
+          transfer.io_bounds = None
+          if hasattr(stream, 'first_write_ns'):
+            require(not stream.rx.available, 'Unexpected bulk read-ahead')
+            begin, end = stream.first_write_ns, stream.last_read_ns
+            require(begin is not None and end is not None and entered + stream.auth_ns <= begin <= written - stream.writev_ns
+                    and written + transfer.after_write_ns <= end <= received, 'Invalid bulk syscall interval')
+            transfer.io_bounds = (begin-entered, received-end)
           transfer.stage = roundtrip.stage = 'verify'
           transfer.timing = (entered, written, received, write_cpu, read_cpu, finish_cpu, write_queue, read_queue, finish_queue)
           return reply
@@ -7633,12 +7647,14 @@ def bulk_stream(control, secret, planes, check, reference, journal):
       validating = time.perf_counter_ns()
       values, service, reserved = bridge_values(reply)
       require(reserved == 0, 'Unexpected bulk metadata')
-      # Request tagging completes before the first write. Jetson service can
-      # overlap that write and the in-flight image digest, but not the tag.
+      # Jetson service can overlap the first write and in-flight image
+      # digest, but not local preparation or checking the completed read.
       entered, written, received, write_cpu, read_cpu, finish_cpu, write_q, read_q, finish_q = exchange.timing
       auth = exchange.write_parts[0] if exchange.write_parts is not None else 0
+      before, after = exchange.io_bounds or (auth, 0)
       require(sent <= entered <= written <= received <= validating < until
-              and 0 <= auth <= written-entered and service <= received-entered-auth, 'Bulk transaction exceeded budget')
+              and 0 <= auth <= before <= written-entered and service <= received-entered-before-after,
+              'Bulk transaction exceeded budget')
       raw = memoryview(reply)[12:]
       if i < 0:
         warm_digest = bulk_warm_output(warm_digest, raw)
@@ -7673,6 +7689,8 @@ def bulk_stream(control, secret, planes, check, reference, journal):
                    exchange_ns=end-sent, service_ns=service, total_ns=total)
         if exchange.write_parts is not None:
           rec['auth_ns'], rec['writev_ns'] = exchange.write_parts
+        if exchange.io_bounds is not None:
+          rec['pre_write_ns'], rec['after_read_ns'] = exchange.io_bounds
         if None not in (guard_queue, pack_queue, send_queue) and guard_queue <= pack_queue <= send_queue:
           rec.update(guard_queue_ns=pack_queue-guard_queue, pack_queue_ns=send_queue-pack_queue)
         if None not in (write_q, read_q, finish_q, end_q) and write_q <= read_q <= finish_q <= end_q:
@@ -7743,6 +7761,14 @@ def verify_bulk(row, data, control, count):
     if 'auth_ns' in rec or 'writev_ns' in rec:
       require('auth_ns' in rec and 'writev_ns' in rec and rec['auth_ns']+rec['writev_ns'] <= rec.get('write_ns', -1),
               'Invalid bulk send timing')
+    # Keep complete legacy traces readable. Do not mix endpoint timing
+    # with unbounded records or add the local intervals to elapsed time.
+    if 'pre_write_ns' in first or 'pre_write_ns' in rec or 'after_read_ns' in rec:
+      require({'pre_write_ns', 'after_read_ns', 'auth_ns', 'writev_ns'} <= rec.keys() and 'pre_write_ns' in first
+              and rec['auth_ns'] <= rec['pre_write_ns'] <= rec['write_ns'] - rec['writev_ns']
+              and rec['after_read_ns'] <= rec['read_ns'] - rec['post_write_ns']
+              and rec['service_ns'] <= rec['write_ns'] + rec['read_ns'] - rec['pre_write_ns'] - rec['after_read_ns'],
+              'Invalid bulk syscall interval')
     require(rec['post_write_ns'] <= rec['read_ns'], 'Invalid bulk post-write timing')
     require(rec['verify_ns'] <= rec['finish_ns'], 'Invalid bulk validation timing')
     # The remote service overlaps this interval. Never count it twice.
